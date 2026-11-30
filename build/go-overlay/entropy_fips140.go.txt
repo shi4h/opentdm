@@ -1,0 +1,36 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// OpenTDM 项目补丁：Go 1.26.11 的静态 32 MiB 缓冲区会在 Windows 计入私有提交。
+// 保持完整缓冲区、并发共享和熵生成算法，仅推迟到首次 FIPS 熵请求时分配。
+// 不修改系统 Go 安装；编译时通过 -overlay 使用，来源与哈希见 prepare-go-overlay.ps1。
+//go:build !wasm
+
+package drbg
+
+import (
+	entropy "crypto/internal/entropy/v1.0.0"
+	"sync"
+)
+
+// memory 只创建一次原尺寸缓冲区；首次并发请求也共享同一内存，保持原有原子访问语义。
+// 普通非 FIPS 运行不会调用 getEntropy，因此不必承担未使用缓冲区的提交开销。
+var memory = sync.OnceValue(func() *entropy.ScratchBuffer {
+	return new(entropy.ScratchBuffer)
+})
+
+// getEntropy 保留上游重试预算和健康检查；按需取得缓冲区后返回同样长度的种子。
+func getEntropy() *[SeedSize]byte {
+	scratch := memory()
+	var retries int
+	seed, err := entropy.Seed(scratch)
+	for err != nil {
+		// 启动健康检查可能短暂失败；超过原有 100 次上限仍按上游约定终止。
+		if retries++; retries > 100 {
+			panic("fips140/drbg: failed to obtain initial entropy")
+		}
+		seed, err = entropy.Seed(scratch)
+	}
+	return &seed
+}

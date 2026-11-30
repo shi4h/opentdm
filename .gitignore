@@ -1,0 +1,9 @@
+.cache/
+.tools/
+data/
+build/bin/
+*.syso
+
+# Python 验证脚本生成的缓存无需纳入源码版本管理。
+__pycache__/
+*.py[cod]

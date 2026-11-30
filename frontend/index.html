@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OpenTDM</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/downloads.js"></script>
+</head>
+<body class="main-window">
+  <header class="toolbar" aria-label="任务操作">
+    <button class="primary" id="add"><span class="plus" aria-hidden="true">＋</span>新增下载</button>
+    <span class="separator" aria-hidden="true"></span>
+    <button id="pause" disabled title="选择排队或下载中的任务后暂停">暂停</button>
+    <button id="resume" disabled title="选择已暂停的任务后继续">继续</button>
+    <button id="retry" disabled title="选择失败任务，校验后重试原任务">重试</button>
+    <button id="details" disabled>查看详情</button>
+    <button id="locate" disabled title="选择当前分类中的已完成任务后定位文件">打开所在目录</button>
+    <span class="toolbar-note">HTTP 下载</span>
+  </header>
+  <div class="workspace">
+    <nav class="sidebar" aria-label="任务状态">
+      <p class="nav-title">下载任务</p>
+      <button class="selected" aria-current="page" data-filter="全部任务"><span>全部任务</span><span>0</span></button>
+      <button data-filter="下载中"><span>下载中</span><span>0</span></button>
+      <button data-filter="已暂停"><span>已暂停</span><span>0</span></button>
+      <button data-filter="已完成"><span>已完成</span><span>0</span></button>
+      <button data-filter="失败"><span>失败</span><span>0</span></button>
+    </nav>
+    <main class="task-pane">
+      <div class="pane-heading"><h1 id="filter-title">全部任务</h1><span id="visible-count">0 个任务</span></div>
+      <div class="table-area">
+        <table aria-label="下载任务列表">
+          <thead><tr><th class="filename">文件名称</th><th>状态</th><th>大小</th><th>进度</th><th>速度</th><th>剩余时间</th></tr></thead>
+          <tbody id="tasks"></tbody>
+        </table>
+        <div class="empty-state">
+          <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M24 7v24m-8-8 8 8 8-8M9 30v10h30V30"/></svg>
+          <h2>还没有下载任务</h2>
+          <p>添加 HTTP 或 HTTPS 链接，文件将保存到你选择的目录。</p>
+          <button class="subtle" id="empty-add">新增下载</button>
+        </div>
+      </div>
+      <p id="task-notice" class="feedback success" role="status" aria-live="polite"></p>
+      <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+    </main>
+  </div>
+  <footer class="statusbar"><span id="total-count">任务 0</span><span id="active-count" title="包含排队、传输和合并中的任务">下载中 0</span><span id="total-speed">总速度 0 B/s</span><span class="status-end" id="status">就绪</span></footer>
+  <template id="add-template"><dialog id="add-dialog" aria-labelledby="add-title">
+    <form id="add-form" novalidate>
+      <h2 id="add-title">新增下载</h2>
+      <p class="section-note">下载前校验链接和保存位置；已有文件不会被覆盖。</p>
+      <p id="form-error" class="form-error" role="alert" tabindex="-1"></p>
+      <label for="url">下载链接</label>
+      <input id="url" name="url" type="url" placeholder="https://example.com/file.zip" required aria-describedby="url-error" autocomplete="off" spellcheck="false">
+      <p id="url-error" class="field-error"></p>
+      <label for="directory">保存目录</label>
+      <div class="directory-input"><input id="directory" name="directory" required aria-describedby="directory-error" spellcheck="false"><button id="choose-directory" type="button">选择目录…</button></div>
+      <p id="directory-error" class="field-error"></p>
+      <label for="filename-input">文件名 <span class="section-note">（可选，留空使用下载源名称）</span></label>
+      <input id="filename-input" name="filename" aria-describedby="filename-error" autocomplete="off" spellcheck="false">
+      <p id="filename-error" class="field-error"></p>
+      <p id="submit-status" class="section-note" role="status" aria-live="polite"></p>
+      <div class="form-actions"><button id="cancel-add" type="button">取消</button><button class="primary" id="submit-add" type="submit">开始下载</button></div>
+    </form>
+  </dialog></template>
+</body>
+</html>
