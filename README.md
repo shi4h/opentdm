@@ -100,7 +100,13 @@ cd opentdm
 | `tests/` | 前端行为测试 |
 | `docs/` | 使用说明、设计文档与验证记录 |
 
-第三方组件及相关许可声明见 [第三方声明](THIRD-PARTY-NOTICES.md)。
+## 开源许可与致谢
+
+OpenTDM 采用 [MIT 许可证](LICENSE)。允许使用、修改、商用和再分发，包括闭源再分发；分发时须保留适用的版权声明与许可文本。以上为中文摘要，完整条款见 LICENSE。
+
+HTTP 下载引擎基于 [NamanBalaji/tdm](https://github.com/NamanBalaji/tdm) 的 MIT 授权代码及本地断流修复进行适配，感谢原作者 Naman Balaji 的工作。上游代码版权归原作者所有，OpenTDM 新增与修改部分的版权声明使用 `shi4h`，具体适配范围见 [引擎来源说明](docs/design/http-engine.md)。
+
+第三方组件继续适用各自的许可证，项目的 MIT 许可不替代这些条款；原始版权与许可文本见 [第三方声明](THIRD-PARTY-NOTICES.md)。
 
 ## 问题反馈
 

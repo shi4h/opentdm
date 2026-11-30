@@ -407,7 +407,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## TDM HTTP 引擎及本机断流修复
 
-来源：C:/Users/ASUS/tdm-local-fix；基础提交 2ca4507b0c5f6a96016e631902c0b8f563a07b85，含工作区修复。适配与回归测试见 internal/transfer/。
+上游项目：[NamanBalaji/tdm](https://github.com/NamanBalaji/tdm)，作者 Naman Balaji，采用 MIT 许可证。基础提交为 [2ca4507b0c5f6a96016e631902c0b8f563a07b85](https://github.com/NamanBalaji/tdm/tree/2ca4507b0c5f6a96016e631902c0b8f563a07b85)，[该版本许可原文](https://github.com/NamanBalaji/tdm/blob/2ca4507b0c5f6a96016e631902c0b8f563a07b85/LICENSE)如下保留。
+
+本地适配来源为 `C:/Users/ASUS/tdm-local-fix`，包含在该基础提交之上的断流修复。OpenTDM 对 HTTP 传输流程进行移植与重组，适配及回归测试位于 `internal/transfer/`，详见 [引擎来源说明](docs/design/http-engine.md)。
 
 MIT License
 
