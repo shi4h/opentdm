@@ -1,11 +1,15 @@
-.cache/
-.tools/
-data/
-build/bin/
-dist/
-artifacts/
-*.syso
+# Rust 构建产物；Cargo.lock 由 Cargo 生成并随应用工程提交。
+/target/
 
-# Python 验证脚本生成的缓存无需纳入源码版本管理。
+# 保留在本机原位置的运行数据与工具缓存，不随 V1 源码归档或提交。
+/.cache/
+/.tools/
+/.scratch/
+/data/
+/build/bin/
+/dist/
+/artifacts/
+/*.syso
+
 __pycache__/
 *.py[cod]

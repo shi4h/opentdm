@@ -1,0 +1,796 @@
+{
+  "sourceTag": "v1.0.0",
+  "sourceCommit": "aa5c9a891e1e1b75984922295456b1ffab2af076",
+  "directory": "V1",
+  "fileCount": 197,
+  "files": [
+    {
+      "path": ".gitignore",
+      "sha256": "68063ADEC66C5226FE5B6F1D305AEE1B52852836717A6869B97E0E6C72304024"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/01-windows-baseline.md",
+      "sha256": "8C28A1513BE886E6436AF76917337F2EED850524F9A17694F68F25C7BAF4F18B"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/02-download-file.md",
+      "sha256": "836E6DAD5E4DB0FEE47AFCFF1BB125447F23B0D92E3C4115F7775471984B889B"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/03-pause-recovery.md",
+      "sha256": "3F9E260F274665AC4D17C0CCA1A615706B6856B9016CE9DA2CACB7DEE244E799"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/04-failure-retry.md",
+      "sha256": "F1908DD570FA89759A2CE07145B191CDB639683A7E4DD8FA0281070617E03FAF"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/05-chunk-details.md",
+      "sha256": "E7D7CE82271B82643B071528F3F723F6F7FB0913DE5D4CD69EEC72451B34B4C9"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/06-filter-locate.md",
+      "sha256": "73836E6E6611268C9E68353AC325BE958A1EC7D4CB77DD42DBAB20509E056CDE"
+    },
+    {
+      "path": ".scratch/desktop-v0/issues/07-acceptance.md",
+      "sha256": "29EBCF3D21882D57DFF59388ED8A5708FD2C369806106B4B020D4C9C4AD53FB3"
+    },
+    {
+      "path": ".scratch/launch-feed-profile.go",
+      "sha256": "C87126E46B53F332C2E277DF8A89BD6C9E1D5C88971FD0DB0DD814B931AECD39"
+    },
+    {
+      "path": "GLOSSARY.md",
+      "sha256": "5886416DD6EFD871862832FE263E44CE8E0B03AEC69AB2721D672399AC1FB8EB"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "22F9E4AE0070CEA121E0C3535A8FEE79DDBFA6C1DEF725FE80AA33B33FD192A8"
+    },
+    {
+      "path": "README.md",
+      "sha256": "6E5D0AFE45854E713F9713493DF67C318C585F5E97108A444BE3D04AA8CAFF98"
+    },
+    {
+      "path": "THIRD-PARTY-NOTICES.md",
+      "sha256": "C2813B4C3C56C1A86258D294C53BF711AF2E09026A52C7E30E0806B18F177F00"
+    },
+    {
+      "path": "VERSION",
+      "sha256": "4CA8BBD3C595EE306226C6996B32B8D47A900217C55A7ED0CFC868EE444F34F1"
+    },
+    {
+      "path": "bounded_log.go",
+      "sha256": "298859336AC857F65645E8886C7A7610A19251C9D278CBB9651D499314BBF5A6"
+    },
+    {
+      "path": "bounded_log_test.go",
+      "sha256": "A6A073E04D48898E628AC67388E7935A3E6A091543F54C375BE1247A61512B23"
+    },
+    {
+      "path": "build/go-overlay/entropy_fips140.go.txt",
+      "sha256": "E61F89E1D8593FE1A267444242FE0EEC2829398346FD602929940518728F199B"
+    },
+    {
+      "path": "build/windows/app.manifest",
+      "sha256": "1F5F6DE72AD73EA56DA510678A3F87E75FE89A0830B91191E641387D1AFCAFAA"
+    },
+    {
+      "path": "docs/adr/0001-prioritize-file-and-model-downloads.md",
+      "sha256": "AF3FCE0E1DC59067B933CC5F1AFBB2C17491948BBD3210E5A9C764D3C6A354A4"
+    },
+    {
+      "path": "docs/adr/0002-preserve-existing-downloads-on-upgrade.md",
+      "sha256": "6C462F5CAC401E499F3585A3801CF6E4DF39C332EE67F6D1A657B77610BBB809"
+    },
+    {
+      "path": "docs/adr/0003-native-huggingface-source.md",
+      "sha256": "13A79EE95876EB65C54EB1D2470EBFE935792E6ACEC1732567CE03FEBB81FD57"
+    },
+    {
+      "path": "docs/adr/0004-profile-scoped-hf-credentials.md",
+      "sha256": "7E2CEFCE8786115F1ED654ADA346C90CD03084A40A18B3748E5636727F73C89A"
+    },
+    {
+      "path": "docs/design/chunk-details.md",
+      "sha256": "04281FB9944A601526E256893026830CCB548E7504A41526C6EF9B44DD0E4B0E"
+    },
+    {
+      "path": "docs/design/desktop-v0.md",
+      "sha256": "2EF78108414A618DC66B3AE37FB40E27BACEEA104AD626A156E84EECCB543A36"
+    },
+    {
+      "path": "docs/design/download-v1.md",
+      "sha256": "0419A15B8DC3EEB54B51B9C969D3248B31B3F0B7566B18C6ADBF611309CCA271"
+    },
+    {
+      "path": "docs/design/failure-retry.md",
+      "sha256": "BDFFFC4F49BA07514A0DBD9C073B73C9FC139AE056EFFAC0D632E864A3F2F922"
+    },
+    {
+      "path": "docs/design/filter-locate.md",
+      "sha256": "8D81736ACAA2988E42755BF50D04950551A149257ECF1DCE2DD0C1EFE49E5267"
+    },
+    {
+      "path": "docs/design/http-engine.md",
+      "sha256": "481C451A950AE93A8A83CA3F9F61F2E16048D330E89EBF63A41E04AF62F1CF3D"
+    },
+    {
+      "path": "docs/design/http-request-limits.md",
+      "sha256": "4D0797CDA2B5559605719DB9E3F43524522977BFF1E4862D047207D6182B4549"
+    },
+    {
+      "path": "docs/design/pause-recovery.md",
+      "sha256": "E064A301542031A78DFD659A5DA94293E48D7374B4C0D4239A048FEE5F7EC743"
+    },
+    {
+      "path": "docs/design/task-removal.md",
+      "sha256": "D75D3647F503D8426DAF8491FA892D1485A173E4C8806CD3E5AAACBAB071DDF4"
+    },
+    {
+      "path": "docs/design/windows-memory.md",
+      "sha256": "958085FF157B86CA34980B98766DC843C035B8BA21B4D7C520D5D4398CFA97EE"
+    },
+    {
+      "path": "docs/plans/desktop-v0-tickets.md",
+      "sha256": "664C44B2C8EF16BFCCA7A4099C0C2858B026365FF9C2AFE1AD30804156A61729"
+    },
+    {
+      "path": "docs/plans/download-capabilities-assessment.md",
+      "sha256": "0F9CD172FEAE9CE15C77A267E80667A8B85910C7F6C564A3DDEED44806D3391C"
+    },
+    {
+      "path": "docs/plans/download-v1-tickets.md",
+      "sha256": "3B42D827F1E8A92B4B18AEB82254EF6497E210C8F78E80055528AE164827A3B5"
+    },
+    {
+      "path": "docs/releases/v1.0.0.md",
+      "sha256": "C61DF8C6ADCE7CBA8189D9BC0C8C3E44E8122F2E42D82AD72282D25C8EE35EB8"
+    },
+    {
+      "path": "docs/reports/download-audit-20261130.md",
+      "sha256": "9FB3B892E13AEB89C5ADBF683FC359BBE98C1340FC6999C6D2ECDE3C9EF8E454"
+    },
+    {
+      "path": "docs/reports/download-v1/01-recovery-and-diagnostics.md",
+      "sha256": "12D76D04DC276B9C72B20B00E9440F23E6F72F038B3B37C58A0E5B0A536CA5B4"
+    },
+    {
+      "path": "docs/reports/download-v1/02-huggingface-primary-sources.md",
+      "sha256": "E391641385F87F679493A966E81BB3B50D2A7C9FCBCEFDBC0E77ED3B783E3187"
+    },
+    {
+      "path": "docs/reports/download-v1/02-huggingface-validation.md",
+      "sha256": "D625998225E4A26D95F4A392BFE727A41A6AF665C04F0B73BA57C4B8014C1522"
+    },
+    {
+      "path": "docs/reports/download-v1/03-huggingface-downloads.md",
+      "sha256": "4EC757EB7E2A47F4274C0096892AC87F0E9C7783C35BA803DC950A0D6024FEB0"
+    },
+    {
+      "path": "docs/reports/download-v1/04-configurable-concurrency.md",
+      "sha256": "EC48BA15E45739922566B3377DE1648B05625E856573CD1DE0EBDCC06276E17D"
+    },
+    {
+      "path": "docs/reports/download-v1/05-batch-add.md",
+      "sha256": "DFE50BDFC0D6012537EFA87894D3DD6A023172F99E25A5C23926C2912ABD5B6C"
+    },
+    {
+      "path": "docs/reports/download-v1/06-batch-control.md",
+      "sha256": "DC2797FFC3D120B6796907F7EBFA20FF53A7C78946D6EF12E44791E5347F1DA2"
+    },
+    {
+      "path": "docs/reports/download-v1/07-task-removal.md",
+      "sha256": "BAC6F11B36A48B7CEA6318079E70B09470AE9E0CE8E8EA3D502EEF390D1439E4"
+    },
+    {
+      "path": "docs/reports/download-v1/08-acceptance.md",
+      "sha256": "F2E3DA86227109D409995D74ED6DFA9D208459C117A4634832310E0E7D748518"
+    },
+    {
+      "path": "docs/reports/download-v1/08-memory-stability-fix.md",
+      "sha256": "D934A3BDAEA56ABE5394F0A38A914146681DB3CC4BA8D10115A4BD850BB129B3"
+    },
+    {
+      "path": "docs/reports/ticket-01-baseline-before-optimization.md",
+      "sha256": "06E1788C8E6A8D1141BC33D211036ABFD4393F5DCDC55C91F5CF9B9AA2E71EF8"
+    },
+    {
+      "path": "docs/reports/ticket-01-baseline.md",
+      "sha256": "BC469E785A80E141C9365701635124A88487AA37D9343A23B1A99F1B3493DC51"
+    },
+    {
+      "path": "docs/reports/ticket-01-gui.md",
+      "sha256": "D92E3E04FC567F168DE6E9B9ABEF6C9183327A24BAA05A533E499DAD04B9E9DC"
+    },
+    {
+      "path": "docs/reports/ticket-02-download.md",
+      "sha256": "61EA3E1A1930A47346957F45A8D72E899C4FB9202A3D0064953D2B9AF1EB4B1C"
+    },
+    {
+      "path": "docs/reports/ticket-03-pause-recovery.md",
+      "sha256": "7153F1520B4B419D6055D03253FFBA6F137CB86E77E958030458926D769E6D81"
+    },
+    {
+      "path": "docs/reports/ticket-04-failure-retry.md",
+      "sha256": "8E7669FD7FFEAF6780C62D3CBCB681CDDE592B1B954DFFCBE60A04C8567BA7D0"
+    },
+    {
+      "path": "docs/reports/ticket-04-memory-recovery.md",
+      "sha256": "A7263208B1FA3F6F54B31C1CD29A8A526EDCA1CC363AD80D798A725989F4D64F"
+    },
+    {
+      "path": "docs/reports/ticket-05-chunk-details.md",
+      "sha256": "98B2A6BAE512A66DEE335206C9F68F51ED00331CC9E109C238AE095360642440"
+    },
+    {
+      "path": "docs/reports/ticket-06-filter-locate.md",
+      "sha256": "D0D1CCA959111020EA09B97CEB63AB1EF40D9B30308C61EC9CBD19CEE82E7231"
+    },
+    {
+      "path": "docs/reports/ticket-07-acceptance.md",
+      "sha256": "915D4026B43514CCDF20B554DF2AB6B7C812280F798DE9180042AE1731F5AE8B"
+    },
+    {
+      "path": "docs/specs/desktop-v0.md",
+      "sha256": "487D03FA440889B0B0D65223F40E7BF565110D27DA85D2BC62C791FBCFC2D5BE"
+    },
+    {
+      "path": "docs/specs/download-v1.md",
+      "sha256": "258F3C049B672F0E447DC284AAB8C2AF3AA6242B1218EF78974E1DB90545A6CB"
+    },
+    {
+      "path": "docs/tasks/download-v1/01-recovery-and-diagnostics.md",
+      "sha256": "C2D0FA1FD7073C3C61BEBF20DCAD114F7D7273BFE013E51F1E66F4674ED1D6CC"
+    },
+    {
+      "path": "docs/tasks/download-v1/02-huggingface-validation.md",
+      "sha256": "E1DC130333595016B471C5E5D1F2433E2DACEE66C3F4A692971837187CC0C8DE"
+    },
+    {
+      "path": "docs/tasks/download-v1/03-huggingface-downloads.md",
+      "sha256": "C1EA552932C7DA23E56B4E2E50E518FC07457BA6E910F67C8902D2D4F1BDBB04"
+    },
+    {
+      "path": "docs/tasks/download-v1/04-configurable-concurrency.md",
+      "sha256": "758D24C9AC3FF145A5DCAFA24ADC635FF0FE43E78B0F716D97908D06A3FF378C"
+    },
+    {
+      "path": "docs/tasks/download-v1/05-batch-add.md",
+      "sha256": "36A08C627F3A1294314CF5A4E2104944085F91BF5DAF5F236FC829D53BA834CC"
+    },
+    {
+      "path": "docs/tasks/download-v1/06-batch-control.md",
+      "sha256": "741DD2DB21DB4D6E85C1DBA6697DE12024093BBF456108B51C178476E85D7B3C"
+    },
+    {
+      "path": "docs/tasks/download-v1/07-task-removal.md",
+      "sha256": "49535C167075DD27EEC18DEABE904A8947F8049650B2B786B88E6E16DF902884"
+    },
+    {
+      "path": "docs/tasks/download-v1/08-integrated-acceptance.md",
+      "sha256": "3C177335116BF232FD14A0080A56A46F21C50EEAAFDD402A8D06DDE6203A64C2"
+    },
+    {
+      "path": "docs/usage/desktop-v0.md",
+      "sha256": "160BC6684A66B440AE9B23DD3DD78553DCBCDC8098E1FFE243110387C0AA7A1D"
+    },
+    {
+      "path": "download_service.go",
+      "sha256": "04065E4404EFAD389CDC17E9E163E634B17E8F94AD880CE8CFD1811741D6DF4E"
+    },
+    {
+      "path": "frontend/add-form.js",
+      "sha256": "05F8875CA97EB7A73DBBAC183B928164911D3E85579CC4BDD254E86460763372"
+    },
+    {
+      "path": "frontend/batch-controls.js",
+      "sha256": "26C3AC85CFDBABC7BAF085D3A8AEB0DACBA738FF2DA80707A436B75C2145105A"
+    },
+    {
+      "path": "frontend/batch-model.js",
+      "sha256": "095FBFDE314BB4BD7D3AD941439283E7FDA404EAD12EAE893AAE4FD0FCD725A7"
+    },
+    {
+      "path": "frontend/connections.js",
+      "sha256": "AE67E6420E81C8B7A20536FD65E9F7D30D736BA7841DE1BDE29A5018F171FB87"
+    },
+    {
+      "path": "frontend/control-model.js",
+      "sha256": "F58DC7D4E8F90C751DF77B7042DE753B058AD241C969151D09A6AFF263ACD128"
+    },
+    {
+      "path": "frontend/control-presentation.js",
+      "sha256": "A4A6BF5D67898470BAFA549DE8C5CC32223BAEC12CA59C72AB5C5B0C9F9E2C2E"
+    },
+    {
+      "path": "frontend/credential-state.js",
+      "sha256": "A9FA277DEF4CBC31E20E6890D258D39CF78BB0A9D79BFC1605207963DE28CECA"
+    },
+    {
+      "path": "frontend/detail-chunks.js",
+      "sha256": "87718DA2307E4E3C43F660371952C6AE538A61592C425C22DD9D84317AA4DECE"
+    },
+    {
+      "path": "frontend/detail-refresh.js",
+      "sha256": "34DF6D988B8602282CADEF8275FE5F6796507ABCD0CEBB158046565FD1FE7381"
+    },
+    {
+      "path": "frontend/details.html",
+      "sha256": "AEF1EBFC02D8DBC027A782A8837DD0A07084F4C26B366FDE80F51017F7D03E2E"
+    },
+    {
+      "path": "frontend/details.js",
+      "sha256": "58CBEE9A529F79FC8A31A526D060520A7E9F2AD892C0C4DA4150009139139D63"
+    },
+    {
+      "path": "frontend/dom-text.js",
+      "sha256": "15BB6FFA491E8BC1216CF86F15840BC2B15A9981871CD6F42FD1D8ED84E1B5E0"
+    },
+    {
+      "path": "frontend/downloads.js",
+      "sha256": "0FB2B61C77C58F76475E252C3C8EC30DBED8BBD598E4F3D92CDA9AD913F76861"
+    },
+    {
+      "path": "frontend/format.js",
+      "sha256": "AB2CEAD944BE4E9B7C4F598E2793BB1F5DCA8A6F3E89AADE51ECE9BC35C4C59B"
+    },
+    {
+      "path": "frontend/hf-credentials.js",
+      "sha256": "E5990BA5B6623C3DAF982E40B1758085BF7D271D55630ED21962264957146233"
+    },
+    {
+      "path": "frontend/index.html",
+      "sha256": "F0304ECF049DC05F8D5669B413683E678E4ED4AC170AD5CBDD5CAD43550E14EC"
+    },
+    {
+      "path": "frontend/list-model.js",
+      "sha256": "4747C00DD15F4845F92EE9EDE6C9CEA053D93A1B8933DD919F150D4D282D4C9A"
+    },
+    {
+      "path": "frontend/list-refresh.js",
+      "sha256": "FA3985699B1BC1E4C31D18F010F665B8904ECF5966949E56FA0B3A4D76A670DC"
+    },
+    {
+      "path": "frontend/styles.css",
+      "sha256": "EE5E131537959E184784E259C9A270DD07358733B1631E489A346E755F694295"
+    },
+    {
+      "path": "frontend/submission-gate.js",
+      "sha256": "7CDC6CF569C16F90AB1651C342245FA63448F300F83FB114286DD75D0F586A8B"
+    },
+    {
+      "path": "go.mod",
+      "sha256": "C7705C66EA7E981C76F4C5DA7534B231658D75ED67B5123BB7890A697944DB90"
+    },
+    {
+      "path": "go.sum",
+      "sha256": "8DB3D7C6BB03F449EA27EB139BE2A55912E2E409A50922274171436FDF914555"
+    },
+    {
+      "path": "internal/credentials/vault_windows.go",
+      "sha256": "F9D2E1AB0C22F262737C1818A7E8037D36B78A5115CCC543A28D3F2FDCCAF06E"
+    },
+    {
+      "path": "internal/credentials/vault_windows_test.go",
+      "sha256": "5C2DDC28D707DBF89FE60236DC6CD341CFC3AAD5901FD3D6577E3BF61E78D643"
+    },
+    {
+      "path": "internal/diagnostics/redact.go",
+      "sha256": "731055FAE014759B9283C3244F752A12D25B8D2D3ECCFF514D7919A62CFA7BAD"
+    },
+    {
+      "path": "internal/diagnostics/redact_test.go",
+      "sha256": "DB85319453ADA7AF748EED6197E0AEC982FED16B87F9F098D16F077005A427F8"
+    },
+    {
+      "path": "internal/hftest/source.go",
+      "sha256": "2B4A836A5F89F9A8DB9B85925BCAE9D9AE956F8D2C9773231463B0B000A437E9"
+    },
+    {
+      "path": "internal/huggingface/client.go",
+      "sha256": "2A416053C84C6413BFAF9F27C9F63A7686A53AD3213A959439B9DBBD0A3FD2C2"
+    },
+    {
+      "path": "internal/huggingface/client_test.go",
+      "sha256": "4E5EA6D3A4C1101DCAFF8396485A766772BC0C3338968B9780CDEE44872BBB43"
+    },
+    {
+      "path": "internal/huggingface/identity.go",
+      "sha256": "FF2930AC027EB21D6DBACB4E773B2CCEB4169EB7A25C5603C0CB06BAB403A76C"
+    },
+    {
+      "path": "internal/huggingface/identity_test.go",
+      "sha256": "5B6BBEEDD825C38378B5FCB7F0597C9AE55FBB488730E20813DD0FC1D78B51A1"
+    },
+    {
+      "path": "internal/huggingface/redirect_test.go",
+      "sha256": "9DEFCFD37DBB068F557478FFA7602EF32A5CA52B57DDEDCD5F6CFA896C355357"
+    },
+    {
+      "path": "internal/huggingface/session.go",
+      "sha256": "C0EB1EB8121B233C1817FD0700EBA67A2BFF4F1900716E3E2F6C715660FFA1C9"
+    },
+    {
+      "path": "internal/requestlimit/limit.go",
+      "sha256": "C3694222A8789E644B256775FAA96A514D09DBC989019EF0E6BD1F19097CC868"
+    },
+    {
+      "path": "internal/requestlimit/limit_test.go",
+      "sha256": "882B35638BBD210B2429DF1991DD58FB85009E401AB7F4A2CEF49A89EE61718B"
+    },
+    {
+      "path": "internal/requestlimit/shared_test.go",
+      "sha256": "3FB98B50EBCCD62C7C11226AF30132E47F30B15A61FF1851F0B72EE23B48072E"
+    },
+    {
+      "path": "internal/tasks/acceptance_test.go",
+      "sha256": "91BCEB844FA8EF0C7F041FD1075B384195B66B5D4BE643D210E647539E02C26F"
+    },
+    {
+      "path": "internal/tasks/batch.go",
+      "sha256": "14455E9A9C2160AF955C4DF38C5D32956FF4C9AE6C251BED988A1D1C10698A60"
+    },
+    {
+      "path": "internal/tasks/batch_control.go",
+      "sha256": "FBC90A37E8C6CE6616F200B374B6E8AC7C9DD5E61316BC9EA29363FA3EB49575"
+    },
+    {
+      "path": "internal/tasks/batch_control_test.go",
+      "sha256": "86C878196D983D0479CE4E5D539187D72A3C74EE6F4E5874ABAEE4AF7D8AAFBB"
+    },
+    {
+      "path": "internal/tasks/batch_test.go",
+      "sha256": "334781EED4D8CF1A45BF1C5FF15C2B71AFC00C2266F586143FF0FA75A5509B6C"
+    },
+    {
+      "path": "internal/tasks/cleanup_windows.go",
+      "sha256": "5439BE72E65F87E75FC656E1194359E1687182467763C952893703D8DBC879A7"
+    },
+    {
+      "path": "internal/tasks/connections.go",
+      "sha256": "A2AD99D05BFF11523FD4CDA79229C6DEBD6B81F0A0911DA8335E207B86DD543B"
+    },
+    {
+      "path": "internal/tasks/connections_test.go",
+      "sha256": "897908D0D63ED382803D8B639F6389EFB380A8396332BD938BC96A3640763811"
+    },
+    {
+      "path": "internal/tasks/control.go",
+      "sha256": "46F5CF1B3F6D2A19660AC59FA5A6B770D994456DDD7E15E09C4C4DE9AEA1E016"
+    },
+    {
+      "path": "internal/tasks/control_test.go",
+      "sha256": "E077A5C94EDA59A0701FB10B59394B3BE6EBF5E542DF7C6896ADF0B4D5303EA4"
+    },
+    {
+      "path": "internal/tasks/credentials.go",
+      "sha256": "D7DC9DDDC2426CAEAF06057538AB3595B47EB6D5E1A5A9EAF9CBBD3F88530443"
+    },
+    {
+      "path": "internal/tasks/details.go",
+      "sha256": "1DBB20A3B8CE1464D306C957FFF7D2EE9F895BA83E6E4CD23BFD57F088392825"
+    },
+    {
+      "path": "internal/tasks/details_test.go",
+      "sha256": "11790F2359B9F7A273361D256162D17815FC7F89DF83D46C1F76CE92FF10F415"
+    },
+    {
+      "path": "internal/tasks/failure.go",
+      "sha256": "A47017F39C15967EC17650B1FE066BC2263F0C7C59337D12E2C3AA0A3C7B50DC"
+    },
+    {
+      "path": "internal/tasks/failure_test.go",
+      "sha256": "54B778C7120E0CBF36EF8676D5D4AC4CD38678BD3FF3F1BF4A062E546BA6ED7F"
+    },
+    {
+      "path": "internal/tasks/huggingface_test.go",
+      "sha256": "9421F8BC0303CEC28ECA8A1CE1DB9A201656DE25E9F579083C59215CB099CDB4"
+    },
+    {
+      "path": "internal/tasks/legacy_recovery_test.go",
+      "sha256": "0D8C16F55874B76B57B86C448632F9218CF9FEBCD37B4A2363BE203AA338EBEE"
+    },
+    {
+      "path": "internal/tasks/locate.go",
+      "sha256": "AB8B24F4DFDBDD63996D910A17FF83230305F6A5C57BAF667BE6BD0EE6E7351F"
+    },
+    {
+      "path": "internal/tasks/locate_test.go",
+      "sha256": "1AF9FF718C4841DAFDFA4704E847EC64D33292E36A9F1E7A399B62104EAD02E3"
+    },
+    {
+      "path": "internal/tasks/manager.go",
+      "sha256": "4EDCBF8D3C4CF5B514F5B087C2074D88F4EFCBA1F40F3AD4323BEA2FD2D69DFE"
+    },
+    {
+      "path": "internal/tasks/manager_test.go",
+      "sha256": "7A3BD8EE64CBD2886AB9CB7FA905C0FE0F0991DDD815CF480BA64F79602886A3"
+    },
+    {
+      "path": "internal/tasks/model.go",
+      "sha256": "A6929A5B506F0D3BC1A2996B770C92930E0DC83B1CD9E2001417A993E62E791E"
+    },
+    {
+      "path": "internal/tasks/permissions_windows_test.go",
+      "sha256": "FEF1A53B53FC7677DBDF6C8344081F54773F8C35EBB8483F72A94050109CA2F1"
+    },
+    {
+      "path": "internal/tasks/removal.go",
+      "sha256": "F0CFF1751DE21526AA772C4603D06DE28571C005CAC3AC9A79EF371285E68EE5"
+    },
+    {
+      "path": "internal/tasks/removal_test.go",
+      "sha256": "8CB28A2133228D1E342AE4FE7BF930F4A4165F5045763566FE52E1DAA8E441DE"
+    },
+    {
+      "path": "internal/tasks/store_windows.go",
+      "sha256": "8AFFDD73E333066CCD213D946BA53FE1DAC40C948CB5D170B4A504C8310DF2FC"
+    },
+    {
+      "path": "internal/transfer/connections_test.go",
+      "sha256": "3D697FAE0B9D6ECB9957CB22198A55EE808FF1D9AF907EDA30527AA7FA54284F"
+    },
+    {
+      "path": "internal/transfer/details.go",
+      "sha256": "AEA0C5DA83FD057AE1FAED26AA7F02ECF93FBEDE03DCDE5C377329A3485F8F2A"
+    },
+    {
+      "path": "internal/transfer/details_test.go",
+      "sha256": "B590BDAE7E4DDAD6047DB5FF7FCDD8BE0DDCA58746FDC7D6594C173FFCED5517"
+    },
+    {
+      "path": "internal/transfer/download.go",
+      "sha256": "9DFA4231F82F3784ED7F75886417A65C0C1E5C1690A57FA9C94E5A58F85D4286"
+    },
+    {
+      "path": "internal/transfer/download_test.go",
+      "sha256": "5C205A5BB3B0603F6C459C7A17695688BF96C30D60A683C88B1FDB192D170216"
+    },
+    {
+      "path": "internal/transfer/failure.go",
+      "sha256": "0E7F32FABA178D0577C91D23F06D28B9F8A02F6139650136F9EFFCB83707E150"
+    },
+    {
+      "path": "internal/transfer/http.go",
+      "sha256": "D71D04B169853C7D23F963396279E299FCA54FFCF6735AEB7DA174C82CB18008"
+    },
+    {
+      "path": "internal/transfer/merge.go",
+      "sha256": "BED46EB9B7DDBF0F8D1FF40B9EBD2C415C04DDB1C6CAB936AD013CB6931455F1"
+    },
+    {
+      "path": "internal/transfer/publish_windows.go",
+      "sha256": "D439FC51E98F1363AC0D4D853DFD5E6F6D7C5B1763A6E01A9CC8954CA25FBE59"
+    },
+    {
+      "path": "internal/transfer/recovery.go",
+      "sha256": "2C79BDD73D44D70C9CCAD92949DED31FB8761C2B36EDB5A9CB3BB3B2B2A4E99A"
+    },
+    {
+      "path": "internal/transfer/reliability_test.go",
+      "sha256": "8EB8B41F4826CB0B2097A4684EA6CDB0C00A00A9164CDB18EDE3017F04E93584"
+    },
+    {
+      "path": "internal/transfer/retry.go",
+      "sha256": "32AD7878FD022A9B835530858639B9826BCA3B12A57C1B0A2742850781013CFA"
+    },
+    {
+      "path": "internal/transfer/retry_test.go",
+      "sha256": "49609CB6197EA768E4429FF523B7849433A23D924D2304736D18A1893B848D4F"
+    },
+    {
+      "path": "internal/transfer/types.go",
+      "sha256": "4A984CD2EF2F8697BB815B10EBDA16337CA42228AF557208E061D0A7C4A2F31B"
+    },
+    {
+      "path": "main.go",
+      "sha256": "DA26FE8754DC6F23C9C876D6CA4328EC1B5037BB083A7F3E0289EE04760B4C99"
+    },
+    {
+      "path": "memory_diagnostics.go",
+      "sha256": "4F4FADA8810671DAE292FC0710DAF13FBD6F3D7D9EE3519ADECC8530362A48EA"
+    },
+    {
+      "path": "probe.go",
+      "sha256": "276772A0D47A164ADC232B7776B6780D1116C99D635ADAACFAEE73F1B4BFC674"
+    },
+    {
+      "path": "reveal_windows.go",
+      "sha256": "BEF7958D8ED7B8E10CA74D16FEE1D05EC3C9ED7A69BE322BB865E914CED3BBBA"
+    },
+    {
+      "path": "scripts/acceptance-cleanup/main_windows.go",
+      "sha256": "36832106E877BFE031DFF6B12C323A9B04D184FE73A03B6B5ABC5A6378C4C52D"
+    },
+    {
+      "path": "scripts/acceptance-launcher/main_windows.go",
+      "sha256": "452D5DE007B6DA667E1A0F5FBE8BFDA9E48FBA1D24183CE9F02D2F37315463D8"
+    },
+    {
+      "path": "scripts/acceptance-source/main.go",
+      "sha256": "527FF2A43729AD6A9E63765D5EE9D1FF91C56466DFDFEBCD72D5F3032BEB1345"
+    },
+    {
+      "path": "scripts/analyze-acceptance.py",
+      "sha256": "60F44DE5056D1C6294B2A2807C7598206D6E0AEECABCF9501E1DEDC4EFFEB520"
+    },
+    {
+      "path": "scripts/analyze-concurrency.py",
+      "sha256": "0E01E50D3EDCEDECCA141083588C814528248BFC4B2E2E158498DF9D7BCBF5BD"
+    },
+    {
+      "path": "scripts/analyze-large.py",
+      "sha256": "3635664BABE48CC839F0B4BAE1E5F951B0ECBE037B8678615B302A5B20B1ABCB"
+    },
+    {
+      "path": "scripts/analyze-memory-fix.py",
+      "sha256": "1C939833BB1A7425E0D43D06190BD8EF432206A671C14461CD10518D2ED0C143"
+    },
+    {
+      "path": "scripts/analyze-memory-growth.py",
+      "sha256": "AF74E8595B16F9990B3DE7E3D9D2659E050EA27778C8F1692C008AFF687FAD2D"
+    },
+    {
+      "path": "scripts/analyze-v1-acceptance.py",
+      "sha256": "714897478846EC0B19574248611502F361F6FE7416DFB7F725C7C001399678D0"
+    },
+    {
+      "path": "scripts/batch-fixture.py",
+      "sha256": "E911069A41620F676065E21E115C5AA41AC6721122F2C29B18E5D5B7B7E54C34"
+    },
+    {
+      "path": "scripts/build.ps1",
+      "sha256": "580928F943FD64EBD9D302AB7AB05A8060DB24767B75B7F0EF934D6D9EF6587B"
+    },
+    {
+      "path": "scripts/capture-dpi.ps1",
+      "sha256": "F3196774253DE93FE34CD5E23CC57B17097D8CB92A6D5B69363475259443B6C0"
+    },
+    {
+      "path": "scripts/check-resource-budget.py",
+      "sha256": "FF0CC1518E2C05261B8A876915B54C3D12A0824CA3828FF0ECAA3DF70755592F"
+    },
+    {
+      "path": "scripts/concurrency-fixture.py",
+      "sha256": "6A14BB0A434588FBB5DE2517CD43292F9611E2812CAE0A7B3C8B39EA6E25AAE7"
+    },
+    {
+      "path": "scripts/control-fixture.py",
+      "sha256": "9FEB11AA9F83CF1B389D4D60F17139BA01B0EAD4CC41453D0B7E5791A8D92BBC"
+    },
+    {
+      "path": "scripts/details-fixture.py",
+      "sha256": "3BCB1DD6B55B2EAF46F2599399DC3CFB9641B1864E69895842183440106B6A0C"
+    },
+    {
+      "path": "scripts/download-fixture.py",
+      "sha256": "7799258D8FAE4927F48B1312DB0AF10EDB3F4365F21B30520F56BA400874817A"
+    },
+    {
+      "path": "scripts/endurance-fixture.py",
+      "sha256": "0653A6D27BD63F80876C41247EE76F405F06E06F6CE66F7FED78099ED139F288"
+    },
+    {
+      "path": "scripts/ensure-go-toolchain.ps1",
+      "sha256": "BC37A37593681453B5AC0E20863923FACE5198C8858943F6395273607C31D435"
+    },
+    {
+      "path": "scripts/env.ps1",
+      "sha256": "D7D04AB002DB3DD9D515A6DE0E3029DFCAAC1C5F863587DF1F4E78128982ABBF"
+    },
+    {
+      "path": "scripts/failure-fixture.py",
+      "sha256": "33DAE528A2DA045AC190083CE6D5B526726A59D628A630A3B5D68BF41D236352"
+    },
+    {
+      "path": "scripts/hf-validation/link_contract_test.go",
+      "sha256": "FE0A7B4496261C6DCBC05BD4CD4028940814E7BE062EBC66E9458C5FD2D7934D"
+    },
+    {
+      "path": "scripts/hf-validation/main.go",
+      "sha256": "D7288210CC7176D7BC1A575AA1396A8EE8487EB310AA89CD72B335D2222F4DD2"
+    },
+    {
+      "path": "scripts/hf-validation/managed.go",
+      "sha256": "74D1FE7866BF3A38160293E1407C301A7146AFDE93503509D4B6196C11D77FC3"
+    },
+    {
+      "path": "scripts/hf-validation/source_contract_test.go",
+      "sha256": "5E673D0B334EA0869C613EB55677D2DD9863ACAAD1F66000E20DA7A5BFBC1C80"
+    },
+    {
+      "path": "scripts/list-fixture/main.go",
+      "sha256": "67153EE3F7A8A0728070E77DE970EF619D551E419DBA2E053888537902260391"
+    },
+    {
+      "path": "scripts/measure-memory.ps1",
+      "sha256": "B8BD65A8BF4D8A8220BD027FF29A6B581DE35A90284276CA3C402BF8D9661412"
+    },
+    {
+      "path": "scripts/measure-window-cycles.ps1",
+      "sha256": "EEE1E3C52E93C6F58055A6AEDF4535E642CBDB9D1F03CC0E59AA333DEE0B68EE"
+    },
+    {
+      "path": "scripts/package-release.ps1",
+      "sha256": "20F28ECE71B14A3B810EAF5CF9C7D663DA1AD460A37184C7CE86E00FFFEC08C9"
+    },
+    {
+      "path": "scripts/plot-acceptance.py",
+      "sha256": "9CA6DE13BA3EF086B7B49E9718801B9AC6F66D7BFA6E9E0ED7D2C8B5D673A703"
+    },
+    {
+      "path": "scripts/prepare-go-overlay.ps1",
+      "sha256": "22B9CF370B832B6562A59C13BEEBA953564F3153B343B6A995B01CB712D6910F"
+    },
+    {
+      "path": "scripts/test-frontend.ps1",
+      "sha256": "81E6C325AA04FE59BB9FDED2AED7BF372B6B1241037F43B970BABE3064C1DDAF"
+    },
+    {
+      "path": "scripts/test.ps1",
+      "sha256": "BF3E383B809381B15C2854D5BE6DD39A06A67B3432009E82B33DA05C7EF1F649"
+    },
+    {
+      "path": "scripts/verify-large.py",
+      "sha256": "3404C69B37A6E8A9D34CE46DF7D46210503901D07D1105E87AC61EE33A16ABF3"
+    },
+    {
+      "path": "scripts/verify-performance-prefixes.py",
+      "sha256": "ABCC0121FE0F5288D77572705BC7FCEEF7ECD3F94013D59FB742984BEAC93F21"
+    },
+    {
+      "path": "snapshot_feed.go",
+      "sha256": "0F8F53C3BF421EC00D69603B9BA15F09B94A557393C5B92E22807A731C8F018D"
+    },
+    {
+      "path": "snapshot_feed_test.go",
+      "sha256": "46A7EEE561B28EE9CB771771CA06B793B65EA9F97396703D7B22A9A79E1ECCA4"
+    },
+    {
+      "path": "startup_windows.go",
+      "sha256": "AEBFE310CA35533635676E517A1E56ABAC1030666DAF3FB10F3AF4A637ED9919"
+    },
+    {
+      "path": "tests/batch-add.test.mjs",
+      "sha256": "591F377ED34F919748CDFE2276866EE2CC10569CED6D98AE963FAF612CDB4F6F"
+    },
+    {
+      "path": "tests/batch-control.test.mjs",
+      "sha256": "F2375A419CAE2BFC1C64A9AB32099437E1FD98CDE622329DE32161C641B40A63"
+    },
+    {
+      "path": "tests/connections.test.mjs",
+      "sha256": "21339478A6767C80644BC96ABBFD614FB197C6CBE26B86B96F223685DCA01C4C"
+    },
+    {
+      "path": "tests/control-presentation.test.mjs",
+      "sha256": "AE4E4D02E8CEDA5036DF4494A841B5227537515A77CC794AC0253718F53B2636"
+    },
+    {
+      "path": "tests/credential-state.test.mjs",
+      "sha256": "85E67D457EBF71135DEBFA811058207E4EC128AD3BB39123223D13BEB17C29F4"
+    },
+    {
+      "path": "tests/detail-refresh.test.mjs",
+      "sha256": "05268E10909B87715C394A3F8ACA04370D790D4625EA173F16069E5A8D34B5ED"
+    },
+    {
+      "path": "tests/list-model.test.mjs",
+      "sha256": "39BADE9106254398F314AF6DD94E5B9EC177F2C62FFB2A753ADA665CF959E54E"
+    },
+    {
+      "path": "tests/list-refresh.test.mjs",
+      "sha256": "D693DB8FE5404FF7419E9538AB8936031380DC5ECF41B51BC6BB55D51971134E"
+    },
+    {
+      "path": "tests/retry-format.test.mjs",
+      "sha256": "C1B3C7AB8612B63AE7FD63E41562C70DD63B287522FAD4E2C4E3861B7F65FC5B"
+    },
+    {
+      "path": "windows.go",
+      "sha256": "AD5DCFFA41E2C2D4119A4BDABEF89AE87BFA1A1DCC8DEE6DB749B801167308F9"
+    }
+  ]
+}

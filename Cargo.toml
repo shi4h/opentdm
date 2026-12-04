@@ -1,0 +1,11 @@
+# 仅建立独立 Rust 工程入口；具体宿主、依赖及模块拆分在设计确认后加入。
+[package]
+name = "opentdm-v2"
+version = "2.0.0-dev"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+resolver = "2"
+exclude = ["V1"]
