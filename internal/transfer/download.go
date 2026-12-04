@@ -11,9 +11,12 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"opentdm/internal/requestlimit"
 )
 
 type Job struct {
+	ID             string
 	URL            string
 	Directory      string
 	Filename       string
@@ -21,12 +24,45 @@ type Job struct {
 	Meta           Metadata
 	Progress       *Progress
 	Merging        func()
+	Source         Requester
+	ExpectedSHA256 string
+	Connections    int
 }
 
-// Run 限制每任务最多八个工作线程；任一不可恢复错误会取消同任务其他传输，再等待全部落盘退出。
+const DefaultConnections = 8
+const MaxConnections = 32
+
+// ConnectionsFor 限制实际工作上限；零值兼容已有引擎调用，不能安全分段的来源最多一个工作线程。
+func ConnectionsFor(meta Metadata, configured int) (int, error) {
+	if configured == 0 {
+		configured = DefaultConnections
+	}
+	if configured < 1 || configured > MaxConnections {
+		return 0, errors.New("并发数必须是 1～32 的整数")
+	}
+	if !meta.CanResume() {
+		return 1, nil
+	}
+	return configured, nil
+}
+
+// Requester 隔离来源的身份和临时地址处理；返回的响应仍须经过引擎的区间、版本与长度校验。
+type Requester interface {
+	Request(context.Context, map[string]string) (*http.Response, error)
+}
+
+// Run 使用本次调度捕获的并发上限；配置变化不修改活动分块，任一不可恢复错误会取消同任务其他传输。
 func (e *Engine) Run(ctx context.Context, job Job) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	connections, err := ConnectionsFor(job.Meta, job.Connections)
+	if err != nil {
+		return AtStage("准备分块", err)
+	}
+	// 旧无版本分块即使标为完整也可能来自多个响应，必须在打开文件前阻止合并。
+	if err := ValidateRecovery(job.Meta, job.Progress.Snapshot()); err != nil {
+		return AtStage("校验恢复条件", err)
+	}
 	if err := os.MkdirAll(job.ChunkDirectory, 0o700); err != nil {
 		return AtStage("准备分块", fmt.Errorf("创建分块目录：%w", err))
 	}
@@ -42,7 +78,7 @@ func (e *Engine) Run(ctx context.Context, job Job) error {
 	var workers sync.WaitGroup
 	var first sync.Once
 	var failure error
-	for range min(8, len(chunks)) {
+	for range min(connections, len(queue)) {
 		workers.Go(func() {
 			for index := range queue {
 				if ctx.Err() != nil {
@@ -69,45 +105,17 @@ func (e *Engine) Run(ctx context.Context, job Job) error {
 	return AtStage("合并文件", merge(ctx, job))
 }
 
-// downloadChunk 保留原版三次总尝试预算；最后一次失败直接返回，取消可打断退避等待。
-func (e *Engine) downloadChunk(ctx context.Context, job Job, index int, chunk Chunk) error {
-	defer job.Progress.setRetry(index, 0, time.Time{})
-	for attempt := range 3 {
-		// 只有取得工作槽的真实尝试才标为传输中；退避等待不占用“正在传输”的展示状态。
-		job.Progress.setActive(index, true)
-		err := e.transferChunk(ctx, job, index, &chunk)
-		job.Progress.setActive(index, false)
-		if err == nil {
-			chunk.Complete = true
-			job.Progress.set(index, chunk)
-			return nil
-		}
-		if !retryable(err) || attempt == 2 {
-			stage, _, _ := FailureDetails(err)
-			return &Failure{Stage: stage, Chunk: index + 1, Attempts: attempt + 1, Cause: err}
-		}
-		// 读流错误与连接错误共用有限重试，避免断流后直接失败或无限循环。
-		delay := backoff(attempt, e.RetryDelay)
-		job.Progress.setRetry(index, attempt+2, time.Now().Add(delay))
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return errors.New("下载未完成")
-}
-
-// transferChunk 从已落盘位置传输；非 Range 重试先截断并归零，防止重复字节和进度虚增。
+// transferChunk 仅复用可验证前缀；其他来源每次完整重下，防止同长度新版本与旧内容混拼。
 func (e *Engine) transferChunk(ctx context.Context, job Job, index int, chunk *Chunk) (result error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	ctx = requestlimit.Observe(ctx, func(reason string) { job.Progress.setResourceWait(index, reason) })
+	defer job.Progress.setResourceWait(index, "")
 	// 无数据超时属于可重试网络故障；用户退出仍保留普通取消语义，不能被重试吞掉。
 	defer func() {
-		// 超时与同步失败同时发生时，磁盘失败优先，不能被改写为可自动重试的网络超时。
-		if result != nil && !errors.Is(result, ErrCheckpoint) && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		// 超时恰逢写入或同步失败时保留磁盘原因；否则会将不可恢复的磁盘错误误归为可重试超时。
+		stage, _, _ := FailureDetails(result)
+		if result != nil && stage != "写入分块" && !errors.Is(result, ErrCheckpoint) && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 			result = AtStage("读取数据", context.DeadlineExceeded)
 		}
 	}()
@@ -124,7 +132,7 @@ func (e *Engine) transferChunk(ctx context.Context, job Job, index int, chunk *C
 			result = &Failure{Stage: "保存断点", Cause: errors.Join(result, ErrCheckpoint, err)}
 		}
 	}()
-	if !job.Meta.Ranges {
+	if !job.Meta.CanResume() {
 		if err := file.Truncate(0); err != nil {
 			return AtStage("写入分块", err)
 		}
@@ -142,11 +150,16 @@ func (e *Engine) transferChunk(ctx context.Context, job Job, index int, chunk *C
 	// If-Range 让源版本变化转为 200，下面的严格检查会拒绝与原块拼接。
 	if job.Meta.Ranges {
 		headers["Range"] = fmt.Sprintf("bytes=%d-%d", chunk.Start+chunk.Downloaded, chunk.End)
-		if job.Meta.Validator != "" {
+		if job.Meta.CanResume() {
 			headers["If-Range"] = job.Meta.Validator
 		}
 	}
-	resp, err := e.request(ctx, job.URL, headers)
+	var resp *http.Response
+	if job.Source != nil {
+		resp, err = job.Source.Request(ctx, headers)
+	} else {
+		resp, err = e.request(ctx, job.URL, headers)
+	}
 	if err != nil {
 		return AtStage("请求下载", err)
 	}
@@ -196,6 +209,16 @@ func validateResponse(resp *http.Response, meta Metadata, chunk Chunk) error {
 		start, end, total, err := contentRange(resp.Header.Get("Content-Range"))
 		if resp.StatusCode != http.StatusPartialContent || err != nil || start != chunk.Start+chunk.Downloaded || end != chunk.End || total != meta.Size {
 			return errors.New("服务器未返回请求的 Range 区间或源文件已变化，已停止以避免文件损坏")
+		}
+		// 即使服务器错误忽略 If-Range，已回传的版本变化也必须在写入前拒绝。
+		if meta.CanResume() {
+			key := "Last-Modified"
+			if len(meta.Validator) > 0 && meta.Validator[0] == '"' {
+				key = "ETag"
+			}
+			if actual := resp.Header.Get(key); actual != "" && actual != meta.Validator {
+				return errors.New("响应版本与原文件不一致，已停止以避免混合内容")
+			}
 		}
 	} else if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("完整下载需要 HTTP 200，实际为 %d", resp.StatusCode)

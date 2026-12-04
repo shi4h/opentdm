@@ -1,7 +1,9 @@
 import { Window, Call, Events } from '/wails/runtime.js';
-import { bytes, remaining, taskState, errorTime, retryNotice } from './format.js';
+import { bytes, remaining, taskState, errorTime, retryNotice, failureAttempts } from './format.js';
 import { createDetailRefresh } from './detail-refresh.js';
 import { clearChunks, renderChunks } from './detail-chunks.js';
+import { connectionSummary } from './connections.js';
+import { setProperty } from './dom-text.js';
 
 let currentTask;
 let pending;
@@ -38,36 +40,40 @@ function renderTask(task) {
   for (const [id, value] of Object.entries(values)) setText(id, value);
   // 自动重试摘要来自真实工作线程；总进度满时仍必须等待合并成功。
   setText('task-note', retryNotice(task) || (task.state === 'merging' ? '正在合并并保存完整文件…' : taskState(task)));
-  document.querySelector('#task-progress').value = task.downloaded / task.size * 100;
+  // 相同 value/disabled/hidden 仍会产生属性变更；只写变化值以减少长时刷新分配。
+  setProperty(document.querySelector('#task-progress'), 'value', task.downloaded / task.size * 100);
   setText('task-downloaded', `已下载 ${bytes(task.downloaded)}`);
   setText('task-speed', `速度 ${bytes(task.speed)}/s`);
   setText('task-remaining', `剩余时间 ${remaining(task.remaining)}`);
+  setText('task-connections', connectionSummary(task));
   // 错误字段来自脱敏快照，不拼接 HTML；早期记录未保存阶段时明确标为未记录。
-  document.querySelector('#failure-panel').hidden = !task.error;
+  setProperty(document.querySelector('#failure-panel'), 'hidden', !task.error);
   setText('error-stage', task.errorStage || '未记录（早期任务）');
   setText('error-time', errorTime(task.errorAt));
-  setText('error-attempts', task.errorChunk ? `第 ${task.errorChunk} 块，已尝试 ${task.errorAttempts}/3 次` : '不适用或未记录');
+  // 历史错误保留原次数，新错误使用发生时的预算，避免恢复后显示当前策略冒充历史。
+  setText('error-attempts', failureAttempts(task));
   setText('error-reason', task.error || '—');
   const acting = pending?.id === task.id && pending?.revision === refresh.revision();
-  document.querySelector('#copy-diagnostic').disabled = acting || !task.error;
-  document.querySelector('#retry-task').disabled = acting || Boolean(task.operation) || task.state !== 'failed';
-  document.querySelector('#retry-task').textContent = task.operation === 'checking' ? '校验中…' : '重试';
+  setProperty(document.querySelector('#copy-diagnostic'), 'disabled', acting || !task.error);
+  setProperty(document.querySelector('#retry-task'), 'disabled', acting || Boolean(task.operation) || task.state !== 'failed');
+  setText('retry-task', task.operation === 'checking' ? '校验中…' : '重试');
   renderChunks(task);
 }
 
 // renderEmpty 在切换或任务不存在时撤掉旧内容和操作，防止误把上个任务的状态当作新任务。
 function renderEmpty() {
+  setText('task-connections', '选择任务后显示并发设置');
   for (const id of ['task-name', 'task-directory', 'task-size', 'task-ranges']) setText(id, '—');
   setText('task-state', '等待任务信息');
   setText('task-note', '选择下载任务后显示实际进度');
-  document.querySelector('#task-progress').value = 0;
+  setProperty(document.querySelector('#task-progress'), 'value', 0);
   // 失败面板和按钮必须同时清空；只擦文件名仍可能对旧失败任务执行重试。
   setText('task-downloaded', '已下载 —');
   setText('task-speed', '速度 —');
   setText('task-remaining', '剩余时间 —');
-  document.querySelector('#failure-panel').hidden = true;
-  document.querySelector('#copy-diagnostic').disabled = true;
-  document.querySelector('#retry-task').disabled = true;
+  setProperty(document.querySelector('#failure-panel'), 'hidden', true);
+  setProperty(document.querySelector('#copy-diagnostic'), 'disabled', true);
+  setProperty(document.querySelector('#retry-task'), 'disabled', true);
   setText('retry-task', '重试');
   clearChunks();
 }

@@ -2,9 +2,13 @@
 
 适用范围：桌面初版任务 02 的新增下载闭环，2026-11-28。沿用用户已确认的独立数据与紧凑桌面样式。
 
+2026-12-01 修订：下文“三次总尝试”和“Range 即分块”是初版接入记录。V1-01 已改为只有可验证版本才分块，十二次总尝试、三次连续无进展与十分钟累计等待共同限额；见 [现行重试规则](failure-retry.md)。
+
+2026-12-02 修订：V1-03 接入 HF 来源；V1-04 将单任务上限改为默认 8、可选 1～32，并共享普通及 HF 请求额度，见 [HTTP 额度设计](http-request-limits.md)。下文固定八路是初版历史配置。
+
 ## 来源与适配
 
-本机修复源位于 `C:/Users/ASUS/tdm-local-fix`，基础提交 `2ca4507b0c5f6a96016e631902c0b8f563a07b85`，工作区含断流修复。逐文件 SHA-256 记录见 [引擎来源证据](../../artifacts/ticket-02/engine-source.json)，MIT 原文保留在 [第三方许可](../../THIRD-PARTY-NOTICES.md)。没有修改来源仓库或旧 TDM 数据。
+本机修复源位于 `C:/Users/ASUS/tdm-local-fix`，基础提交 `2ca4507b0c5f6a96016e631902c0b8f563a07b85`，工作区含断流修复。逐文件 SHA-256 原始记录路径为 `artifacts/ticket-02/engine-source.json`（当前工作区未保留该 JSON），实施说明见 [任务 02 报告](../reports/ticket-02-download.md)，MIT 原文保留在 [第三方许可](../../THIRD-PARTY-NOTICES.md)。没有修改来源仓库或旧 TDM 数据。
 
 `internal/transfer/` 从该修复版移植 HTTP 传输流程，并按桌面需求重组：
 
@@ -64,3 +68,5 @@ go vet -overlay $overlayFile ./...
 ```
 
 桌面验收使用 `-test-profile ticket-02-gui` 将应用数据隔离到 `artifacts/ticket-02-gui/app-data/`。本地源由 `scripts/download-fixture.py` 提供，实际最终文件大小、SHA-256 与并发证据保存在 `artifacts/ticket-02/`。
+
+2026-12-03：V1-07 对本应用任务库采用版本 2 并在首次写入前备份版本 1。正常完成后的内部块清理与显式删除共用句柄限定的所有权检查；清理失败不影响已经发布文件的完成事实，见 [删除设计](task-removal.md)。

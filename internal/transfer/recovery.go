@@ -9,6 +9,21 @@ import (
 // ErrCheckpoint 表示断点未能同步到磁盘，取消传输时也必须向上报告，不能误报安全暂停。
 var ErrCheckpoint = errors.New("断点同步失败")
 
+// ValidateRecovery 拒绝不可信的历史跨请求布局；只检查，不重新切块或清理旧数据。
+func ValidateRecovery(meta Metadata, chunks []Chunk) error {
+	if meta.CanResume() {
+		return nil
+	}
+	// 无 Range 的历史单块始终以完整响应重下；无版本 Range 的旧块可能已混入多个版本。
+	if len(chunks) != 1 || chunks[0].Start != 0 || chunks[0].End != meta.Size-1 {
+		return errors.New("无可信版本标识的历史分块不能安全拼接，已保留原文件；请另建任务完整下载")
+	}
+	if meta.Ranges && !meta.FullResponse && chunks[0].Downloaded > 0 {
+		return errors.New("历史断点缺少完整响应来源记录，不能确认同一版本，已保留原文件；请另建任务完整下载")
+	}
+	return nil
+}
+
 // Reconcile 只读取本任务分块的实际长度；异常中断后以磁盘事实修正进度，不发起网络或删除文件。
 func Reconcile(directory string, saved []Chunk) (*Progress, bool, error) {
 	chunks := append([]Chunk(nil), saved...)

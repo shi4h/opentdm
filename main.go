@@ -111,7 +111,7 @@ func run() error {
 	return app.Run()
 }
 
-// projectRoot 只接受项目根或 build/bin 的发布布局，防止误放 exe 后向其他目录写数据。
+// projectRoot 接受完整发布包根或源码 build/bin 布局，以文档标记定位数据根，防止单独移动 EXE 后向错误位置写数据。
 func projectRoot() (string, error) {
 	executable, err := os.Executable()
 	if err != nil {
@@ -125,5 +125,5 @@ func projectRoot() (string, error) {
 			return root, nil
 		}
 	}
-	return "", fmt.Errorf("请在 OpenTDM 项目的 build/bin 目录内运行")
+	return "", fmt.Errorf("请完整解压 OpenTDM 发布包，或在项目的 build/bin 目录内运行")
 }

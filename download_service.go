@@ -24,6 +24,35 @@ func (s *DownloadService) Add(request tasks.AddRequest) tasks.AddResult {
 	return s.manager.Add(request)
 }
 
+// AddBatch 返回逐项接收结果；已有成功任务独立存在，最后通知空闲列表读取最新事实。
+func (s *DownloadService) AddBatch(request tasks.BatchAddRequest) tasks.BatchAddResult {
+	defer s.window.EmitEvent("downloads:changed")
+	return s.manager.AddBatch(request)
+}
+
+// ControlBatch 固定调用中的任务身份并返回逐项结果，通知主列表读取实际终态而不另建轮询。
+func (s *DownloadService) ControlBatch(request tasks.BatchControlRequest) tasks.BatchControlResult {
+	defer s.window.EmitEvent("downloads:changed")
+	return s.manager.ControlBatch(request)
+}
+
+// HFTokenStatus 只向凭据窗口返回配置状态，不向前端回传已经保存的 Token。
+func (s *DownloadService) HFTokenStatus() tasks.CredentialStatus { return s.manager.HFTokenStatus() }
+
+// SaveHFToken 将显式输入交给当前用户凭据存储，返回值不包含输入内容。
+func (s *DownloadService) SaveHFToken(token string) tasks.ActionResult {
+	return s.manager.SaveHFToken(token)
+}
+
+// ClearHFToken 只清除本应用配置，保留任务、断点及最终文件。
+func (s *DownloadService) ClearHFToken() tasks.ActionResult { return s.manager.ClearHFToken() }
+
+// SetConnections 仅更新选定任务的持久化上限，通知空闲主列表读取结果，不改变活动传输。
+func (s *DownloadService) SetConnections(request tasks.ConnectionsRequest) tasks.ActionResult {
+	defer s.window.EmitEvent("downloads:changed")
+	return s.manager.SetConnections(request)
+}
+
 // Snapshot 保留单次脱敏查询入口；主列表订阅使用带版本的 ReadList，避免读取与推送乱序。
 func (s *DownloadService) Snapshot() tasks.Snapshot { return s.manager.Snapshot() }
 

@@ -9,19 +9,22 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
 
 	"opentdm/internal/diagnostics"
+	"opentdm/internal/huggingface"
 	"opentdm/internal/transfer"
 )
 
 type AddRequest struct {
-	Submission string `json:"submission"`
-	URL        string `json:"url"`
-	Directory  string `json:"directory"`
-	Filename   string `json:"filename"`
+	Connections *int   `json:"connections,omitempty"`
+	Submission  string `json:"submission"`
+	URL         string `json:"url"`
+	Directory   string `json:"directory"`
+	Filename    string `json:"filename"`
 }
 type AddResult struct {
 	ID    string `json:"id"`
@@ -34,39 +37,49 @@ type ActionResult struct {
 	Notice string `json:"notice"`
 }
 type Record struct {
-	ID            string            `json:"id"`
-	Submission    string            `json:"submission"`
-	Fingerprint   string            `json:"fingerprint"`
-	URL           string            `json:"url"`
-	Directory     string            `json:"directory"`
-	Meta          transfer.Metadata `json:"meta"`
-	State         string            `json:"state"`
-	Error         string            `json:"error"`
-	ErrorAt       time.Time         `json:"errorAt"`
-	ErrorStage    string            `json:"errorStage,omitempty"`
-	ErrorChunk    int               `json:"errorChunk,omitempty"`
-	ErrorAttempts int               `json:"errorAttempts,omitempty"`
-	Chunks        []transfer.Chunk  `json:"chunks"`
+	Removing          bool                  `json:"removing,omitempty"`
+	Connections       int                   `json:"connections,omitempty"`
+	HuggingFace       *huggingface.Identity `json:"huggingFace,omitempty"`
+	ID                string                `json:"id"`
+	Submission        string                `json:"submission"`
+	Fingerprint       string                `json:"fingerprint"`
+	URL               string                `json:"url"`
+	Directory         string                `json:"directory"`
+	Meta              transfer.Metadata     `json:"meta"`
+	State             string                `json:"state"`
+	Error             string                `json:"error"`
+	ErrorAt           time.Time             `json:"errorAt"`
+	ErrorStage        string                `json:"errorStage,omitempty"`
+	ErrorChunk        int                   `json:"errorChunk,omitempty"`
+	ErrorAttempts     int                   `json:"errorAttempts,omitempty"`
+	ErrorAttemptLimit int                   `json:"errorAttemptLimit,omitempty"`
+	Chunks            []transfer.Chunk      `json:"chunks"`
 }
 type TaskView struct {
-	ID            string               `json:"id"`
-	Filename      string               `json:"filename"`
-	Directory     string               `json:"directory"`
-	State         string               `json:"state"`
-	Size          int64                `json:"size"`
-	Downloaded    int64                `json:"downloaded"`
-	Speed         int64                `json:"speed"`
-	Remaining     int64                `json:"remaining"`
-	Ranges        bool                 `json:"ranges"`
-	Error         string               `json:"error"`
-	ErrorAt       time.Time            `json:"errorAt"`
-	ErrorStage    string               `json:"errorStage"`
-	ErrorChunk    int                  `json:"errorChunk"`
-	ErrorAttempts int                  `json:"errorAttempts"`
-	Retry         transfer.RetryStatus `json:"retry"`
-	Operation     string               `json:"operation"`
-	Notice        string               `json:"notice"`
-	Restart       bool                 `json:"restart"`
+	Removing           bool                 `json:"removing"`
+	Connections        int                  `json:"connections"`
+	RunningConnections int                  `json:"runningConnections"`
+	ActiveTransfers    int                  `json:"activeTransfers"`
+	WaitingResources   int                  `json:"waitingResources"`
+	ID                 string               `json:"id"`
+	Filename           string               `json:"filename"`
+	Directory          string               `json:"directory"`
+	State              string               `json:"state"`
+	Size               int64                `json:"size"`
+	Downloaded         int64                `json:"downloaded"`
+	Speed              int64                `json:"speed"`
+	Remaining          int64                `json:"remaining"`
+	Ranges             bool                 `json:"ranges"`
+	Error              string               `json:"error"`
+	ErrorAt            time.Time            `json:"errorAt"`
+	ErrorStage         string               `json:"errorStage"`
+	ErrorChunk         int                  `json:"errorChunk"`
+	ErrorAttempts      int                  `json:"errorAttempts"`
+	ErrorAttemptLimit  int                  `json:"errorAttemptLimit"`
+	Retry              transfer.RetryStatus `json:"retry"`
+	Operation          string               `json:"operation"`
+	Notice             string               `json:"notice"`
+	Restart            bool                 `json:"restart"`
 }
 type Snapshot struct {
 	Tasks            []TaskView `json:"tasks"`
@@ -129,7 +142,12 @@ func writableDirectory(directory string) (string, error) {
 
 // fingerprint 绑定一次提交的全部内容，避免相同幂等键被不同表单误用。
 func fingerprint(request AddRequest) string {
-	sum := sha256.Sum256([]byte(request.URL + "\x00" + request.Directory + "\x00" + request.Filename))
+	value := request.URL + "\x00" + request.Directory + "\x00" + request.Filename
+	// 默认八路保持旧提交键的指纹算法；显式其他配置不能复用同一次不同内容的提交。
+	if request.Connections != nil && *request.Connections != transfer.DefaultConnections {
+		value += "\x00connections=" + strconv.Itoa(*request.Connections)
+	}
+	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:])
 }
 

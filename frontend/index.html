@@ -14,7 +14,9 @@
     <button id="pause" disabled title="选择排队或下载中的任务后暂停">暂停</button>
     <button id="resume" disabled title="选择已暂停的任务后继续">继续</button>
     <button id="retry" disabled title="选择失败任务，校验后重试原任务">重试</button>
+    <button id="remove" disabled aria-haspopup="dialog" title="删除记录和临时分块，保留最终文件">删除任务</button>
     <button id="details" disabled>查看详情</button>
+    <button id="configure-connections" disabled aria-haspopup="dialog">并发设置</button>
     <button id="locate" disabled title="选择当前分类中的已完成任务后定位文件">打开所在目录</button>
     <span class="toolbar-note">HTTP 下载</span>
   </header>
@@ -26,12 +28,14 @@
       <button data-filter="已暂停"><span>已暂停</span><span>0</span></button>
       <button data-filter="已完成"><span>已完成</span><span>0</span></button>
       <button data-filter="失败"><span>失败</span><span>0</span></button>
+      <div class="credential-entry"><button id="hf-credentials" aria-haspopup="dialog">HF 凭据</button><p class="section-note">模型下载可选</p></div>
     </nav>
     <main class="task-pane">
       <div class="pane-heading"><h1 id="filter-title">全部任务</h1><span id="visible-count">0 个任务</span></div>
+      <p id="selection-summary" class="selection-summary">未勾选；操作当前焦点任务。空格切换勾选，Ctrl+A 全选可见任务。</p>
       <div class="table-area">
         <table aria-label="下载任务列表">
-          <thead><tr><th class="filename">文件名称</th><th>状态</th><th>大小</th><th>进度</th><th>速度</th><th>剩余时间</th></tr></thead>
+          <thead><tr><th class="selection-cell"><input id="select-visible" type="checkbox" aria-label="全选当前可见任务"></th><th class="filename">文件名称</th><th>状态</th><th>大小</th><th>进度</th><th>速度</th><th>剩余时间</th></tr></thead>
           <tbody id="tasks"></tbody>
         </table>
         <div class="empty-state">
@@ -43,25 +47,79 @@
       </div>
       <p id="task-notice" class="feedback success" role="status" aria-live="polite"></p>
       <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+      <div id="control-feedback" class="control-feedback" hidden><span id="control-status" role="status" aria-live="polite"></span><button id="control-results-open" disabled aria-haspopup="dialog">操作结果</button></div>
     </main>
   </div>
   <footer class="statusbar"><span id="total-count">任务 0</span><span id="active-count" title="包含排队、传输和合并中的任务">下载中 0</span><span id="total-speed">总速度 0 B/s</span><span class="status-end" id="status">就绪</span></footer>
+  <dialog id="control-results-dialog" aria-labelledby="control-results-summary">
+    <h2 id="control-results-summary" tabindex="-1"></h2>
+    <p id="control-results-note" class="section-note">结果对应点击时的任务；继续或重试成功表示已校验并入队，下载进度以列表为准。</p>
+    <div id="control-results-table" class="batch-results-table" tabindex="0" role="region" aria-label="本次批量操作结果"><table><thead><tr><th>文件</th><th>结果</th><th>说明</th></tr></thead><tbody id="control-result-rows"></tbody></table></div>
+    <div class="control-pagination"><button id="control-prev">上一页</button><span id="control-page"></span><button id="control-next">下一页</button></div>
+    <div class="form-actions"><button id="control-results-close">关闭结果</button></div>
+  </dialog>
+  <dialog id="remove-dialog" aria-labelledby="remove-summary" aria-describedby="remove-consequence">
+    <h2 id="remove-summary"></h2>
+    <p id="remove-consequence" class="section-note"></p>
+    <p id="remove-targets" class="section-note removal-targets"></p>
+    <div class="form-actions"><button id="remove-cancel">取消</button><button id="remove-confirm">删除任务，保留文件</button></div>
+  </dialog>
   <template id="add-template"><dialog id="add-dialog" aria-labelledby="add-title">
     <form id="add-form" novalidate>
       <h2 id="add-title">新增下载</h2>
       <p class="section-note">下载前校验链接和保存位置；已有文件不会被覆盖。</p>
+      <div class="add-mode" role="group" aria-label="新增方式"><button id="add-single-mode" type="button" aria-pressed="true">单个链接</button><button id="add-batch-mode" type="button" aria-pressed="false">批量链接</button></div>
       <p id="form-error" class="form-error" role="alert" tabindex="-1"></p>
+      <div id="single-source">
       <label for="url">下载链接</label>
       <input id="url" name="url" type="url" placeholder="https://example.com/file.zip" required aria-describedby="url-error" autocomplete="off" spellcheck="false">
       <p id="url-error" class="field-error"></p>
+      </div>
+      <div id="batch-source" hidden>
+        <label for="batch-urls"><span id="batch-input-title">下载链接</span> <span class="section-note">（每行一个，最多 100 条）</span></label>
+        <textarea id="batch-urls" rows="5" maxlength="262144" spellcheck="false" autocomplete="off" aria-describedby="batch-urls-error batch-help"></textarea>
+        <p id="batch-urls-error" class="field-error" role="alert"></p>
+        <p id="batch-help" class="section-note">空行会忽略。已接收项独立创建任务；关闭表单不取消本次提交。</p>
+      </div>
       <label for="directory">保存目录</label>
       <div class="directory-input"><input id="directory" name="directory" required aria-describedby="directory-error" spellcheck="false"><button id="choose-directory" type="button">选择目录…</button></div>
       <p id="directory-error" class="field-error"></p>
-      <label for="filename-input">文件名 <span class="section-note">（可选，留空使用下载源名称）</span></label>
+      <div id="single-filename"><label for="filename-input">文件名 <span class="section-note">（可选，留空使用下载源名称）</span></label>
       <input id="filename-input" name="filename" aria-describedby="filename-error" autocomplete="off" spellcheck="false">
-      <p id="filename-error" class="field-error"></p>
+      <p id="filename-error" class="field-error"></p></div>
+      <label for="connections-input">并发上限 <span class="section-note">（1～32，默认 8）</span></label>
+      <input id="connections-input" name="connections" type="number" min="1" max="32" step="1" value="8" required aria-describedby="connections-error connections-help">
+      <p id="connections-error" class="field-error"></p>
+      <p id="connections-help" class="section-note">实际并发受下载源和可用额度限制；较高设置不保证更快。</p>
+      <section id="batch-results" hidden aria-labelledby="batch-summary">
+        <h2 id="batch-summary" tabindex="-1"></h2>
+        <p class="section-note">“已接收”表示任务已创建，不代表文件已下载完成。未接收项可重试或单独修正。</p>
+        <div class="batch-results-table" tabindex="0" role="region" aria-label="批量接收结果，可滚动查看"><table><thead><tr><th>原行号</th><th>结果</th><th>说明</th><th>操作</th></tr></thead><tbody id="batch-result-rows"></tbody></table></div>
+      </section>
       <p id="submit-status" class="section-note" role="status" aria-live="polite"></p>
-      <div class="form-actions"><button id="cancel-add" type="button">取消</button><button class="primary" id="submit-add" type="submit">开始下载</button></div>
+      <div class="form-actions"><button id="batch-new" type="button" hidden>新一批</button><button id="cancel-add" type="button">取消</button><button class="primary" id="submit-add" type="submit">开始下载</button></div>
+    </form>
+  </dialog></template>
+  <template id="connections-template"><dialog id="connections-dialog" aria-labelledby="connections-title"><form id="connections-form" novalidate>
+    <h2 id="connections-title">任务并发设置</h2>
+    <p id="connections-task" class="section-note"></p>
+    <p id="connections-note" class="section-note"></p>
+    <label for="task-connections-input">并发上限 <span class="section-note">（1～32）</span></label>
+    <input id="task-connections-input" type="number" min="1" max="32" step="1" required aria-describedby="task-connections-error">
+    <p id="task-connections-error" class="field-error" role="alert"></p>
+    <div class="form-actions"><button id="connections-close" type="button">关闭</button><button id="connections-save" class="primary" type="submit">保存设置</button></div>
+  </form></dialog></template>
+  <template id="hf-template"><dialog id="hf-dialog" aria-labelledby="hf-title">
+    <form id="hf-form" novalidate>
+      <h2 id="hf-title">HuggingFace 凭据</h2>
+      <p class="section-note">用于下载你的账号已有权限访问的模型文件。凭据由当前 Windows 用户保护，保存后不回显。</p>
+      <p id="hf-status" class="section-note" role="status" aria-live="polite"></p>
+      <label for="hf-token">HF Token <span class="section-note">（保存新值可替换）</span></label>
+      <input id="hf-token" type="password" maxlength="2048" autocomplete="off" spellcheck="false" aria-describedby="hf-error" placeholder="hf_…">
+      <p id="hf-error" class="form-error" role="alert"></p>
+      <p id="hf-notice" class="section-note" role="status" aria-live="polite"></p>
+      <p class="section-note">清除凭据不会删除任务或文件。失败任务请在修改设置后手动重试。</p>
+      <div class="form-actions"><button id="hf-clear" type="button" disabled>清除凭据</button><button id="hf-close" type="button">关闭</button><button id="hf-save" type="submit" class="primary">保存 Token</button></div>
     </form>
   </dialog></template>
 </body>

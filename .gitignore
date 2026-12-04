@@ -2,6 +2,8 @@
 .tools/
 data/
 build/bin/
+dist/
+artifacts/
 *.syso
 
 # Python 验证脚本生成的缓存无需纳入源码版本管理。

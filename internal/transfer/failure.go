@@ -8,10 +8,11 @@ import (
 
 // Failure 保留机器可读的失败阶段及失败分块尝试次数，Unwrap 保持原有取消与重试分类有效。
 type Failure struct {
-	Stage    string
-	Chunk    int
-	Attempts int
-	Cause    error
+	Stage        string
+	Chunk        int
+	Attempts     int
+	AttemptLimit int
+	Cause        error
 }
 
 // Error 保留具体原因；任务层负责脱敏后才能持久化或显示，不将原始错误直接送给界面。
@@ -46,9 +47,19 @@ func FailureDetails(err error) (string, int, int) {
 	return "下载", 0, 0
 }
 
+// FailureAttemptLimit 仅返回错误发生时记录的预算；没有该字段的历史错误不能套用当前策略。
+func FailureAttemptLimit(err error) int {
+	var failure *Failure
+	if errors.As(err, &failure) {
+		return failure.AttemptLimit
+	}
+	return 0
+}
+
 type RetryStatus struct {
 	Waiting int       `json:"waiting"`
 	Attempt int       `json:"attempt"`
+	Limit   int       `json:"limit"`
 	At      time.Time `json:"at"`
 }
 
@@ -63,7 +74,7 @@ func (p *Progress) setRetry(index, attempt int, at time.Time) {
 	if p.retries == nil {
 		p.retries = make(map[int]RetryStatus)
 	}
-	p.retries[index] = RetryStatus{Attempt: attempt, At: at}
+	p.retries[index] = RetryStatus{Attempt: attempt, Limit: MaxChunkAttempts, At: at}
 }
 
 // RetrySnapshot 汇总等待分块数和最近一次重试时刻；计数属于分块，不冒充整个任务只请求三次。
@@ -73,7 +84,7 @@ func (p *Progress) RetrySnapshot() RetryStatus {
 	result := RetryStatus{Waiting: len(p.retries)}
 	for _, retry := range p.retries {
 		if result.At.IsZero() || retry.At.Before(result.At) {
-			result.At, result.Attempt = retry.At, retry.Attempt
+			result.At, result.Attempt, result.Limit = retry.At, retry.Attempt, retry.Limit
 		}
 	}
 	return result

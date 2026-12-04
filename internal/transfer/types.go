@@ -3,6 +3,8 @@
 package transfer
 
 import (
+	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -11,6 +13,26 @@ type Metadata struct {
 	Size      int64  `json:"size"`
 	Ranges    bool   `json:"ranges"`
 	Validator string `json:"validator"`
+	// FullResponse 标记新版完整响应策略，区分可能已跨请求混拼的无标记历史断点。
+	FullResponse bool `json:"fullResponse,omitempty"`
+}
+
+// CanResume 只接受强 ETag 或合法 HTTP 日期，避免弱标签、畸形头和空值被当成可验证版本。
+func (m Metadata) CanResume() bool {
+	if !m.Ranges {
+		return false
+	}
+	if len(m.Validator) >= 2 && strings.HasPrefix(m.Validator, `"`) && strings.HasSuffix(m.Validator, `"`) && !strings.ContainsAny(m.Validator, "\r\n") {
+		// ETag 内部不能包含引号或控制字符；仅首尾带引号不足以证明是合法强标签。
+		for _, value := range []byte(m.Validator[1 : len(m.Validator)-1]) {
+			if value == '"' || value < 0x21 || value == 0x7f {
+				return false
+			}
+		}
+		return true
+	}
+	_, err := http.ParseTime(m.Validator)
+	return err == nil
 }
 
 type Chunk struct {
@@ -22,16 +44,17 @@ type Chunk struct {
 
 // Progress 把工作线程的可变字节计数与管理器快照隔离，避免界面读取发生数据竞争。
 type Progress struct {
-	mu      sync.Mutex
-	chunks  []Chunk
-	retries map[int]RetryStatus
-	active  map[int]bool
+	mu        sync.Mutex
+	chunks    []Chunk
+	retries   map[int]RetryStatus
+	active    map[int]bool
+	resources map[int]string
 }
 
-// NewProgress 平均分配至多 32 个非空区间；余数分摊，防止原实现产生第 33 块。
+// NewProgress 只为可安全拼接的来源分块；无版本源单块完整读取，避免重试时混入不同版本。
 func NewProgress(meta Metadata) *Progress {
 	n := int64(1)
-	if meta.Ranges {
+	if meta.CanResume() {
 		n = min(32, meta.Size)
 	}
 	chunks := make([]Chunk, n)

@@ -40,49 +40,16 @@ func (m *Manager) reconcile(item *task) error {
 	return nil
 }
 
-// Pause 取消单任务并等待网络、文件同步与任务保存；并发重复暂停等待同一结果，不额外派发工作。
+// Pause 与批量暂停共用调度边界；重复暂停等待同一次落盘结果，不重复取消传输。
 func (m *Manager) Pause(id string) ActionResult {
 	m.mu.Lock()
-	item := m.findLocked(id)
-	if item == nil || m.closing || m.storageError != "" {
-		m.mu.Unlock()
-		return ActionResult{Error: "任务不存在、正在退出或任务库不可写"}
-	}
-	if item.operation != "" && item.operation != "pausing" {
-		m.mu.Unlock()
-		return ActionResult{Error: "任务正在处理其他操作，请稍后重试"}
-	}
-	// 排队任务尚无工作线程，在调度锁内保存暂停，防止槽位释放时抢先开始传输。
-	if item.record.State == "queued" || item.record.State == "paused" {
-		previous := item.record.State
-		item.record.State = "paused"
-		if err := m.saveLocked(); err != nil {
-			item.record.State = previous
-			m.mu.Unlock()
-			return ActionResult{Error: "暂停保存失败：" + publicError(err)}
-		}
-		m.mu.Unlock()
-		return ActionResult{Notice: "任务已暂停。"}
-	}
-	if item.record.State != "downloading" {
-		m.mu.Unlock()
-		return ActionResult{Error: "当前状态不能暂停；合并中的任务请等待完成或使用保存退出"}
-	}
-	item.operation = "pausing"
-	item.cancel()
-	done := item.done
+	results, waits := m.pauseTargetsLocked([]string{id}, true)
 	m.mu.Unlock()
-	<-done
-	// 工作线程关闭 done 前完成保存；保存失败时返回错误，不能把停止网络当作安全暂停。
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.storageError != "" {
-		return ActionResult{Error: "传输已停止，但任务保存失败：" + m.storageError}
+	if flight := waits[0]; flight != nil {
+		<-flight.done
+		return flight.result
 	}
-	if item.record.State != "paused" {
-		return ActionResult{Error: "未能暂停：" + item.record.Error}
-	}
-	return ActionResult{Notice: "任务已暂停，断点已保存。"}
+	return results[0].ActionResult
 }
 
 // Resume 核对断点和源版本后才入队；校验期间占有操作身份并纳入退出等待，不占下载槽位。
@@ -112,8 +79,31 @@ func (m *Manager) recoverTask(id, expectedState string) ActionResult {
 	record := item.record
 	m.mu.Unlock()
 	defer m.workers.Done()
-	// 网络探测不持管理锁；其他任务和窗口继续响应，退出可通过全局上下文取消探测。
-	meta, err := m.engine.Probe(m.ctx, record.URL)
+	return m.recoverReserved(item, record)
+}
+
+// probeRecovery 复用新增准备额度，单项与多批恢复总共最多四路；退出能取消排队和真实网络。
+func (m *Manager) probeRecovery(record Record) (transfer.Metadata, error) {
+	select {
+	case m.addSlots <- struct{}{}:
+		defer func() { <-m.addSlots }()
+	case <-m.ctx.Done():
+		return transfer.Metadata{}, m.ctx.Err()
+	}
+	// 额度与取消同时就绪时仍检查退出，避免退出后启动新的源探测。
+	if err := m.ctx.Err(); err != nil {
+		return transfer.Metadata{}, err
+	}
+	if record.HuggingFace != nil {
+		return m.hf.Revalidate(m.ctx, *record.HuggingFace, m.engine)
+	}
+	return m.engine.Probe(m.ctx, record.URL)
+}
+
+// recoverReserved 只处理已在锁内取得 checking 身份的任务；单项与批量共享全部断点和版本校验。
+func (m *Manager) recoverReserved(item *task, record Record) ActionResult {
+	expectedState := record.State
+	meta, err := m.probeRecovery(record)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer func() { item.operation = "" }()
@@ -121,7 +111,12 @@ func (m *Manager) recoverTask(id, expectedState string) ActionResult {
 		return ActionResult{Error: "正在停止任务，未继续下载"}
 	}
 	if err == nil {
-		err = transfer.AtStage("校验恢复条件", validateResume(record, meta))
+		// 固定 HF 身份已校验时允许 CDN 更换校验器；普通旧任务仍严格比较原 HTTP 版本。
+		checkRecord := record
+		if record.HuggingFace != nil && record.Meta.CanResume() == meta.CanResume() {
+			checkRecord.Meta.Validator = meta.Validator
+		}
+		err = transfer.AtStage("校验恢复条件", validateResume(checkRecord, meta))
 	}
 	if err != nil {
 		return m.recoveryFailureLocked(item, expectedState, "探测下载源", err)
@@ -131,9 +126,13 @@ func (m *Manager) recoverTask(id, expectedState string) ActionResult {
 	if err := m.reconcile(item); err != nil {
 		return m.recoveryFailureLocked(item, expectedState, "核对分块", err)
 	}
+	// 旧无版本布局可能已经混拼；先拒绝并保留现场，不能在 Restart 中直接截掉用户断点。
+	if err := transfer.ValidateRecovery(record.Meta, item.progress.Snapshot()); err != nil {
+		return m.recoveryFailureLocked(item, expectedState, "校验恢复条件", err)
+	}
 	// 没有版本标识时同长度不代表同内容；保留任务身份，完整重下而不跨会话拼接。
 	downloaded := downloadedBytes(item.progress)
-	if (!meta.Ranges || meta.Validator == "") && downloaded > 0 && downloaded < meta.Size {
+	if !meta.CanResume() && downloaded > 0 && downloaded < meta.Size {
 		if err := transfer.Restart(filepath.Join(m.store.directory, "chunks", record.ID), item.progress); err != nil {
 			return m.recoveryFailureLocked(item, expectedState, "准备重下", err)
 		}
@@ -143,9 +142,15 @@ func (m *Manager) recoverTask(id, expectedState string) ActionResult {
 	if downloaded == meta.Size {
 		item.notice = "分块已完整，本次重新合并文件。"
 	}
+	previousMeta := item.record.Meta
+	if record.HuggingFace != nil {
+		meta.Filename = record.Meta.Filename
+		item.record.Meta = meta
+	}
 	item.record.State = "queued"
 	if err := m.saveLocked(); err != nil {
 		item.record.State = expectedState
+		item.record.Meta = previousMeta
 		return ActionResult{Error: "继续保存失败，尚未入队：" + publicError(err)}
 	}
 	item.operation = ""

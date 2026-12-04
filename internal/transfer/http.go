@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"opentdm/internal/requestlimit"
 )
 
 type Engine struct {
@@ -21,21 +23,39 @@ type Engine struct {
 	RetryDelay  time.Duration
 	IdleTimeout time.Duration
 }
-type remoteError struct{ status int }
+type remoteError struct {
+	status  int
+	retryAt time.Time
+}
 
 // Error 仅提供状态码，避免网络错误把带凭据的 URL 暴露给界面和日志。
 func (e remoteError) Error() string { return fmt.Sprintf("服务器返回 HTTP %d", e.status) }
 
 // New 沿用 TDM 的连接和退避默认值；共享连接池只服务本应用 HTTP 下载。
 func New() *Engine {
+	return NewWithClient(NewHTTPClient())
+}
+
+// NewWithClient 允许管理器让普通下载与 HF 复用同一受限连接池，测试也可在此注入受控网络。
+func NewWithClient(client *http.Client) *Engine {
+	return &Engine{client: client, RetryDelay: 2 * time.Second, IdleTimeout: 30 * time.Second}
+}
+
+// NewHTTPClient 让普通下载与可信来源适配共用连接参数，各自持有连接池与重定向策略。
+func NewHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second,
-		IdleConnTimeout: 90 * time.Second, MaxIdleConns: 32, MaxIdleConnsPerHost: 24,
+		IdleConnTimeout: 90 * time.Second, MaxIdleConns: 64, MaxIdleConnsPerHost: 32,
 		DisableCompression: true,
 	}
-	return &Engine{client: &http.Client{Transport: transport}, RetryDelay: 2 * time.Second, IdleTimeout: 30 * time.Second}
+	return &http.Client{Transport: requestlimit.New(requestlimit.DefaultConfig).Wrap(transport)}
+}
+
+// HTTPError 保留状态与等待时间，供来源适配在不暴露远端正文的情况下参与同一重试预算。
+func HTTPError(status int, headers http.Header) error {
+	return remoteError{status: status, retryAt: parseRetryAfter(headers.Get("Retry-After"), time.Now())}
 }
 
 // Close 释放本应用连接池；只在所有工作线程退出后调用，不影响其他应用网络。
@@ -72,7 +92,7 @@ func (e *Engine) request(ctx context.Context, raw string, headers map[string]str
 	}
 	if resp.StatusCode >= 400 {
 		resp.Body.Close()
-		return nil, remoteError{resp.StatusCode}
+		return nil, HTTPError(resp.StatusCode, resp.Header)
 	}
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 		resp.Body.Close()
@@ -113,9 +133,24 @@ func contentRange(value string) (start, end, total int64, err error) {
 
 // Probe 用一个字节的 GET 同时确认大小与续传能力；不支持 Range 的 200 响应只读响应头。
 func (e *Engine) Probe(ctx context.Context, raw string) (Metadata, error) {
+	return e.probe(ctx, func(ctx context.Context) (*http.Response, error) {
+		return e.request(ctx, raw, map[string]string{"Range": "bytes=0-0"})
+	})
+}
+
+// ProbeSource 从同一探测校验入口读取特定来源，避免新增来源绕过实际 Range 与长度检查。
+func (e *Engine) ProbeSource(ctx context.Context, source Requester) (Metadata, error) {
+	return e.probe(ctx, func(ctx context.Context) (*http.Response, error) {
+		return source.Request(ctx, map[string]string{"Range": "bytes=0-0"})
+	})
+}
+
+// probe 负责正文与大小事实，来源身份解析由适配器完成；所有来源只读一个字节探测。
+func (e *Engine) probe(ctx context.Context, request func(context.Context) (*http.Response, error)) (Metadata, error) {
+	ctx = requestlimit.Control(ctx)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	resp, err := e.request(ctx, raw, map[string]string{"Range": "bytes=0-0"})
+	resp, err := request(ctx)
 	if err != nil {
 		return Metadata{}, err
 	}
@@ -144,6 +179,8 @@ func (e *Engine) Probe(ctx context.Context, raw string) (Metadata, error) {
 	if meta.Validator == "" || strings.HasPrefix(meta.Validator, "W/") {
 		meta.Validator = resp.Header.Get("Last-Modified")
 	}
+	// 持久化新完整响应策略的来源标记；历史无标记分块不能仅凭长度被信任。
+	meta.FullResponse = !meta.CanResume()
 	if filename := path.Base(resp.Request.URL.Path); filename != "." && filename != "/" && filename != "" {
 		meta.Filename = filename
 	}

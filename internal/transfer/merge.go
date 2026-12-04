@@ -2,6 +2,8 @@ package transfer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,19 +22,28 @@ func merge(ctx context.Context, job Job) error {
 	defer os.Remove(temporary)
 	defer output.Close()
 	var offset int64
+	var outputWriter io.Writer = output
+	digest := sha256.New()
+	if job.ExpectedSHA256 != "" {
+		outputWriter = io.MultiWriter(output, digest)
+	}
 	buffer := make([]byte, 128*1024)
 	for index, chunk := range job.Progress.Snapshot() {
 		size := chunk.End - chunk.Start + 1
 		if !chunk.Complete || chunk.Downloaded != size || chunk.Start != offset {
 			return errors.New("分块尚未完整，不能合并")
 		}
-		if err := appendChunk(ctx, output, chunkPath(job.ChunkDirectory, index), size, buffer); err != nil {
+		if err := appendChunk(ctx, outputWriter, chunkPath(job.ChunkDirectory, index), size, buffer); err != nil {
 			return err
 		}
 		offset += size
 	}
 	if offset != job.Meta.Size {
 		return errors.New("合并后大小与下载源不一致")
+	}
+	// 仅当来源提供可信文件 SHA-256 时校验；摘要不符保留分块且绝不发布损坏结果。
+	if job.ExpectedSHA256 != "" && hex.EncodeToString(digest.Sum(nil)) != job.ExpectedSHA256 {
+		return AtStage("校验完整性", errors.New("文件 SHA-256 与来源不一致，已保留分块且未发布文件"))
 	}
 	// 完成标记必须晚于同步和关闭；冲突检查位于发布系统调用中，避免检查后被抢占。
 	if err := ctx.Err(); err != nil {
@@ -51,7 +62,7 @@ func merge(ctx context.Context, job Job) error {
 }
 
 // appendChunk 验证真实文件长度，并分批检查取消，保证退出不会等待一个无限大的合并操作。
-func appendChunk(ctx context.Context, output *os.File, filename string, expected int64, buffer []byte) error {
+func appendChunk(ctx context.Context, output io.Writer, filename string, expected int64, buffer []byte) error {
 	input, err := os.Open(filename)
 	if err != nil {
 		return fmt.Errorf("读取分块：%w", err)

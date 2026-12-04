@@ -63,6 +63,8 @@ func TestRealDownload(t *testing.T) {
 				}
 				// 小延时保证分块实际重叠传输，不能用配置值声称八路连接已验证。
 				w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
+				// 并行能力验证必须提供稳定版本；无版本源由独立回归验证单请求降级。
+				w.Header().Set("ETag", `"real-v1"`)
 				w.Header().Set("Content-Disposition", `attachment; filename="real.bin"`)
 				if ranges {
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
@@ -116,6 +118,7 @@ func TestInterruptedBodyRetries(t *testing.T) {
 						w.Header().Set("Content-Length", fmt.Sprint(len(payload)-start))
 					}
 					if ranges {
+						w.Header().Set("ETag", `"stable"`)
 						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-11/12", start))
 						w.WriteHeader(206)
 					}
@@ -131,7 +134,7 @@ func TestInterruptedBodyRetries(t *testing.T) {
 				e := New()
 				e.RetryDelay = time.Millisecond
 				defer e.Close()
-				job := newTestJob(t, server.URL, Metadata{Size: 12, Ranges: ranges})
+				job := newTestJob(t, server.URL, Metadata{Size: 12, Ranges: ranges, Validator: `"stable"`})
 				job.Progress = RestoreProgress([]Chunk{{Start: 0, End: 11}})
 				if err := e.Run(context.Background(), job); err != nil {
 					t.Fatal(err)
@@ -179,7 +182,7 @@ func TestRejectWrongRange(t *testing.T) {
 			defer server.Close()
 			e := New()
 			defer e.Close()
-			job := newTestJob(t, server.URL, Metadata{Size: 12, Ranges: true})
+			job := newTestJob(t, server.URL, Metadata{Size: 12, Ranges: true, Validator: `"stable"`})
 			job.Progress = RestoreProgress([]Chunk{{Start: 0, End: 11}})
 			if err := e.Run(context.Background(), job); err == nil {
 				t.Fatal("错误响应应失败")

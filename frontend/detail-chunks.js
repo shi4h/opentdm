@@ -1,11 +1,13 @@
 import { bytes } from './format.js';
 
-const stateNames = { waiting: '待传输', transferring: '传输中', retrying: '等待重试', complete: '已下载', paused: '已暂停', stopping: '停止并保存中', checking: '校验中', failed: '失败', stopped: '已停止' };
+const stateNames = { waiting: '待传输', waitingResource: '等待资源', transferring: '传输中', retrying: '等待重试', complete: '已下载', paused: '已暂停', stopping: '停止并保存中', checking: '校验中', failed: '失败', stopped: '已停止' };
 const entries = [];
 let taskID;
 
 // clearChunks 释放上一任务的节点引用；任务切换时不保留旧字节区间或旧滚动位置。
 export function clearChunks() {
+  // 节点只由本模块创建；空详情的每次查询不应再次清空节点、设置 hidden 或重建相同提示文字。
+  if (taskID === undefined && entries.length === 0) return;
   taskID = undefined;
   entries.length = 0;
   document.querySelector('#chunk-map').replaceChildren();
@@ -46,11 +48,12 @@ export function renderChunks(task) {
   let complete = 0;
   let transferring = 0;
   let retrying = 0;
+  let waitingResources = 0;
   // 填充只表示各块已落盘前缀；同一位置未下载的后缀保持空白，不把总百分比摊给所有块。
   for (const [index, chunk] of task.chunks.entries()) {
     const entry = entries[index];
     const percent = chunk.downloaded / (chunk.end - chunk.start + 1) * 100;
-    const state = stateNames[chunk.state] ?? '未知';
+    const state = chunk.state === 'waitingResource' && chunk.resourceWait ? `等待${chunk.resourceWait}` : stateNames[chunk.state] ?? '未知';
     const width = `${percent}%`;
     if (entry.fill.style.width !== width) entry.fill.style.width = width;
     if (entry.segment.dataset.state !== chunk.state) entry.segment.dataset.state = chunk.state;
@@ -61,10 +64,11 @@ export function renderChunks(task) {
     if (chunk.complete) complete++;
     if (chunk.state === 'transferring') transferring++;
     if (chunk.state === 'retrying') retrying++;
+    if (chunk.state === 'waitingResource') waitingResources++;
   }
   document.querySelector('#chunk-map').hidden = false;
   document.querySelector('#chunk-table-area').hidden = false;
-  const summary = `${task.chunks.length} 个分块 · ${complete} 块已下载 · ${transferring} 块传输中 · ${retrying} 块等待重试`;
+  const summary = `${task.chunks.length} 个分块 · ${complete} 块已下载 · ${transferring} 块传输中 · ${retrying} 块等待重试 · ${waitingResources} 块等待资源`;
   const label = document.querySelector('#chunk-summary');
   if (label.textContent !== summary) label.textContent = summary;
 }

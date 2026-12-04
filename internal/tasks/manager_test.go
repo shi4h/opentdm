@@ -75,6 +75,8 @@ func rangeHandler(payload []byte, gate <-chan struct{}, requested func(string)) 
 			return
 		}
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		// 此夹具验证可安全续传的多块文件，必须提供版本标识；无标识场景另有专项覆盖。
+		w.Header().Set("ETag", `"range-fixture-v1"`)
 		w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
 		w.WriteHeader(206)
 		// 探测和实际数据请求分开计数，调度测试不能把探测误当第四个活动任务。

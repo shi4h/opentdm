@@ -3,6 +3,8 @@ import { stateNames } from './format.js';
 // matchesFilter 将排队、传输与合并统一归入“下载中”，左右计数及行可见性使用同一口径。
 export function matchesFilter(task, filter) {
   if (filter === '全部任务') return true;
+  // 待清理失败必须可见，不能继续伪装为完成或可恢复暂停；正在删除只在全部任务中展示。
+  if (task.removing) return filter === '失败' && task.operation === 'removeFailed';
   if (filter === '下载中') return ['queued', 'downloading', 'merging'].includes(task.state);
   return stateNames[task.state] === filter;
 }
@@ -20,6 +22,7 @@ export function listSummary(tasks) {
     counts['全部任务']++;
     // 只有仍在传输的任务贡献速度，暂停/合并的历史速度不能残留到总速度中。
     if (matchesFilter(task, '下载中')) counts['下载中']++;
+    else if (task.removing) { if (task.operation === 'removeFailed') counts['失败']++; }
     else if (stateNames[task.state] in counts) counts[stateNames[task.state]]++;
     if (task.state === 'downloading') speed += Math.max(0, task.speed);
   }

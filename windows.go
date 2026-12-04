@@ -59,7 +59,13 @@ func (s *WindowService) SelectTaskDetails(id string) {
 func (s *WindowService) CurrentDetails() CurrentDetails {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return CurrentDetails{DetailSelection: DetailSelection{ID: s.selected, Revision: s.revision}, Task: s.manager.Details(s.selected)}
+	detail := s.manager.Details(s.selected)
+	// 删除后提升选择版本并清空身份，迟到的旧任务快照不能覆盖已经显示的空态。
+	if s.selected != "" && detail == nil {
+		s.selected = ""
+		s.revision++
+	}
+	return CurrentDetails{DetailSelection: DetailSelection{ID: s.selected, Revision: s.revision}, Task: detail}
 }
 
 // OpenDetails 打开空任务详情；在 UI 线程内串行查找与创建，连续点击也只产生一个窗口。

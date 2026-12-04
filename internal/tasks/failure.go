@@ -3,6 +3,7 @@ package tasks
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"opentdm/internal/diagnostics"
@@ -14,11 +15,15 @@ func recordFailure(item *task, err error) {
 	r := &item.record
 	r.State, r.ErrorAt = "failed", time.Now().UTC()
 	r.ErrorStage, r.ErrorChunk, r.ErrorAttempts = transfer.FailureDetails(err)
+	r.ErrorAttemptLimit = transfer.FailureAttemptLimit(err)
 	r.Error = diagnostics.ForSource(err.Error(), r.URL)
 	// 单条错误有界，服务器或系统异常长文本不能使任务库无节制增长。
 	if text := []rune(r.Error); len(text) > 2048 {
 		r.Error = string(text[:2048]) + "…"
 	}
+	// 最终故障同样进入有界日志；只使用已按来源脱敏的原因，保留成功后清除快照前的线索。
+	slog.Warn("下载任务失败", "task", r.ID, "stage", r.ErrorStage, "chunk", r.ErrorChunk,
+		"attempts", r.ErrorAttempts, "attemptLimit", r.ErrorAttemptLimit, "error", r.Error)
 }
 
 // recoveryFailureLocked 手动重试的校验失败也落盘，保留同一任务身份；暂停继续沿用已有操作反馈。
@@ -54,5 +59,9 @@ func (m *Manager) Diagnostic(id string) (string, error) {
 	}
 	// 即使读取的是早期错误记录，也再次按源凭据脱敏，防止历史文本进入剪贴板。
 	reason := diagnostics.ForSource(r.Error, r.URL)
-	return fmt.Sprintf("OpenTDM 下载诊断\n任务：%s\n阶段：%s\n时间：%s\n失败分块：%d（0 表示不适用或未记录）\n该分块尝试：%d/3（0 表示未记录）\n原因：%s\n", r.ID, stage, when, r.ErrorChunk, r.ErrorAttempts, reason), nil
+	limit := "未记录（历史记录或不适用）"
+	if r.ErrorAttemptLimit > 0 {
+		limit = fmt.Sprint(r.ErrorAttemptLimit)
+	}
+	return fmt.Sprintf("OpenTDM 下载诊断\n任务：%s\n阶段：%s\n时间：%s\n失败分块：%d（0 表示不适用或未记录）\n该分块尝试：%d 次（0 表示未记录）\n总尝试上限：%s\n原因：%s\n", r.ID, stage, when, r.ErrorChunk, r.ErrorAttempts, limit, reason), nil
 }

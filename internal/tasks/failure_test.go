@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"opentdm/internal/transfer"
 )
 
 type failureSource struct {
@@ -113,7 +115,12 @@ func TestFailureReloadAndRetry(t *testing.T) {
 			m, data, directory := openTestManager(t)
 			m.engine.RetryDelay = time.Millisecond
 			failed := addFailing(t, m, server.URL, directory)
-			if failed.ErrorStage != "读取数据" || failed.ErrorAttempts != 3 || failed.ErrorChunk == 0 || failed.ErrorAt.IsZero() || failed.Retry.Waiting != 0 {
+			// 可续传前缀每次都有进展，使用总预算；不能续传时三次完整失败即停止。
+			attempts := 3
+			if ranges {
+				attempts = transfer.MaxChunkAttempts
+			}
+			if failed.ErrorStage != "读取数据" || failed.ErrorAttempts != attempts || failed.ErrorAttemptLimit != transfer.MaxChunkAttempts || failed.ErrorChunk == 0 || failed.ErrorAt.IsZero() || failed.Retry.Waiting != 0 {
 				t.Fatalf("错误信息不完整：%+v", failed)
 			}
 			if _, err := os.Stat(filepath.Join(directory, "file.bin")); !os.IsNotExist(err) {
@@ -138,7 +145,7 @@ func TestFailureReloadAndRetry(t *testing.T) {
 			}
 			defer stopManager(t, reloaded)
 			view := reloaded.Snapshot().Tasks[0]
-			if view.Error != failed.Error || !view.ErrorAt.Equal(failed.ErrorAt) || view.ErrorStage != failed.ErrorStage || view.State != "failed" {
+			if view.Error != failed.Error || !view.ErrorAt.Equal(failed.ErrorAt) || view.ErrorStage != failed.ErrorStage || view.ErrorAttemptLimit != failed.ErrorAttemptLimit || view.State != "failed" {
 				t.Fatalf("失败重启信息丢失：%+v", view)
 			}
 			time.Sleep(40 * time.Millisecond)
@@ -164,7 +171,7 @@ func TestFailureReloadAndRetry(t *testing.T) {
 			if accepted.Load() != 1 || len(reloaded.Snapshot().Tasks) != 1 {
 				t.Fatal("重试重复创建或派发任务")
 			}
-			if view := reloaded.Snapshot().Tasks[0]; view.Error != "" || !view.ErrorAt.IsZero() {
+			if view := reloaded.Snapshot().Tasks[0]; view.Error != "" || !view.ErrorAt.IsZero() || view.ErrorAttemptLimit != 0 {
 				t.Fatal("完成后仍有过期错误")
 			}
 			// Range 复用每个已写前缀，无 Range 则必须完整重下，不能累加旧字节。
