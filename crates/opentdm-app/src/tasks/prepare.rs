@@ -1,0 +1,326 @@
+use super::types::*;
+use crate::{
+    download::{PreparedDownload, PreparedRequest},
+    files::{self, CreateWork, TargetDirectory},
+    metadata::{self, MetadataClient},
+};
+use opentdm_engine::{
+    http::{self, CancellationToken, HttpEngine, Source},
+    writer::BufferBudget,
+};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+#[derive(Clone)]
+pub(crate) struct ValidatedAdd {
+    pub key: String,
+    pub url: String,
+    pub directory: PathBuf,
+    pub filename: Option<String>,
+    pub connections: u8,
+    pub fingerprint: [u8; 32],
+}
+pub(crate) struct ProbedAdd {
+    pub input: ValidatedAdd,
+    pub source: Source,
+    pub target: TargetDirectory,
+    pub filename: String,
+    pub target_key: String,
+}
+#[derive(Clone)]
+pub(crate) struct Resources {
+    pub metadata: MetadataClient,
+    pub http: HttpEngine,
+    pub budget: BufferBudget,
+}
+
+/// 在任何 I/O 前统一输入与指纹，默认八路和显式八路是相同业务请求。
+pub(crate) fn validate(input: AddRequest) -> Result<ValidatedAdd> {
+    if input.submission.is_empty()
+        || input.submission.len() > 128
+        || !input
+            .submission
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ServiceError {
+            code: ErrorCode::InvalidInput,
+            field: Some("submission"),
+        });
+    }
+    let url = http::normalize_locator(&input.url).map_err(|_| ServiceError {
+        code: ErrorCode::InvalidInput,
+        field: Some("url"),
+    })?;
+    let connections = input.connections.unwrap_or(8);
+    if !(1..=32).contains(&connections) {
+        return Err(ServiceError {
+            code: ErrorCode::InvalidInput,
+            field: Some("connections"),
+        });
+    }
+    let path = input
+        .directory
+        .to_str()
+        .filter(|path| input.directory.is_absolute() && path.len() <= 32768)
+        .ok_or(ServiceError {
+            code: ErrorCode::InvalidInput,
+            field: Some("directory"),
+        })?;
+    let filename = input.filename.filter(|name| !name.is_empty());
+    if filename.as_ref().is_some_and(|name| name.len() > 1024) {
+        return Err(ServiceError {
+            code: ErrorCode::InvalidInput,
+            field: Some("filename"),
+        });
+    }
+    let normalized = path
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_uppercase();
+    let payload = serde_json::to_vec(&(&url, normalized, &filename, connections))
+        .map_err(|_| ServiceError::new(ErrorCode::InvalidInput))?;
+    Ok(ValidatedAdd {
+        key: input.submission,
+        url,
+        directory: input.directory,
+        filename,
+        connections,
+        fingerprint: Sha256::digest(payload).into(),
+    })
+}
+/// 新增只检查来源和目标，不创建工作文件；接收事务失败不会留下未登记文件。
+pub(crate) async fn probe_add(
+    input: ValidatedAdd,
+    resources: Resources,
+    cancel: CancellationToken,
+) -> Result<ProbedAdd> {
+    cancelled(&cancel)?;
+    let directory = input.directory.clone();
+    let target = tokio::task::spawn_blocking(move || TargetDirectory::open(&directory))
+        .await
+        .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+        .map_err(file_error)?;
+    let source = resources
+        .http
+        .probe_submission(&input.url, &cancel)
+        .await
+        .map_err(http_error)?;
+    let filename = input
+        .filename
+        .clone()
+        .unwrap_or_else(|| source.suggested_filename().to_owned());
+    let checked_name = filename.clone();
+    let target = tokio::task::spawn_blocking(move || {
+        target.ensure_target_available(&checked_name)?;
+        Ok::<_, files::Error>(target)
+    })
+    .await
+    .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+    .map_err(file_error)?;
+    cancelled(&cancel)?;
+    let identity = serde_json::to_vec(&(target.identity(), filename.to_uppercase()))
+        .map_err(|_| ServiceError::new(ErrorCode::Internal))?;
+    let target_key = format!("{:x}", Sha256::digest(identity));
+    Ok(ProbedAdd {
+        input,
+        source,
+        target,
+        filename,
+        target_key,
+    })
+}
+/// 手动继续／重试先核对来源与对象；这个准备结果不缓存文件句柄，真正开跑时再次验证。
+pub(crate) async fn verify_task(
+    id: String,
+    resources: Resources,
+    cancel: CancellationToken,
+) -> Result<()> {
+    // 批量恢复的等待项可能在获得四路准备额度前被暂停或退出；取消后无需再读库或探测。
+    cancelled(&cancel)?;
+    let task = resources.metadata.task_row(id)?.resolve().await?;
+    let (_source, target) = source_and_target(&task, &resources, &cancel).await?;
+    if let Some(record) = task
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.work.clone())
+    {
+        tokio::task::spawn_blocking(move || target.reopen_work(record))
+            .await
+            .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+            .map_err(file_error)?;
+    }
+    cancelled(&cancel)
+}
+/// 一个活动槽位覆盖准备与运行；创建责任先入库，创建成功后无论是否取消都先登记真实身份。
+pub(crate) async fn start_task(
+    id: String,
+    generation: i64,
+    connections: u8,
+    resources: Resources,
+    cancel: CancellationToken,
+) -> Result<PreparedDownload> {
+    let task = resources.metadata.task_row(id.clone())?.resolve().await?;
+    let (source, target) = source_and_target(&task, &resources, &cancel).await?;
+    cancelled(&cancel)?;
+    let task = resources
+        .metadata
+        .begin_execution(id.clone(), generation, connections)?
+        .resolve()
+        .await?;
+    let runtime = task
+        .runtime
+        .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;
+    let work = if let Some(record) = runtime.work {
+        tokio::task::spawn_blocking(move || target.reopen_work(record))
+            .await
+            .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+            .map_err(file_error)?
+    } else {
+        cancelled(&cancel)?;
+        let creation = CreateWork {
+            task_id: id.clone(),
+            generation: runtime
+                .creation_generation
+                .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?,
+            final_name: runtime.filename,
+            expected_size: task.total,
+        };
+        let work = tokio::task::spawn_blocking(move || target.create_work(creation))
+            .await
+            .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+            .map_err(file_error)?;
+        // 创建后先登记，再响应取消；存在同名未知对象时只报错，不清理、不接管。
+        resources
+            .metadata
+            .bind_work(metadata::BindWork {
+                id: id.clone(),
+                generation: task.generation,
+                identity: work.identity_key(),
+                work: work.record().clone(),
+                ranges: source
+                    .ranges()
+                    .into_iter()
+                    .map(|range| metadata::RangeRecord {
+                        start: range.start as i64,
+                        end: range.end as i64,
+                        saved: 0,
+                    })
+                    .collect(),
+            })?
+            .resolve()
+            .await?;
+        work
+    };
+    cancelled(&cancel)?;
+    PreparedDownload::attach(
+        work,
+        PreparedRequest {
+            task_id: id,
+            source,
+            http: resources.http,
+            metadata: resources.metadata,
+            budget: resources.budget,
+            connections: runtime.running_connections.unwrap_or(task.connections),
+        },
+    )
+    .await
+    .map_err(run_error)
+}
+/// 比较可信来源摘要与固定目录身份；源变化保留原文件，不自动接受新版或重新命名目标。
+async fn source_and_target(
+    task: &metadata::TaskRow,
+    resources: &Resources,
+    cancel: &CancellationToken,
+) -> Result<(Source, TargetDirectory)> {
+    let runtime = task
+        .runtime
+        .as_ref()
+        .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;
+    let source = resources
+        .http
+        .probe_registered(&task.source_locator, cancel)
+        .await
+        .map_err(http_error)?;
+    if source.identity_digest() != task.source_identity || source.size() != task.total {
+        return Err(ServiceError::new(ErrorCode::SourceChanged));
+    }
+    let directory = runtime.directory.clone();
+    let expected = runtime.directory_identity.clone();
+    let filename = runtime.filename.clone();
+    let target = tokio::task::spawn_blocking(move || {
+        let target = TargetDirectory::open(PathBuf::from(directory).as_path())?;
+        if target.identity() != &expected {
+            return Err(files::Error::IdentityMismatch);
+        }
+        target.ensure_target_available(&filename)?;
+        Ok::<_, files::Error>(target)
+    })
+    .await
+    .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+    .map_err(file_error)?;
+    cancelled(cancel)?;
+    Ok((source, target))
+}
+/// 已完成的真实文件操作不能通过取消 future 丢弃；返回前明确检查取消，不擅自启动下一阶段。
+fn cancelled(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(ServiceError::new(ErrorCode::Cancelled))
+    } else {
+        Ok(())
+    }
+}
+/// 只暴露固定失败类别，保留“来源变化”与普通网络故障的处理边界。
+pub(crate) fn http_error(error: http::Error) -> ServiceError {
+    ServiceError::new(match error.failure {
+        http::Failure::Cancelled => ErrorCode::Cancelled,
+        http::Failure::SourceChanged => ErrorCode::SourceChanged,
+        http::Failure::InvalidInput => ErrorCode::InvalidInput,
+        http::Failure::CredentialUnavailable => ErrorCode::CredentialUnavailable,
+        http::Failure::InvalidToken => ErrorCode::InvalidToken,
+        http::Failure::TokenRequired => ErrorCode::TokenRequired,
+        http::Failure::Forbidden => ErrorCode::Forbidden,
+        http::Failure::GatedRepo => ErrorCode::GatedRepo,
+        http::Failure::DataDenied => ErrorCode::DataDenied,
+        http::Failure::AddressExpired => ErrorCode::AddressExpired,
+        http::Failure::HfNotFound => ErrorCode::HfNotFound,
+        http::Failure::InvalidMetadata => ErrorCode::InvalidMetadata,
+        http::Failure::HashMismatch => ErrorCode::HashMismatch,
+        _ => ErrorCode::Network,
+    })
+}
+/// 文件冲突、位置不可用与归属不符分别报告，不包含具体系统路径。
+pub(crate) fn file_error(error: files::Error) -> ServiceError {
+    match error {
+        files::Error::TargetExists => ServiceError {
+            code: ErrorCode::TargetConflict,
+            field: Some("filename"),
+        },
+        files::Error::InvalidName => ServiceError {
+            code: ErrorCode::InvalidInput,
+            field: Some("filename"),
+        },
+        files::Error::IdentityMismatch | files::Error::MultipleLinks => {
+            ServiceError::new(ErrorCode::IdentityConflict)
+        }
+        files::Error::Io {
+            kind: std::io::ErrorKind::AlreadyExists,
+            ..
+        } => ServiceError::new(ErrorCode::RecoveryUnavailable),
+        _ => ServiceError {
+            code: ErrorCode::TargetUnavailable,
+            field: Some("directory"),
+        },
+    }
+}
+/// 写盘与保存错误不转换成网络重试；失败后的任务身份和已有内容必须保留。
+pub(crate) fn run_error(error: crate::download::RunError) -> ServiceError {
+    use crate::download::RunError;
+    ServiceError::new(match error {
+        RunError::Http(error) => return http_error(error),
+        RunError::Writer(_) => ErrorCode::FileFailed,
+        RunError::Metadata(_) => ErrorCode::SaveFailed,
+        RunError::Cancelled => ErrorCode::Cancelled,
+        _ => ErrorCode::IdentityConflict,
+    })
+}

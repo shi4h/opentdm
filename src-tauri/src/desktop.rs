@@ -1,0 +1,253 @@
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DesktopError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl DesktopError {
+    /// 窗口错误只说明可重试的桌面状态，不将系统内部参数回显给页面。
+    pub fn window() -> Self {
+        Self {
+            code: "WINDOW_ERROR",
+            message: "无法完成窗口操作，请重试。",
+        }
+    }
+}
+
+#[derive(Default, Clone, serde::Serialize)]
+pub struct DetailSelection {
+    pub id: String,
+    pub revision: u64,
+}
+
+impl DetailSelection {
+    /// 同一选择保持版本；切换或失效提升版本，先校验数值上限再修改身份。
+    pub fn select(&mut self, id: &str, invalidate: bool) -> Result<Self, DesktopError> {
+        if self.id != id || invalidate {
+            let next = self
+                .revision
+                .checked_add(1)
+                .filter(|value| *value <= MAX_SAFE_INTEGER)
+                .ok_or(DesktopError {
+                    code: "REVISION_LIMIT",
+                    message: "窗口版本超出安全范围，请重启应用。",
+                })?;
+            self.id = id.to_owned();
+            self.revision = next;
+        }
+        Ok(self.clone())
+    }
+}
+
+pub struct DesktopState {
+    pub service: tauri::async_runtime::Mutex<opentdm_app::tasks::Application>,
+    pub client: opentdm_app::tasks::TaskClient,
+    pub default_directory: String,
+    pub prompting: AtomicBool,
+    pub selection: Mutex<DetailSelection>,
+    pub window_operation: tauri::async_runtime::Mutex<()>,
+    pub closing: AtomicBool,
+    pub details_closing: AtomicBool,
+    pub list_hidden: AtomicBool,
+    pub webview_directory: PathBuf,
+}
+
+impl DesktopState {
+    /// 桌面选择与展示可见性只存在内存中，不写入未来任务数据库。
+    pub fn new(webview_directory: PathBuf, service: opentdm_app::tasks::Application) -> Self {
+        Self {
+            client: service.client(),
+            service: tauri::async_runtime::Mutex::new(service),
+            default_directory: crate::native::download_directory(),
+            prompting: AtomicBool::new(false),
+            selection: Mutex::new(DetailSelection::default()),
+            window_operation: tauri::async_runtime::Mutex::new(()),
+            closing: AtomicBool::new(false),
+            details_closing: AtomicBool::new(false),
+            list_hidden: AtomicBool::new(false),
+            webview_directory,
+        }
+    }
+}
+
+/// 创建主窗口并沿用既有主题尺寸；前端资源只从应用内嵌文件加载。
+pub fn create_main(app: &tauri::App) -> tauri::Result<()> {
+    let state = app.state::<DesktopState>();
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("OpenTDM V2 · 开发预览")
+        .inner_size(1100.0, 720.0)
+        .min_inner_size(760.0, 520.0)
+        .data_directory(state.webview_directory.clone())
+        .build()?;
+    Ok(())
+}
+
+/// 串行创建或复用唯一详情窗口；异步命令调用，避免 Windows UI 线程同步等待死锁。
+pub async fn open_details(app: &AppHandle, id: &str) -> Result<(), DesktopError> {
+    let state = app.state::<DesktopState>();
+    let _operation = state.window_operation.lock().await;
+    if state.closing.load(Ordering::SeqCst) || state.details_closing.load(Ordering::SeqCst) {
+        return Err(DesktopError::window());
+    }
+    let selection = state
+        .selection
+        .lock()
+        .map_err(|_| DesktopError::window())?
+        .select(id, false)?;
+    let window = if let Some(existing) = app.get_webview_window("details") {
+        existing
+    } else {
+        WebviewWindowBuilder::new(app, "details", WebviewUrl::App("details.html".into()))
+            .title("下载详情 — OpenTDM V2")
+            .inner_size(720.0, 560.0)
+            .min_inner_size(520.0, 420.0)
+            .data_directory(state.webview_directory.clone())
+            .build()
+            .map_err(|_| DesktopError::window())?
+    };
+    // 创建途中主窗口可能已退出，迟到详情不能让应用成为没有主窗口的残留进程。
+    if state.closing.load(Ordering::SeqCst) {
+        let _ = window.destroy();
+        return Err(DesktopError::window());
+    }
+    // 原生关闭可能发生在异步创建／复用期间，不能将正在销毁的窗口当作成功打开。
+    if state.details_closing.load(Ordering::SeqCst) {
+        return Err(DesktopError::window());
+    }
+    window.show().map_err(|_| DesktopError::window())?;
+    window.set_focus().map_err(|_| DesktopError::window())?;
+    app.emit_to("details", "details:selected", selection)
+        .map_err(|_| DesktopError::window())
+}
+
+/// 订阅已有任务版本，等待变化才读取；限频期间合并更新，终态会在最后一次投递中出现。
+pub fn publish_changes(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<DesktopState>();
+        let mut revisions = state.client.watch_revision();
+        let mut last = tokio::time::Instant::now();
+        while revisions.changed().await.is_ok() {
+            let wait = if state.list_hidden.load(Ordering::Acquire) {
+                2000
+            } else {
+                500
+            };
+            tokio::time::sleep_until(last + std::time::Duration::from_millis(wait)).await;
+            revisions.borrow_and_update();
+            if state.closing.load(Ordering::Acquire) {
+                break;
+            }
+            if let Ok(snapshot) = state.client.list().await {
+                let _ = app.emit_to(
+                    "main",
+                    "downloads:snapshot",
+                    crate::projection::list(snapshot, &state),
+                );
+                // 仅在业务版本变化时通知已打开的详情，无需永久轮询终态。
+                if app.get_webview_window("details").is_some() {
+                    let _ = app.emit_to("details", "downloads:changed", ());
+                }
+            } else {
+                let _ = app.emit_to("main", "downloads:changed", ());
+            }
+            last = tokio::time::Instant::now();
+        }
+    });
+}
+/// 取消确认不影响传输；确认后统一保存，失败保留窗口，下一次关闭继续等待同一个停止操作。
+async fn save_and_close(app: AppHandle, owner: isize) {
+    let state = app.state::<DesktopState>();
+    if !state.closing.load(Ordering::Acquire)
+        && !tauri::async_runtime::spawn_blocking(move || crate::native::confirm(owner))
+            .await
+            .unwrap_or(false)
+    {
+        state.prompting.store(false, Ordering::Release);
+        return;
+    }
+    state.closing.store(true, Ordering::Release);
+    let _ = app.emit_to("main", "downloads:shutdown", ());
+    let result = state
+        .service
+        .lock()
+        .await
+        .shutdown(true, std::time::Duration::from_secs(15))
+        .await;
+    if result.is_err() {
+        // 先开放重试再投递故障，用户收到提示后立即点击也不会被旧确认占位吞掉。
+        state.prompting.store(false, Ordering::Release);
+        let _ = app.emit_to("main", "downloads:shutdown", "saveFailed");
+        return;
+    }
+    if let Some(details) = app.get_webview_window("details") {
+        let _ = app.emit_to("details", "details:closing", ());
+        let _ = details.destroy();
+    }
+    // 数据库已关闭后结束应用事件循环，避免末窗销毁再次进入原生确认回调。
+    app.exit(0);
+}
+/// 原生标题栏与页面关闭共用确认和保存流程，详情窗口只清理自身。
+pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let state = window.state::<DesktopState>();
+    match (window.label(), event) {
+        ("main", tauri::WindowEvent::CloseRequested { api, .. }) => {
+            api.prevent_close();
+            if !state.prompting.swap(true, Ordering::AcqRel) {
+                let app = window.app_handle().clone();
+                let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or_default();
+                tauri::async_runtime::spawn(save_and_close(app, owner));
+            }
+        }
+        ("details", tauri::WindowEvent::CloseRequested { .. }) => {
+            // 在关闭请求时作废旧选择，而非等待旧实例的 Destroyed 再清空新窗口选择。
+            if !state.details_closing.swap(true, Ordering::SeqCst) {
+                if let Ok(mut selection) = state.selection.lock() {
+                    let _ = selection.select("", true);
+                }
+                let _ = window
+                    .app_handle()
+                    .emit_to("details", "details:closing", ());
+            }
+        }
+        ("details", tauri::WindowEvent::Destroyed) => {
+            state.details_closing.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A→B→A、无变化读取和任务失效必须产生不同的版本关系，防止旧详情覆盖新选择。
+    #[test]
+    fn selection_revisions_preserve_identity() {
+        let mut selection = DetailSelection::default();
+        assert_eq!(selection.select("A", false).unwrap().revision, 1);
+        assert_eq!(selection.select("A", false).unwrap().revision, 1);
+        assert_eq!(selection.select("B", false).unwrap().revision, 2);
+        assert_eq!(selection.select("A", false).unwrap().revision, 3);
+        assert_eq!(selection.select("", true).unwrap().revision, 4);
+    }
+    /// 超出 JS 整数范围时保持旧选择不变，不先改身份再返回失败。
+    #[test]
+    fn unsafe_revision_does_not_mutate_selection() {
+        let mut selection = DetailSelection {
+            id: "A".into(),
+            revision: MAX_SAFE_INTEGER,
+        };
+        assert!(selection.select("B", false).is_err());
+        assert_eq!(selection.id, "A");
+    }
+}

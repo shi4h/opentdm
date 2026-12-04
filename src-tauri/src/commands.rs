@@ -1,0 +1,338 @@
+use crate::{
+    desktop::{self, DesktopError, DesktopState, DetailSelection},
+    native, projection,
+};
+use opentdm_app::tasks::{self, AddRequest, BatchAddRequest, BatchControlRequest, ErrorCode};
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use tauri::{Emitter, Manager};
+#[derive(serde::Deserialize)]
+pub struct TaskRequest {
+    id: String,
+}
+#[derive(serde::Deserialize)]
+pub struct VisibilityRequest {
+    hidden: bool,
+}
+#[derive(serde::Deserialize)]
+pub struct TokenRequest {
+    token: String,
+}
+#[derive(serde::Deserialize)]
+pub struct ConnectionsRequest {
+    id: String,
+    connections: u8,
+}
+#[derive(serde::Deserialize)]
+pub struct DirectoryRequest {
+    current: String,
+}
+/// 只有服务成功打开后才创建窗口，启动状态与实际能力一致。
+#[tauri::command]
+pub fn read_bootstrap_status() -> Value {
+    json!({"version":env!("CARGO_PKG_VERSION"),"downloadsReady":opentdm_app::downloads_ready(),"message":""})
+}
+/// 通信或提交结果未知使用拒绝的 Promise，让提交闸门保留原身份。
+fn known<T>(result: tasks::Result<T>) -> Result<tasks::Result<T>, DesktopError> {
+    if result
+        .as_ref()
+        .is_err_and(|e| e.code == ErrorCode::ResultUnknown)
+    {
+        return Err(DesktopError::window());
+    }
+    Ok(result)
+}
+/// 命令回执只含受控错误和通知，数据库确认成功后才提示成功。
+fn action(result: tasks::Result<()>, notice: &str) -> Result<Value, DesktopError> {
+    Ok(match known(result)? {
+        Ok(()) => json!({"error":"","notice":notice}),
+        Err(e) => json!({"error":projection::message(e.code),"notice":""}),
+    })
+}
+/// 单项新增使用前端冻结的提交身份，回执不包含来源或凭据。
+#[tauri::command]
+pub async fn add_download(
+    request: AddRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    Ok(match known(state.client.add(request).await)? {
+        Ok(r) => json!({"id":r.id,"field":"","error":""}),
+        Err(e) => {
+            json!({"id":"","field":e.field.unwrap_or("form"),"error":projection::message(e.code)})
+        }
+    })
+}
+/// 批量新增沿用服务返回的逐项结果和稳定 key，拒绝信封保留明确原因。
+#[tauri::command]
+pub async fn add_downloads(
+    request: BatchAddRequest,
+    app: tauri::AppHandle,
+) -> Result<Value, DesktopError> {
+    let state = app.state::<DesktopState>();
+    let result = known(state.client.add_batch(request).await)?;
+    let _ = app.emit_to("main", "downloads:changed", ());
+    Ok(match result {
+        Ok(r) => json!(r),
+        Err(e) => {
+            json!({"items":[],"accepted":0,"rejected":0,"error":projection::message(e.code),"field":e.field.unwrap_or("form")})
+        }
+    })
+}
+/// 只将点击时固定的任务身份交给调度器，删除完成以后由真实列表反映结果。
+#[tauri::command]
+pub async fn control_tasks(
+    request: BatchControlRequest,
+    app: tauri::AppHandle,
+) -> Result<Value, DesktopError> {
+    let result = known(
+        app.state::<DesktopState>()
+            .client
+            .control_batch(request)
+            .await,
+    )?;
+    let _ = app.emit_to("main", "downloads:changed", ());
+    Ok(match result {
+        Ok(r) => json!(r),
+        Err(e) => json!({"items":[],"error":projection::message(e.code)}),
+    })
+}
+/// 状态只表示当前 Windows 用户能读取凭据，错误不回显敏感信息。
+#[tauri::command]
+pub async fn read_hf_credential_status(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let pending = state.service.lock().await.hf_token_status();
+    Ok(match known(pending.await)? {
+        Ok(configured) => json!({"configured":configured,"error":""}),
+        Err(e) => json!({"configured":false,"error":projection::message(e.code)}),
+    })
+}
+/// 参数只进入 DPAPI 保存操作；更改 Token 无须调度下载。
+#[tauri::command]
+pub async fn save_hf_token(
+    request: TokenRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let pending = state.service.lock().await.save_hf_token(request.token);
+    action(pending.await, "凭据已保存。")
+}
+/// 清除当前 V2 空间中的密文，状态由独立读取确认。
+#[tauri::command]
+pub async fn clear_hf_token(state: tauri::State<'_, DesktopState>) -> Result<Value, DesktopError> {
+    let pending = state.service.lock().await.clear_hf_token();
+    action(pending.await, "凭据已清除。")
+}
+/// 本轮活动并发保持捕获的设置，下一轮读取已保存偏好。
+#[tauri::command]
+pub async fn set_task_connections(
+    request: ConnectionsRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    action(
+        state
+            .client
+            .set_connections(request.id, request.connections)
+            .await,
+        "并发上限已保存。",
+    )
+}
+/// 首次读取与后续推送共用同一投影函数和任务版本。
+#[tauri::command]
+pub async fn read_task_list(state: tauri::State<'_, DesktopState>) -> Result<Value, DesktopError> {
+    Ok(projection::list(
+        state
+            .client
+            .list()
+            .await
+            .map_err(|_| DesktopError::window())?,
+        &state,
+    ))
+}
+/// 当前 WebView 是否可见决定事件合并间隔。
+#[tauri::command]
+pub fn set_list_visibility(request: VisibilityRequest, state: tauri::State<'_, DesktopState>) {
+    state.list_hidden.store(request.hidden, Ordering::Release);
+}
+/// 等待原任务写入停止及检查点提交。
+#[tauri::command]
+pub async fn pause_task(
+    request: TaskRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    action(state.client.pause(request.id).await, "任务已暂停。")
+}
+/// 继续前核对来源与工作对象，保持原任务身份。
+#[tauri::command]
+pub async fn resume_task(
+    request: TaskRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    action(state.client.resume(request.id).await, "已接收继续请求。")
+}
+/// 在原任务上重新校验或继续处理发布。
+#[tauri::command]
+pub async fn retry_task(
+    request: TaskRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    action(state.client.retry(request.id).await, "已接收重试请求。")
+}
+/// 仅复制任务身份、固定错误和计数，不包含原始来源或服务端正文。
+#[tauri::command]
+pub async fn copy_task_diagnostic(
+    request: TaskRequest,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let d = state
+        .client
+        .details(request.id)
+        .await
+        .map_err(|_| DesktopError::window())?;
+    let text = format!(
+        "任务 {}\n状态 {}\n已保存 {} / {} 字节\n错误 {}",
+        d.task.id,
+        d.task.state,
+        d.task.saved_bytes,
+        d.task.total_bytes,
+        d.task.error.map(projection::message).unwrap_or("无")
+    );
+    let text = if let Some(f) = d.task.diagnostic {
+        format!(
+            "{text}\n阶段 {}\n分块 {}\n已尝试 {} / {} 次\nHTTP 状态 {}\n失败时间（Unix 秒）{}",
+            f.stage(),
+            f.2,
+            f.3,
+            f.4,
+            f.6,
+            f.5
+        )
+    } else {
+        text
+    };
+    native::copy(
+        window.hwnd().map_err(|_| DesktopError::window())?.0 as isize,
+        &text,
+    )?;
+    action(Ok(()), "诊断已复制。")
+}
+/// 从已完成记录取文件路径并核对实际对象，系统定位只接收核验过的路径。
+#[tauri::command]
+pub async fn reveal_completed_file(
+    request: TaskRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let pending = state.service.lock().await.completed_path(request.id);
+    let path = match pending.await {
+        Ok(path) => path,
+        Err(e) => return action(Err(e), ""),
+    };
+    tauri::async_runtime::spawn_blocking(move || native::reveal(path))
+        .await
+        .map_err(|_| DesktopError::window())??;
+    action(Ok(()), "已在资源管理器中定位文件。")
+}
+/// 模态选择器在独立 STA 运行，UI 和后台下载可继续响应。
+#[tauri::command]
+pub async fn choose_download_directory(
+    request: DirectoryRequest,
+    window: tauri::WebviewWindow,
+) -> Result<String, DesktopError> {
+    let owner = window.hwnd().map_err(|_| DesktopError::window())?.0 as isize;
+    tauri::async_runtime::spawn_blocking(move || native::directory(owner, request.current))
+        .await
+        .map_err(|_| DesktopError::window())?
+}
+/// 打开唯一详情窗口；空 ID 用于合法空态，当前不认领不存在的任务。
+#[tauri::command]
+pub async fn open_task_details(
+    request: TaskRequest,
+    app: tauri::AppHandle,
+) -> Result<(), DesktopError> {
+    desktop::open_details(&app, &request.id).await
+}
+/// 选择只影响已经打开的详情，不在主列表焦点变化时偷偷创建新窗口。
+#[tauri::command]
+pub async fn select_task_details(
+    request: TaskRequest,
+    app: tauri::AppHandle,
+) -> Result<(), DesktopError> {
+    let state = app.state::<DesktopState>();
+    let _operation = state.window_operation.lock().await;
+    if state.closing.load(Ordering::SeqCst) {
+        return Err(DesktopError::window());
+    }
+    if app.get_webview_window("details").is_none() {
+        return Ok(());
+    }
+    let selection = state
+        .selection
+        .lock()
+        .map_err(|_| DesktopError::window())?
+        .select(&request.id, false)?;
+    app.emit_to("details", "details:selected", selection)
+        .map_err(|_| DesktopError::window())
+}
+
+#[derive(serde::Serialize)]
+pub struct CurrentDetails {
+    #[serde(flatten)]
+    selection: DetailSelection,
+    task: Option<Value>,
+}
+
+/// 绑定读取发起时的选择，单任务消失只在版本仍相同时清空；旧版本由前端丢弃。
+#[tauri::command]
+pub async fn read_current_details(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<CurrentDetails, DesktopError> {
+    let selection = state
+        .selection
+        .lock()
+        .map_err(|_| DesktopError::window())?
+        .clone();
+    if selection.id.is_empty() {
+        return Ok(CurrentDetails {
+            selection,
+            task: None,
+        });
+    }
+    match state.client.details(selection.id.clone()).await {
+        Ok(d) => Ok(CurrentDetails {
+            selection,
+            task: Some(projection::detail(d)),
+        }),
+        Err(err) if err.code == ErrorCode::NotFound => {
+            let mut current = state.selection.lock().map_err(|_| DesktopError::window())?;
+            if current.revision == selection.revision {
+                current.select("", false)?;
+            }
+            let cleared = if current.id.is_empty() {
+                current.clone()
+            } else {
+                selection
+            };
+            Ok(CurrentDetails {
+                selection: cleared,
+                task: None,
+            })
+        }
+        Err(_) => Err(DesktopError::window()),
+    }
+}
+/// 关闭只能作用于调用方详情窗口，不能借参数关闭主窗口或结束应用。
+#[tauri::command]
+pub fn close_details(window: tauri::WebviewWindow) -> Result<(), DesktopError> {
+    if window.label() != "details" {
+        return Err(DesktopError::window());
+    }
+    window.close().map_err(|_| DesktopError::window())
+}
+/// 主窗口关闭进入统一原生生命周期；当前无任务，未来在该生命周期接入保存协议。
+#[tauri::command]
+pub fn request_app_close(window: tauri::WebviewWindow) -> Result<(), DesktopError> {
+    if window.label() != "main" {
+        return Err(DesktopError::window());
+    }
+    window.close().map_err(|_| DesktopError::window())
+}

@@ -1,0 +1,26 @@
+{
+  "addRequest": {
+    "batchID": "batch-contract",
+    "directory": "C:/synthetic-downloads",
+    "connections": 1,
+    "items": [
+      { "key": "item-success", "url": "http://127.0.0.1/fixture", "filename": "contract.bin" },
+      { "key": "item-invalid", "url": "invalid" }
+    ]
+  },
+  "addResult": {
+    "items": [
+      { "key": "item-success", "index": 0, "id": "task-fixture", "filename": "contract.bin", "field": "", "error": "" },
+      { "key": "item-invalid", "index": 1, "id": "", "filename": "", "field": "url", "error": "任务操作失败：InvalidInput" }
+    ],
+    "accepted": 1, "rejected": 1, "field": "", "error": ""
+  },
+  "controlRequest": { "action": "Pause", "ids": ["task-fixture", "missing-task"] },
+  "controlResult": {
+    "items": [
+      { "id": "task-fixture", "notice": "任务已暂停，断点已保存。", "error": "" },
+      { "id": "missing-task", "notice": "", "error": "任务操作失败：NotFound" }
+    ],
+    "error": ""
+  }
+}

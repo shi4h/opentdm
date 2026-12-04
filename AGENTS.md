@@ -5,5 +5,6 @@
 - 需要核对旧行为、序列化格式或回归案例时，读取 `V1/` 与 `docs/reference/v1-baseline.json`。运行对照时使用独立临时副本或测试数据，保持基线文件不变。
 - 进行架构或兼容决策时，先读 `docs/plans/design-review.md` 与已接受的 ADR；原始重构提案仍含过时基线，不作为未经确认的实施指令。
 - 实现持久化、恢复或 HF 凭据时，读取 `docs/adr/0004-separate-v2-data-without-v1-import.md`：V2 不接管 Go V1 存量，旧数据仍需保留。
+- 实现下载写入、检查点、发布、删除或退出时，先读 `docs/design/storage-and-download.md` 与 `docs/adr/0006-transactional-metadata-and-single-work-file.md`；工程职责与推进顺序见 `docs/design/rust-v2-architecture.md`、`docs/plans/rust-v2-implementation.md`。
 - 本机 `data/`、`build/bin/` 等运行产物保留原路径；目录重排不授权迁移、清理真实任务或凭据。`docs/specs/desktop-v0.md` 是旧 EXE 的兼容启动标记。
-- 沿用用户已确认的验收投入：长时间耐久和超大文件测试须明确要求后再运行；常规实现不增加逐步审批流程。
+- 验收只安排必要短时回归与实际界面检查；长时间耐久和大体量文件验证已从本期计划及交付门槛移除，转由用户本地实际使用观察反馈，不列为待补验收。常规实现不增加逐步审批流程。

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>下载详情</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/details.js"></script>
+</head>
+<body class="detail-window">
+  <main class="detail-content">
+    <div class="detail-heading"><h1>下载详情</h1><span class="badge" id="task-state">未选择任务</span></div>
+    <dl class="file-info"><dt>文件名称</dt><dd id="task-name">—</dd><dt>保存位置</dt><dd id="task-directory">—</dd><dt>文件大小</dt><dd id="task-size">—</dd><dt>断点续传</dt><dd id="task-ranges">—</dd></dl>
+    <section aria-labelledby="overall-title"><h2 id="overall-title">整体进度</h2><p class="section-note" id="task-note">选择下载任务后显示实际进度</p><progress id="task-progress" max="100" value="0" aria-label="下载进度"></progress><div class="metrics"><span id="task-downloaded">已下载 —</span><span id="task-speed">速度 —</span><span id="task-remaining">剩余时间 —</span></div></section>
+    <section id="failure-panel" hidden aria-labelledby="failure-title"><h2 id="failure-title">最近一次失败</h2><dl class="file-info failure-info"><dt>失败阶段</dt><dd id="error-stage">—</dd><dt>发生时间</dt><dd id="error-time">—</dd><dt>失败分块</dt><dd id="error-attempts">—</dd><dt>具体原因</dt><dd id="error-reason">—</dd></dl></section>
+    <section aria-labelledby="chunks-title">
+      <h2 id="chunks-title">文件分块</h2>
+      <p class="section-note" id="chunk-summary">选择任务后显示实际分块</p>
+      <div id="chunk-map" class="chunk-map" hidden aria-hidden="true"></div>
+      <p class="section-note" id="task-connections">选择任务后显示并发设置</p>
+      <p class="section-note">条形按文件字节位置排列，蓝色为已下载部分；区间从 0 开始，包含末字节。并发数是上限，实际工作分块受来源能力与可用额度限制。</p>
+      <div id="chunk-table-area" class="chunk-table-area" tabindex="0" role="region" aria-label="分块明细，可滚动查看" hidden>
+        <table class="chunk-table" aria-label="真实分块进度"><thead><tr><th scope="col">编号</th><th scope="col">字节区间</th><th scope="col">已下载</th><th scope="col">块大小</th><th scope="col">状态</th></tr></thead><tbody id="chunk-rows"></tbody></table>
+      </div>
+    </section>
+    <p id="detail-error" class="feedback" role="status"></p>
+  </main>
+  <footer class="detail-footer"><span>关闭详情不影响下载</span><div class="detail-actions"><button id="copy-diagnostic" disabled>复制诊断</button><button id="retry-task" disabled>重试</button><button id="close-details">关闭详情</button></div></footer>
+</body>
+</html>

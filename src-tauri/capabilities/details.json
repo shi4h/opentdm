@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "details",
+  "description": "本地详情仅能读取当前选择、请求重试或诊断和关闭自身，不能关闭主窗口或新增任务。",
+  "windows": ["details"],
+  "permissions": [
+    "allow-read-bootstrap-status", "allow-read-current-details", "allow-retry-task", "allow-copy-task-diagnostic",
+    "allow-close-details", "core:event:allow-listen", "core:event:allow-unlisten"
+  ]
+}

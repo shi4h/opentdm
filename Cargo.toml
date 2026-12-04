@@ -1,11 +1,19 @@
-# 仅建立独立 Rust 工程入口；具体宿主、依赖及模块拆分在设计确认后加入。
-[package]
-name = "opentdm-v2"
+[workspace]
+resolver = "2"
+members = ["crates/opentdm-engine", "crates/opentdm-app", "src-tauri"]
+exclude = ["V1"]
+
+[workspace.package]
 version = "2.0.0-dev"
 edition = "2021"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
-[workspace]
-resolver = "2"
-exclude = ["V1"]
+[workspace.dependencies]
+opentdm-engine = { path = "crates/opentdm-engine" }
+opentdm-app = { path = "crates/opentdm-app" }
+
+# 桌面应用锁定完整依赖图；协议和状态机测试不依赖窗口宿主。
+[profile.dev]
+debug = 1

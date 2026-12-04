@@ -1,0 +1,1125 @@
+use super::{
+    batch::*,
+    prepare::{self, ProbedAdd, Resources, ValidatedAdd},
+    service::{Command, Reply},
+    types::*,
+};
+use crate::{
+    download::{PreparedDownload, RunError, RunReport},
+    metadata::{self, Acceptance, TaskRow, Transition},
+};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
+use opentdm_engine::{
+    http::{limit::RequestLimiter, CancellationToken},
+    writer::WriteSnapshot,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use tokio::sync::watch;
+mod batches;
+mod files;
+use batches::BatchEvent;
+use files::FileJobs;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Verifying,
+    Starting,
+    Running,
+    Saving,
+}
+struct Activity {
+    operation: u64,
+    phase: Phase,
+    cancel: CancellationToken,
+    pause: bool,
+    action: Option<Reply<()>>,
+    pauses: Vec<Reply<()>>,
+    plan: Option<opentdm_engine::http::DownloadPlan>,
+    sample: Option<(std::time::Instant, u64)>,
+    progress: Option<watch::Receiver<WriteSnapshot>>,
+    held: Option<Held>,
+}
+struct Held {
+    run: PreparedDownload,
+    report: RunReport,
+}
+struct Entry {
+    view: TaskView,
+    operation: u64,
+    activity: Option<Activity>,
+}
+struct Submission {
+    fingerprint: [u8; 32],
+    replies: Vec<Reply<AddResult>>,
+    cancel: CancellationToken,
+}
+enum PrepareJob {
+    Add(ValidatedAdd, CancellationToken),
+    Verify(String, u64, CancellationToken),
+    Start(String, u64, i64, u8, CancellationToken),
+}
+enum Prepared {
+    Add(String, Result<Box<ProbedAdd>>),
+    Verify(String, u64, Result<()>),
+    Start(String, u64, Result<Box<PreparedDownload>>),
+}
+struct Finished {
+    id: String,
+    operation: u64,
+    held: Held,
+}
+pub(super) struct Actor {
+    resources: Resources,
+    limiter: RequestLimiter,
+    entries: BTreeMap<String, Entry>,
+    queue: VecDeque<String>,
+    submissions: HashMap<String, Submission>,
+    waiting: VecDeque<PrepareJob>,
+    preparing: FuturesUnordered<BoxFuture<'static, Prepared>>,
+    running: FuturesUnordered<BoxFuture<'static, Finished>>,
+    revisions: watch::Sender<u64>,
+    revision: u64,
+    dropped: CancellationToken,
+    dropping: bool,
+    closing: bool,
+    close_failed: bool,
+    stop_reply: Option<Reply<()>>,
+    batch_waits: FuturesUnordered<BoxFuture<'static, BatchEvent>>,
+    batch_adds: HashMap<[u8; 32], Vec<Reply<BatchAddResult>>>,
+    control_batches: usize,
+    sweep_cancelled: bool,
+    files: FileJobs,
+}
+impl Actor {
+    /// 服务启动只从已接受的 V2 元数据恢复投影，不执行任何来源探测或文件写入。
+    pub async fn restore(
+        resources: Resources,
+        limiter: RequestLimiter,
+        revisions: watch::Sender<u64>,
+        dropped: CancellationToken,
+    ) -> Result<Self> {
+        resources.metadata.recover_task_states()?.resolve().await?;
+        let mut entries = BTreeMap::new();
+        let mut after = String::new();
+        loop {
+            let rows = resources.metadata.task_summaries(after)?.resolve().await?;
+            if rows.is_empty() {
+                break;
+            }
+            after = rows.last().unwrap().id.clone();
+            for row in rows {
+                entries.insert(
+                    row.id.clone(),
+                    Entry {
+                        view: summary(row),
+                        operation: 0,
+                        activity: None,
+                    },
+                );
+            }
+        }
+        let files = FileJobs::restore(&entries);
+        Ok(Self {
+            resources,
+            limiter,
+            entries,
+            queue: VecDeque::new(),
+            submissions: HashMap::new(),
+            waiting: VecDeque::new(),
+            preparing: FuturesUnordered::new(),
+            running: FuturesUnordered::new(),
+            revisions,
+            revision: 1,
+            dropped,
+            dropping: false,
+            closing: false,
+            close_failed: false,
+            stop_reply: None,
+            batch_waits: FuturesUnordered::new(),
+            batch_adds: HashMap::new(),
+            control_batches: 0,
+            sweep_cancelled: false,
+            files,
+        })
+    }
+    /// 唯一事件循环裁决操作身份，所有网络／磁盘准备放到受管理 future，期间不持管理锁。
+    pub async fn run(mut self, mut commands: tokio::sync::mpsc::Receiver<Command>) -> Result<()> {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if self.sweep_cancelled {
+                self.drain_cancelled_waiting().await;
+            }
+            self.schedule_files();
+            self.schedule();
+            if self.closing
+                && self.waiting.is_empty()
+                && self.preparing.is_empty()
+                && self.running.is_empty()
+                && self.batch_waits.is_empty()
+                && self.files.idle()
+            {
+                let held = self.pending_save();
+                let blocked = held > 0 || self.close_failed;
+                if !blocked || self.dropping {
+                    if let Some(reply) = self.stop_reply.take() {
+                        reply.send(if !blocked {
+                            Ok(())
+                        } else {
+                            Err(ServiceError::new(ErrorCode::SaveFailed))
+                        });
+                    }
+                    return if !blocked {
+                        Ok(())
+                    } else {
+                        Err(ServiceError::new(ErrorCode::SaveFailed))
+                    };
+                }
+                if let Some(reply) = self.stop_reply.take() {
+                    reply.send(Err(ServiceError::new(ErrorCode::SaveFailed)));
+                }
+            }
+            tokio::select! {
+                _=self.dropped.cancelled(),if !self.dropping=>{self.dropping=true;self.close(None).await;}
+                command=commands.recv()=>{if let Some(command)=command{self.command(command).await;}else{self.dropping=true;self.close(None).await;}}
+                prepared=self.preparing.next(),if !self.preparing.is_empty()=>{if let Some(prepared)=prepared{self.prepared(prepared).await;}}
+                finished=self.running.next(),if !self.running.is_empty()=>{if let Some(finished)=finished{self.finished(finished).await;}}
+                batch=self.batch_waits.next(),if !self.batch_waits.is_empty()=>{if let Some(batch)=batch{self.finish_batch(batch);}}
+                event=self.files.running.next(),if !self.files.running.is_empty()=>{if let Some(event)=event{self.file_finished(event).await;}}
+                _=tick.tick(),if self.active()>0=>{self.observe_progress().await;}
+            }
+        }
+    }
+    /// 等待四路准备的任务也必须可立即取消；否则后排暂停会被前排慢探测无限挡住。
+    async fn drain_cancelled_waiting(&mut self) {
+        self.sweep_cancelled = false;
+        let mut retained = VecDeque::new();
+        let jobs = std::mem::take(&mut self.waiting);
+        for job in jobs {
+            let cancel = match &job {
+                PrepareJob::Add(_, cancel)
+                | PrepareJob::Verify(_, _, cancel)
+                | PrepareJob::Start(_, _, _, _, cancel) => cancel,
+            };
+            if !cancel.is_cancelled() {
+                retained.push_back(job);
+                continue;
+            }
+            // 从未进入准备的工作没有文件／网络责任，直接经原结果入口解除操作并答复所有等待者。
+            let error = Err(ServiceError::new(ErrorCode::Cancelled));
+            let event = match job {
+                PrepareJob::Add(input, _) => {
+                    Prepared::Add(input.key, Err(ServiceError::new(ErrorCode::Cancelled)))
+                }
+                PrepareJob::Verify(id, operation, _) => Prepared::Verify(id, operation, error),
+                PrepareJob::Start(id, operation, _, _, _) => {
+                    Prepared::Start(id, operation, Err(ServiceError::new(ErrorCode::Cancelled)))
+                }
+            };
+            self.prepared(event).await;
+        }
+        self.waiting = retained;
+    }
+    /// 每次调度最多三份运行责任，保存失败仍占槽；准备队列独立限制为四个实际 future。
+    fn schedule(&mut self) {
+        while !self.closing && self.active() < 3 {
+            let Some(id) = self.queue.pop_front() else {
+                break;
+            };
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            if entry.view.state != "queued" || entry.activity.is_some() {
+                continue;
+            }
+            entry.operation += 1;
+            let operation = entry.operation;
+            let cancel = CancellationToken::new();
+            entry.view.operation = Some(Operation::Preparing);
+            entry.view.running_connections = Some(entry.view.connections);
+            entry.activity = Some(Activity {
+                operation,
+                phase: Phase::Starting,
+                cancel: cancel.clone(),
+                pause: false,
+                action: None,
+                pauses: Vec::new(),
+                plan: None,
+                sample: None,
+                progress: None,
+                held: None,
+            });
+            self.waiting.push_back(PrepareJob::Start(
+                id,
+                operation,
+                entry.view.generation as i64,
+                entry.view.connections,
+                cancel,
+            ));
+            self.changed();
+        }
+        while self.preparing.len() < 4 {
+            let Some(job) = self.waiting.pop_front() else {
+                break;
+            };
+            let resources = self.resources.clone();
+            self.preparing.push(
+                async move {
+                    match job {
+                        PrepareJob::Add(input, cancel) => {
+                            let key = input.key.clone();
+                            Prepared::Add(
+                                key,
+                                prepare::probe_add(input, resources, cancel)
+                                    .await
+                                    .map(Box::new),
+                            )
+                        }
+                        PrepareJob::Verify(id, operation, cancel) => {
+                            let result = prepare::verify_task(id.clone(), resources, cancel).await;
+                            Prepared::Verify(id, operation, result)
+                        }
+                        PrepareJob::Start(id, operation, generation, connections, cancel) => {
+                            let result = prepare::start_task(
+                                id.clone(),
+                                generation,
+                                connections,
+                                resources,
+                                cancel,
+                            )
+                            .await;
+                            Prepared::Start(id, operation, result.map(Box::new))
+                        }
+                    }
+                }
+                .boxed(),
+            );
+        }
+    }
+    /// 命令回执是明确的业务结果；失败不通过空列表或成功占位掩盖。
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::AddBatch(input, reply) => self.add_batch(input, reply).await,
+            Command::ControlBatch(input, reply) => self.control_batch(input, reply).await,
+            Command::Add(input, reply) => self.add(input, reply).await,
+            Command::Pause(id, reply) => self.pause(&id, reply).await,
+            Command::Resume(id, retry, reply) => self.resume(id, retry, reply),
+            Command::Connections(id, value, reply) => {
+                let result = self.connections(&id, value).await;
+                reply.send(result);
+            }
+            Command::List(reply) => reply.send(Ok(TaskSnapshot {
+                revision: self.revision,
+                tasks: self
+                    .entries
+                    .values()
+                    .map(|entry| entry.view.clone())
+                    .collect(),
+            })),
+            Command::Details(id, reply) => {
+                let result = self.details(&id).await;
+                reply.send(result);
+            }
+            Command::Resources(reply) => reply.send(Ok(ResourceSnapshot {
+                active: self.active(),
+                preparing: self.preparing.len(),
+                queued: self.queue.len(),
+                pending_save: self.pending_save(),
+                http: self.limiter.snapshot(),
+                buffers: self.resources.budget.snapshot(),
+            })),
+            Command::Completion(id, reply) => {
+                let result = self.completion(&id).await;
+                reply.send(result);
+            }
+            Command::Stop(reply) => self.close(Some(reply)).await,
+        }
+    }
+    /// 并发同提交共享一次准备；先查询持久索引，已接收／已删除请求不会重新探测或创建文件。
+    async fn add(&mut self, input: AddRequest, reply: Reply<AddResult>) {
+        let input = match prepare::validate(input) {
+            Ok(input) => input,
+            Err(error) => {
+                reply.send(Err(error));
+                return;
+            }
+        };
+        if let Some(existing) = self.submissions.get_mut(&input.key) {
+            if existing.fingerprint == input.fingerprint {
+                existing.replies.push(reply);
+            } else {
+                reply.send(Err(ServiceError::new(ErrorCode::IdentityConflict)));
+            }
+            return;
+        }
+        let previous = match self
+            .resources
+            .metadata
+            .lookup_submission(input.key.clone(), input.fingerprint)
+        {
+            Ok(query) => query.resolve().await,
+            Err(error) => Err(error),
+        };
+        match previous {
+            Ok(Some(result)) => {
+                reply.send(acceptance(result));
+                return;
+            }
+            Err(error) => {
+                reply.send(Err(error.into()));
+                return;
+            }
+            Ok(None) => {}
+        }
+        // 退出期间也先确认持久回执；否则已接收提交重放会被错误解释成“没有创建”。
+        if self.closing {
+            reply.send(Err(ServiceError::new(ErrorCode::Closed)));
+            return;
+        }
+        let cancel = CancellationToken::new();
+        self.submissions.insert(
+            input.key.clone(),
+            Submission {
+                fingerprint: input.fingerprint,
+                replies: vec![reply],
+                cancel: cancel.clone(),
+            },
+        );
+        self.waiting.push_back(PrepareJob::Add(input, cancel));
+    }
+    /// 手动继续／重试不直接启传，先通过共享准备入口校验；保存失败的存活写者先重试保存。
+    fn resume(&mut self, id: String, retry: bool, reply: Reply<()>) {
+        if self.closing {
+            reply.send(Err(ServiceError::new(ErrorCode::Closed)));
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&id) else {
+            reply.send(Err(ServiceError::new(ErrorCode::NotFound)));
+            return;
+        };
+        if retry && entry.view.state == "finalizing" && entry.view.error.is_some() {
+            self.retry_publication(id, reply);
+            return;
+        }
+        if entry.activity.is_some() || entry.view.state != if retry { "failed" } else { "paused" } {
+            reply.send(Err(ServiceError::new(ErrorCode::InvalidState)));
+            return;
+        }
+        entry.operation += 1;
+        let operation = entry.operation;
+        let cancel = CancellationToken::new();
+        entry.view.operation = Some(Operation::Preparing);
+        entry.activity = Some(Activity {
+            operation,
+            phase: Phase::Verifying,
+            cancel: cancel.clone(),
+            pause: false,
+            action: Some(reply),
+            pauses: Vec::new(),
+            plan: None,
+            sample: None,
+            progress: None,
+            held: None,
+        });
+        self.waiting
+            .push_back(PrepareJob::Verify(id, operation, cancel));
+        self.changed();
+    }
+    /// 暂停准备／运行都先取消生产；只有实际保存与终态提交成功后才答复等待者。
+    async fn pause(&mut self, id: &str, reply: Reply<()>) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            reply.send(Err(ServiceError::new(ErrorCode::NotFound)));
+            return;
+        };
+        if let Some(activity) = &mut entry.activity {
+            self.sweep_cancelled = true;
+            activity.pause = true;
+            activity.cancel.cancel();
+            activity.pauses.push(reply);
+            entry.view.operation = Some(Operation::Saving);
+            if let Some(held) = activity.held.take() {
+                let operation = activity.operation;
+                self.retry_save(id.to_owned(), operation, held);
+            }
+            self.changed();
+            return;
+        }
+        if entry.view.state == "paused" {
+            reply.send(Ok(()));
+            return;
+        }
+        if entry.view.state != "queued"
+            && !(entry.view.state == "downloading"
+                && entry.view.error == Some(ErrorCode::SaveFailed))
+        {
+            reply.send(Err(ServiceError::new(ErrorCode::InvalidState)));
+            return;
+        }
+        self.queue.retain(|queued| queued != id);
+        let result = self.persist_current(id, "paused", None).await.map(|_| ());
+        if result.is_err() {
+            self.entries.get_mut(id).unwrap().view.error = Some(ErrorCode::SaveFailed);
+        }
+        reply.send(result);
+    }
+    /// 连接偏好写库后才更新投影，本轮实际配置由 begin_execution 固定。
+    async fn connections(&mut self, id: &str, value: u8) -> Result<()> {
+        if self.closing {
+            return Err(ServiceError::new(ErrorCode::Closed));
+        }
+        if !(1..=32).contains(&value) {
+            return Err(ServiceError {
+                code: ErrorCode::InvalidInput,
+                field: Some("connections"),
+            });
+        }
+        self.resources
+            .metadata
+            .set_task_connections(id.to_owned(), value)?
+            .resolve()
+            .await?;
+        self.entries
+            .get_mut(id)
+            .ok_or(ServiceError::new(ErrorCode::NotFound))?
+            .view
+            .connections = value;
+        self.changed();
+        Ok(())
+    }
+    /// 详情只查询一个任务的区间，保持与当前列表相同的 revision。
+    async fn details(&self, id: &str) -> Result<TaskDetails> {
+        let task = self
+            .entries
+            .get(id)
+            .ok_or(ServiceError::new(ErrorCode::NotFound))?
+            .view
+            .clone();
+        let ranges = self
+            .resources
+            .metadata
+            .read_ranges(id.to_owned())?
+            .resolve()
+            .await?;
+        Ok(TaskDetails {
+            revision: self.revision,
+            task,
+            ranges,
+        })
+    }
+    /// 完成候选保留工作身份并要求 finalizing；此票不执行物理发布，也不把满字节改成 completed。
+    async fn completion(&self, id: &str) -> Result<CompletionCandidate> {
+        let row = self
+            .resources
+            .metadata
+            .task_row(id.to_owned())?
+            .resolve()
+            .await?;
+        if row.state != "finalizing" || row.saved != row.total {
+            return Err(ServiceError::new(ErrorCode::InvalidState));
+        }
+        let runtime = row
+            .runtime
+            .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;
+        Ok(CompletionCandidate {
+            id: row.id,
+            generation: row.generation as u64,
+            directory: runtime.directory.into(),
+            work: runtime
+                .work
+                .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?,
+            source_identity: row.source_identity,
+        })
+    }
+    /// 只有匹配操作身份的准备结果能推进状态，迟到结果不得复活已暂停或被替换的操作。
+    async fn prepared(&mut self, event: Prepared) {
+        match event {
+            Prepared::Add(key, result) => {
+                self.accept_prepared(key, result.map(|value| *value)).await
+            }
+            Prepared::Verify(id, operation, result) => self.verified(id, operation, result).await,
+            Prepared::Start(id, operation, result) => {
+                self.started(id, operation, result.map(|value| *value))
+                    .await
+            }
+        }
+    }
+    /// 目标预约与接收在同一事务落盘后才发 ID；回执丢失只影响调用者，不撤销任务。
+    async fn accept_prepared(&mut self, key: String, result: Result<ProbedAdd>) {
+        let Some(submission) = self.submissions.remove(&key) else {
+            return;
+        };
+        let result = if self.closing {
+            Err(ServiceError::new(ErrorCode::Closed))
+        } else {
+            match result {
+                Err(error) => Err(error),
+                Ok(prepared) => {
+                    let input = prepared.input;
+                    let registration = metadata::Registration {
+                        submission: metadata::Submission {
+                            key: input.key,
+                            fingerprint: input.fingerprint,
+                            task_id: format!("t{}", uuid::Uuid::new_v4().simple()),
+                            source_identity: prepared.source.identity_digest(),
+                            source_locator: prepared.source.hf_locator().unwrap_or(input.url),
+                            target_path: input
+                                .directory
+                                .join(&prepared.filename)
+                                .to_string_lossy()
+                                .into_owned(),
+                            connections: input.connections,
+                        },
+                        directory: input.directory.to_string_lossy().into_owned(),
+                        filename: prepared.filename,
+                        target_key: prepared.target_key,
+                        directory_identity: prepared.target.identity().clone(),
+                        total: prepared.source.size(),
+                    };
+                    match self.resources.metadata.register_task(registration) {
+                        Ok(pending) => match pending.resolve().await {
+                            Ok((accepted, task)) => {
+                                // 接收事务直接返回已提交投影，不能在提交后的第二次读取失败时丢失调度登记。
+                                if let Some(row) = task {
+                                    if !self.entries.contains_key(&row.id) {
+                                        if row.state == "queued" {
+                                            self.queue.push_back(row.id.clone());
+                                        }
+                                        self.entries.insert(
+                                            row.id.clone(),
+                                            Entry {
+                                                view: TaskView {
+                                                    resumable: Some(prepared.source.can_resume()),
+                                                    ..view(&row)
+                                                },
+                                                operation: 0,
+                                                activity: None,
+                                            },
+                                        );
+                                        self.changed();
+                                    }
+                                }
+                                acceptance(accepted)
+                            }
+                            Err(error) => Err(error.into()),
+                        },
+                        Err(error) => Err(error.into()),
+                    }
+                }
+            }
+        };
+        for (index, reply) in submission.replies.into_iter().enumerate() {
+            let mut receipt = result.clone();
+            if index > 0 {
+                if let Ok(accepted) = &mut receipt {
+                    accepted.duplicate = true;
+                }
+            }
+            reply.send(receipt);
+        }
+    }
+    /// 验证成功只入队；准备期间被暂停时，取消继续回执但确认任务仍可靠暂停。
+    async fn verified(&mut self, id: String, operation: u64, result: Result<()>) {
+        let Some(mut activity) = self.take_activity(&id, operation) else {
+            return;
+        };
+        if self.files.removing.contains_key(&id) {
+            self.release_removal(&id, activity.action.take(), &mut activity.pauses);
+            return;
+        }
+        let pause = activity.pause || self.closing;
+        let outcome = if pause {
+            // 只读恢复尚未改变持久暂停事实；取消这一准备无需重复 FULL 提交，更不能因新保存故障伪称失去旧断点。
+            if self.entries[&id].view.state == "paused" {
+                self.entries.get_mut(&id).unwrap().view.operation = None;
+                Ok(())
+            } else {
+                self.persist_current(&id, "paused", None).await.map(|_| ())
+            }
+        } else {
+            match result {
+                Ok(()) => self.persist_current(&id, "queued", None).await.map(|_| {
+                    self.queue.push_back(id.clone());
+                }),
+                Err(error) => {
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.view.operation = None;
+                        entry.view.error = Some(error.code);
+                    }
+                    Err(error)
+                }
+            }
+        };
+        if let Some(reply) = activity.action.take() {
+            reply.send(if pause {
+                Err(ServiceError::new(ErrorCode::Cancelled))
+            } else {
+                outcome.clone()
+            });
+        }
+        for reply in activity.pauses {
+            reply.send(outcome.clone());
+        }
+        self.changed();
+    }
+    /// 真正运行前重新核对来源与文件，准备阶段占用同一个活动槽位，不能在此额外扩容。
+    async fn started(&mut self, id: String, operation: u64, result: Result<PreparedDownload>) {
+        let Some(mut activity) = self.take_activity(&id, operation) else {
+            return;
+        };
+        if self.files.removing.contains_key(&id) {
+            // 创建／绑定已结束，尚未生产正文；关闭独占写者后才允许删除。
+            if let Ok(mut run) = result {
+                drop(run.finish_io().await);
+            }
+            self.release_removal(&id, activity.action.take(), &mut activity.pauses);
+            return;
+        }
+        match result {
+            Ok(mut run) => {
+                if let Ok(row) = self.row(&id).await {
+                    self.replace_view(&row);
+                }
+                activity.phase = Phase::Running;
+                activity.plan = Some(run.observed_plan());
+                activity.progress = Some(run.watch_written());
+                let cancel = activity.cancel.clone();
+                if activity.pause || self.closing {
+                    cancel.cancel();
+                }
+                self.entries.get_mut(&id).unwrap().activity = Some(activity);
+                let identity = id.clone();
+                self.running.push(
+                    async move {
+                        let report = run.run(&cancel).await;
+                        Finished {
+                            id: identity,
+                            operation,
+                            held: Held { run, report },
+                        }
+                    }
+                    .boxed(),
+                );
+            }
+            Err(error) => {
+                let pause = activity.pause || self.closing;
+                let outcome = self
+                    .persist_current(
+                        &id,
+                        if pause { "paused" } else { "failed" },
+                        if pause { None } else { Some(error.code) },
+                    )
+                    .await
+                    .map(|_| ());
+                for reply in activity.pauses {
+                    reply.send(outcome.clone());
+                }
+                if outcome.is_err() {
+                    // 创建或准备后的状态保存失败仍显示真实持久状态，后续暂停可重试，不丢创建责任。
+                    if let Ok(row) = self.row(&id).await {
+                        self.replace_view(&row);
+                    }
+                    let entry = self.entries.get_mut(&id).unwrap();
+                    entry.view.error = Some(ErrorCode::SaveFailed);
+                    entry.view.operation = Some(Operation::Saving);
+                    if self.closing {
+                        self.close_failed = true;
+                    }
+                }
+            }
+        }
+        self.changed();
+    }
+    /// 停止结果先核对保存，再提交 paused／failed／finalizing；保存失败保留运行器和文件锁。
+    async fn finished(&mut self, event: Finished) {
+        let Some(mut activity) = self.take_activity(&event.id, event.operation) else {
+            return;
+        };
+        let mut held = event.held;
+        if self.files.removing.contains_key(&event.id) {
+            // 删除代次拒绝本轮最后的检查点是预期结果，但实际写线程必须先退出。
+            drop(held.run.finish_io().await);
+            self.release_removal(&event.id, activity.action.take(), &mut activity.pauses);
+            return;
+        }
+        let fatal_write = matches!(
+            &held.report.transfer,
+            Err(RunError::Writer(opentdm_engine::writer::Error::Write(_)))
+        );
+        if held.report.saved.is_err() && !fatal_write {
+            self.hold_failed_save(&event.id, activity, held);
+            return;
+        }
+        let pause = activity.pause || self.closing;
+        let failure = held
+            .report
+            .transfer
+            .as_ref()
+            .err()
+            .map(|error| prepare::run_error(error.clone()).code);
+        // 将失败发生瞬间的引擎事实与同次状态事务保存；后续重试不反向改写历史次数。
+        if !pause {
+            if let (Err(RunError::Http(error)), Some(code)) = (&held.report.transfer, failure) {
+                self.entries.get_mut(&event.id).unwrap().view.diagnostic = Some(
+                    FailureFacts::capture(error, &held.run.observed_plan(), code),
+                );
+            }
+        }
+        let state = if fatal_write {
+            "failed"
+        } else if pause {
+            "paused"
+        } else if failure.is_some() {
+            "failed"
+        } else {
+            "finalizing"
+        };
+        let result = self
+            .persist_current(
+                &event.id,
+                state,
+                if fatal_write {
+                    Some(ErrorCode::FileFailed)
+                } else if pause {
+                    None
+                } else {
+                    failure
+                },
+            )
+            .await;
+        if result.is_err() {
+            self.hold_failed_save(&event.id, activity, held);
+            return;
+        }
+        // 状态代次已提升，旧证明不能再提交；再等待写线程退出释放工作句柄，才发暂停成功回执。
+        let closed = held
+            .run
+            .finish_io()
+            .await
+            .map(|_| ())
+            .map_err(prepare::run_error);
+        for reply in activity.pauses.drain(..) {
+            reply.send(if fatal_write {
+                Err(ServiceError::new(ErrorCode::FileFailed))
+            } else {
+                closed.clone()
+            });
+        }
+        if let Err(error) = closed {
+            self.entries.get_mut(&event.id).unwrap().view.error = Some(error.code);
+        } else if state == "finalizing" {
+            self.files.queue.push_back((event.id, false));
+        }
+        self.changed();
+    }
+    /// 失败保存仍占活动槽位，避免反复失败创建无限写者；用户再次暂停或停止会重试保存。
+    fn hold_failed_save(&mut self, id: &str, mut activity: Activity, held: Held) {
+        for reply in activity.pauses.drain(..) {
+            reply.send(Err(ServiceError::new(ErrorCode::SaveFailed)));
+        }
+        activity.phase = Phase::Saving;
+        activity.held = Some(held);
+        let entry = self.entries.get_mut(id).unwrap();
+        entry.view.operation = Some(Operation::Saving);
+        entry.view.error = Some(ErrorCode::SaveFailed);
+        entry.activity = Some(activity);
+        self.changed();
+    }
+    /// 保存重试只调用已停止运行器，不重新探测、联网或另建任务。
+    fn retry_save(&mut self, id: String, operation: u64, mut held: Held) {
+        self.running.push(
+            async move {
+                held.report.saved = held.run.retry_save().await;
+                Finished {
+                    id,
+                    operation,
+                    held,
+                }
+            }
+            .boxed(),
+        );
+    }
+    /// 关闭入口先停止补位并取消准备／网络，保存失败返回错误且保留服务，不提供强退回执。
+    async fn close(&mut self, reply: Option<Reply<()>>) {
+        if self.stop_reply.is_some() {
+            if let Some(reply) = reply {
+                reply.send(Err(ServiceError::new(ErrorCode::Busy)));
+            }
+            return;
+        }
+        self.stop_reply = reply;
+        self.closing = true;
+        self.sweep_cancelled = true;
+        self.close_failed = false;
+        // 退出也重试曾失败的文件终态事务。失败时保留服务与实例锁，下一次确认可以再保存。
+        let pending_files: Vec<_> = self
+            .entries
+            .values()
+            .filter(|e| e.view.error == Some(ErrorCode::SaveFailed))
+            .map(|e| (e.view.id.clone(), e.view.state.clone()))
+            .collect();
+        for (id, state) in pending_files {
+            let reply = Reply::callback(|_| {});
+            if state == "finalizing" {
+                self.retry_publication(id, reply);
+            } else if state == "removing" {
+                self.remove(&id, reply).await;
+            }
+        }
+        for submission in self.submissions.values() {
+            submission.cancel.cancel();
+        }
+        let ids: Vec<_> = self.entries.keys().cloned().collect();
+        let mut retries = Vec::new();
+        for id in ids {
+            let entry = self.entries.get_mut(&id).unwrap();
+            if let Some(activity) = &mut entry.activity {
+                activity.pause = true;
+                activity.cancel.cancel();
+                if let Some(held) = activity.held.take() {
+                    retries.push((id.clone(), activity.operation, held));
+                }
+            } else if entry.view.state == "downloading"
+                && self.persist_current(&id, "paused", None).await.is_err()
+            {
+                self.close_failed = true;
+                self.entries.get_mut(&id).unwrap().view.error = Some(ErrorCode::SaveFailed);
+            }
+        }
+        // 排队任务尚无写入所有者，统一事务即可冻结补位；实际运行者仍逐项等待保存结果。
+        let paused = match self.resources.metadata.pause_queued_tasks() {
+            Ok(pending) => pending.resolve().await,
+            Err(error) => Err(error),
+        };
+        match paused {
+            Ok(rows) => {
+                for (id, generation) in rows {
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        if entry.activity.is_none() {
+                            entry.view.state = "paused".into();
+                            entry.view.generation = generation;
+                            entry.view.operation = None;
+                            entry.view.running_connections = None;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                self.close_failed = true;
+                for entry in self
+                    .entries
+                    .values_mut()
+                    .filter(|entry| entry.view.state == "queued")
+                {
+                    entry.view.error = Some(ErrorCode::SaveFailed);
+                }
+            }
+        }
+        self.queue.clear();
+        for (id, operation, held) in retries {
+            self.retry_save(id, operation, held);
+        }
+        self.changed();
+    }
+    /// 操作身份不符时只丢弃迟到结果，不改当前任务；正常流程保留 activity 到所有真实工作结束。
+    fn take_activity(&mut self, id: &str, operation: u64) -> Option<Activity> {
+        let entry = self.entries.get_mut(id)?;
+        if entry.activity.as_ref()?.operation != operation {
+            return None;
+        }
+        entry.activity.take()
+    }
+    /// 内部读取仍通过元数据单写者，不向调度器暴露 SQLite 连接。
+    async fn row(&self, id: &str) -> Result<TaskRow> {
+        Ok(self
+            .resources
+            .metadata
+            .task_row(id.to_owned())?
+            .resolve()
+            .await?)
+    }
+    /// 停止后的运行代次可能已因完整重下更新，提交终态时重新读取当前持久代次。
+    async fn persist_current(
+        &mut self,
+        id: &str,
+        state: &'static str,
+        error: Option<ErrorCode>,
+    ) -> Result<TaskRow> {
+        let row = self.row(id).await?;
+        self.transition(id, row.generation, state, error).await
+    }
+    /// 只有事务成功才替换内存状态，保存失败不把任务投影为已暂停或完成。
+    async fn transition(
+        &mut self,
+        id: &str,
+        generation: i64,
+        state: &'static str,
+        error: Option<ErrorCode>,
+    ) -> Result<TaskRow> {
+        let row = self
+            .resources
+            .metadata
+            .transition_task(Transition {
+                id: id.into(),
+                generation,
+                state,
+                error: self
+                    .entries
+                    .get(id)
+                    .and_then(|e| e.view.diagnostic.as_ref())
+                    .filter(|f| Some(f.0) == error)
+                    .map(|f| serde_json::to_string(f).expect("固定诊断字段"))
+                    .or_else(|| stored_error(error)),
+            })?
+            .resolve()
+            .await?;
+        self.replace_view(&row);
+        self.changed();
+        Ok(row)
+    }
+    /// 持久状态更新保留下一轮偏好，但不沿用旧的瞬时进度或过期操作提示。
+    fn replace_view(&mut self, row: &TaskRow) {
+        if let Some(entry) = self.entries.get_mut(&row.id) {
+            let resumable = entry.view.resumable;
+            entry.view = view(row);
+            entry.view.resumable = resumable;
+        }
+    }
+    /// 仅活动时采样最多三份写者状态；空闲没有常驻轮询或无意义 revision 增长。
+    async fn observe_progress(&mut self) {
+        let mut changed = false;
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.progress.is_some())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let durable = match self.resources.metadata.read_task_progress(id.clone()) {
+                Ok(pending) => pending.resolve().await.ok(),
+                Err(_) => None,
+            };
+            let entry = self.entries.get_mut(&id).unwrap();
+            // 同一个采样窗口观察写盘速度和真实区间槽，静止传输也要将旧速度降到零。
+            if let Some(activity) = entry.activity.as_mut() {
+                if let (Some(plan), Some(progress)) = (&activity.plan, &activity.progress) {
+                    let activities = plan.range_activity();
+                    let chunks: Vec<_> = activities.iter().map(|(state, _)| *state).collect();
+                    let mut backoff = (0, 0, 0, 0);
+                    for (_, retry) in activities {
+                        if let Some(retry) = retry {
+                            backoff.0 += 1;
+                            backoff.1 = retry.attempts + 1;
+                            backoff.2 = retry.attempt_limit;
+                            backoff.3 = retry.next_wait.as_secs();
+                        }
+                    }
+                    changed |= entry.view.chunks != chunks || entry.view.backoff != backoff;
+                    let working = chunks.iter().filter(|s| **s == "transferring").count() as u8;
+                    let waiting = chunks.iter().filter(|s| **s == "waitingResource").count() as u8;
+                    entry.view.chunks = chunks;
+                    entry.view.backoff = backoff;
+                    let resumable = plan.resumable();
+                    let written = progress.borrow().written;
+                    let now = std::time::Instant::now();
+                    let speed =
+                        activity
+                            .sample
+                            .replace((now, written))
+                            .map_or(0, |(time, prior)| {
+                                (written.saturating_sub(prior) as f64
+                                    / now.duration_since(time).as_secs_f64().max(0.001))
+                                    as u64
+                            });
+                    changed |= (
+                        entry.view.working,
+                        entry.view.waiting,
+                        entry.view.speed,
+                        entry.view.resumable,
+                    ) != (working, waiting, speed, Some(resumable));
+                    entry.view.working = working;
+                    entry.view.waiting = waiting;
+                    entry.view.speed = speed;
+                    entry.view.resumable = Some(resumable);
+                }
+            }
+            if let Some(progress) = entry
+                .activity
+                .as_ref()
+                .and_then(|activity| activity.progress.as_ref())
+            {
+                let current = progress.borrow();
+                // 失效事务先于写者代次更新，短暂窗口不能把旧响应字节显示成新代次有效进度。
+                let (generation, saved) =
+                    durable.unwrap_or((entry.view.generation, entry.view.saved_bytes));
+                let written = if current.generation < generation {
+                    saved
+                } else {
+                    current.written
+                };
+                let generation = generation
+                    .max(current.generation)
+                    .max(entry.view.generation);
+                if entry.view.written_bytes != written
+                    || entry.view.saved_bytes != saved
+                    || entry.view.generation != generation
+                {
+                    entry.view.written_bytes = written;
+                    entry.view.saved_bytes = saved;
+                    entry.view.generation = generation;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+    /// 活动槽位包括开始准备和保存失败责任，不包括普通新增／恢复的只读准备。
+    fn active(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.phase != Phase::Verifying)
+            })
+            .count()
+    }
+    /// 只有保留运行器等待保存重试的任务计为 pending_save。
+    fn pending_save(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.held.is_some())
+            })
+            .count()
+    }
+    /// 主动读取和 watch 使用同一版本序列，终态也立即发布，具体 UI 推送节流由桌面层接入。
+    fn changed(&mut self) {
+        self.revision = self.revision.checked_add(1).expect("任务版本未耗尽");
+        self.revisions.send_replace(self.revision);
+    }
+}
+/// 已删除提交不能恢复任务；已接收的重复请求只确认原 ID，不触发新调度。
+fn acceptance(result: Acceptance) -> Result<AddResult> {
+    match result {
+        Acceptance::Accepted(id) => Ok(AddResult {
+            id,
+            duplicate: false,
+        }),
+        Acceptance::Existing(id) => Ok(AddResult {
+            id,
+            duplicate: true,
+        }),
+        Acceptance::Deleted(_) => Err(ServiceError::new(ErrorCode::Deleted)),
+    }
+}

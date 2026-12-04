@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "本地主窗口可读取能力、管理任务及打开唯一详情；只订阅事件，不向其他窗口伪造事件。",
+  "windows": ["main"],
+  "permissions": [
+    "allow-read-bootstrap-status", "allow-add-download", "allow-add-downloads", "allow-control-tasks",
+    "allow-read-hf-credential-status", "allow-save-hf-token", "allow-clear-hf-token", "allow-set-task-connections",
+    "allow-read-task-list", "allow-set-list-visibility", "allow-pause-task", "allow-resume-task", "allow-retry-task",
+    "allow-reveal-completed-file", "allow-choose-download-directory",
+    "allow-open-task-details", "allow-select-task-details", "allow-request-app-close",
+    "core:event:allow-listen", "core:event:allow-unlisten"
+  ]
+}

@@ -1,0 +1,4 @@
+<!-- 复用 V1 空态的下载箭头路径与主题色，供 Windows 应用资源使用。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="#75879d" stroke-width="1.5">
+  <path d="M24 7v24m-8-8 8 8 8-8M9 30v10h30V30"/>
+</svg>

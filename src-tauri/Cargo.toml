@@ -1,0 +1,30 @@
+[package]
+name = "opentdm-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "OpenTDM-V2"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+opentdm-app.workspace = true
+tauri = { version = "=2.13.0", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time","sync"] }
+windows = { version = "0.62", features = ["Win32_System_Com","Win32_UI_Shell_Common","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_DataExchange","Win32_System_Memory"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+tauri-build = { version = "=2.8.0", features = [] }
