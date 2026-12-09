@@ -66,6 +66,23 @@ pub(crate) fn check_path(path: &Path) -> Result<()> {
             return Err(Error::UnsafePath);
         }
     }
+    #[cfg(unix)]
+    {
+        const REMOTE_MAGIC: [u64; 6] = [
+            0x6969,
+            0x517B,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x6573_5546,
+            0x0102_1997,
+        ];
+        if let Some(existing) = path.ancestors().find(|ancestor| ancestor.exists()) {
+            let stat = rustix::fs::statfs(existing).map_err(std::io::Error::from)?;
+            if REMOTE_MAGIC.contains(&(stat.f_type as u64)) {
+                return Err(Error::UnsafePath);
+            }
+        }
+    }
     Ok(())
 }
 

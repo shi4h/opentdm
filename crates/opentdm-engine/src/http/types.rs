@@ -46,7 +46,12 @@ pub enum Failure {
     ShortRead,
     ExcessBody,
     Framing,
+    Unsupported,
     AttemptsExhausted,
+    FtpLogin,
+    FtpStatus(u16),
+    TlsFailed,
+    NotRegularFile,
     NoProgress,
     WaitBudget,
     RestartRequired,
@@ -65,7 +70,7 @@ pub struct Error {
 }
 impl Error {
     /// 初始错误不假造重试统计；传输层会在返回前补上当前区间真实计数。
-    pub(super) fn new(stage: Stage, failure: Failure) -> Self {
+    pub(crate) fn new(stage: Stage, failure: Failure) -> Self {
         Self {
             range: None,
             stage,
@@ -162,10 +167,10 @@ impl Source {
     pub fn can_resume(&self) -> bool {
         self.ranges && self.validator.is_some()
     }
-    /// 固定最多 32 个非空逻辑区间，与本轮并发数独立；调并发不能重新切分旧断点。
+    /// 初始最多 16 个非空逻辑区间，与本轮并发数独立；为工作窃取的拆分保留到 32 的余量，调并发不能重新切分旧断点。
     pub fn ranges(&self) -> Vec<ByteRange> {
         let count = if self.can_resume() {
-            self.size.min(32)
+            self.size.min(INITIAL_RANGES)
         } else {
             u64::from(self.size > 0)
         };
@@ -182,6 +187,9 @@ impl Source {
         result
     }
 }
+
+/// 新建任务的初始逻辑区间数上限；账本最多 32 个，其余名额只能由拆分占用。
+pub const INITIAL_RANGES: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {

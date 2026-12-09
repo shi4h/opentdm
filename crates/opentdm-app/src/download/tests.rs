@@ -236,11 +236,9 @@ async fn attach(
         work,
         PreparedRequest {
             task_id: "task".into(),
-            source,
-            http,
+            plan: std::sync::Arc::new(http.plan(source, 8).unwrap()),
             metadata: store.client(),
             budget,
-            connections: 8,
         },
     )
     .await
@@ -295,6 +293,254 @@ async fn real_http_file_sqlite_pipeline_and_reopen() {
     assert_eq!(budget.snapshot().in_use_bytes, 0);
     assert!(budget.snapshot().peak_in_use_bytes <= 65536);
     assert!(server.requests.load(Ordering::SeqCst) > 1);
+}
+
+/// 区间数少于连接数时，空闲 worker 拆分最大的剩余区间；拆分先于带新布局的检查点入库，内容逐字节一致。
+#[tokio::test]
+async fn idle_workers_split_ranges_and_commit_layout() {
+    let data: Vec<u8> = (0..8 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+    let server = server(data.clone(), true, false, None).await;
+    let http = HttpEngine::new(RequestLimiter::default()).unwrap();
+    let token = CancellationToken::new();
+    let source = http.probe(&server.url, &token).await.unwrap();
+    let half = data.len() as u64 / 2;
+    let layout = vec![
+        ByteRange {
+            start: 0,
+            end: half,
+        },
+        ByteRange {
+            start: half,
+            end: data.len() as u64,
+        },
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let (store, work) = registered(
+        temp.path(),
+        source.identity_digest(),
+        source.size(),
+        layout.clone(),
+    )
+    .await;
+    let budget = BufferBudget::new(8, 65536).unwrap();
+    let plan = http.plan_with_layout(source, 8, layout).unwrap();
+    let mut run = PreparedDownload::attach(
+        work,
+        PreparedRequest {
+            task_id: "task".into(),
+            plan: std::sync::Arc::new(plan),
+            metadata: store.client(),
+            budget,
+        },
+    )
+    .await
+    .unwrap();
+    let report = run.run(&token).await;
+    assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+    assert_eq!(report.saved.unwrap().saved_bytes, data.len() as u64);
+    let mut work = run.finish_io().await.unwrap();
+    let mut actual = vec![0; data.len()];
+    assert_eq!(work.read_at(0, &mut actual).unwrap(), data.len());
+    assert!(actual == data);
+    drop(work);
+    drop(run);
+    store.close().unwrap();
+    let reopened = MetadataStore::open(temp.path().join("data-v2")).unwrap();
+    let plan = reopened
+        .client()
+        .read_writer_plan("task".into())
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap();
+    assert!(plan.ranges.len() > 2 && plan.ranges.len() <= 32);
+    assert_eq!(
+        plan.ranges.iter().map(|r| r.written).sum::<u64>(),
+        data.len() as u64
+    );
+    assert!(plan
+        .ranges
+        .iter()
+        .all(|r| r.written == r.range.end - r.range.start));
+    let mut bounds: Vec<_> = plan
+        .ranges
+        .iter()
+        .map(|r| (r.range.start, r.range.end))
+        .collect();
+    bounds.sort();
+    assert_eq!(bounds[0].0, 0);
+    assert_eq!(bounds.last().unwrap().1, data.len() as u64);
+    assert!(bounds.windows(2).all(|pair| pair[0].1 == pair[1].0));
+}
+
+/// 吞吐基准入口，由 scripts/bench/run.sh 调用：真实 HTTP、写入协调者、同步与 SQLite 检查点全链路，
+/// 对 OPENTDM_BENCH_URL 下载并按 scripts/bench/server.py 的确定内容抽样核对，打印耗时与 MB/s。
+#[tokio::test]
+#[ignore = "由吞吐基准脚本调用"]
+async fn benchmark_throughput() {
+    let url = std::env::var("OPENTDM_BENCH_URL").expect("OPENTDM_BENCH_URL");
+    let connections: u8 =
+        std::env::var("OPENTDM_BENCH_CONNECTIONS").map_or(16, |value| value.parse().unwrap());
+    let http = HttpEngine::new(RequestLimiter::default()).unwrap();
+    let token = CancellationToken::new();
+    let source = http.probe(&url, &token).await.unwrap();
+    let size = source.size();
+    let temp = tempfile::tempdir().unwrap();
+    let (store, work) =
+        registered(temp.path(), source.identity_digest(), size, source.ranges()).await;
+    let budget = BufferBudget::new(64, 65536).unwrap();
+    let plan = http.plan(source, connections).unwrap();
+    let mut run = PreparedDownload::attach(
+        work,
+        PreparedRequest {
+            task_id: "task".into(),
+            plan: std::sync::Arc::new(plan),
+            metadata: store.client(),
+            budget,
+        },
+    )
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    let report = run.run(&token).await;
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+    assert_eq!(report.saved.unwrap().saved_bytes, size);
+    let mut work = run.finish_io().await.unwrap();
+    let pattern: Vec<u8> = (0..65536usize).map(|n| ((n * 7) % 251) as u8).collect();
+    for offset in [0, size / 3, size / 2 + 12345, size - 4096] {
+        let mut actual = vec![0; 4096];
+        assert_eq!(work.read_at(offset, &mut actual).unwrap(), 4096);
+        let expected: Vec<u8> = (0..4096)
+            .map(|n| pattern[(offset as usize + n) % 65536])
+            .collect();
+        assert!(actual == expected, "偏移 {offset} 内容不符");
+    }
+    println!(
+        "BENCH opentdm connections={connections} size={size} seconds={elapsed:.2} MBps={:.2}",
+        size as f64 / 1048576.0 / elapsed
+    );
+}
+
+/// 一个区间连续失败耗尽重试预算、而另一区间仍在传输时，重新领取一次新预算后任务继续完成；
+/// 再次耗尽仍使任务失败，只给一次。
+#[tokio::test]
+async fn exhausted_range_gets_one_new_budget_while_peers_transfer() {
+    for (fail_count, expect_ok) in [(3, true), (1000, false)] {
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        let half = data.len() / 2;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/payload", listener.local_addr().unwrap());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(data.clone());
+        let worker = {
+            let failures = failures.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let failures = failures.clone();
+                    let data = served.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut part = [0; 1024];
+                        while !request.ends_with(b"\r\n\r\n") {
+                            let size = socket.read(&mut part).await.unwrap();
+                            if size == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&part[..size]);
+                        }
+                        let text = String::from_utf8(request).unwrap();
+                        let range = text
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("range: bytes=")
+                                    .map(str::to_owned)
+                            })
+                            .unwrap();
+                        let (start, end) = range.trim().split_once('-').unwrap();
+                        let (start, end) = (
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap() + 1,
+                        );
+                        if start >= half
+                            && end - start > 1
+                            && failures.fetch_add(1, Ordering::SeqCst) < fail_count
+                        {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                            end - start,
+                            start,
+                            end - 1,
+                            data.len()
+                        );
+                        if socket.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let slow = start < half && end - start > 1;
+                        for chunk in data[start..end].chunks(16384) {
+                            if socket.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            if slow {
+                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+        let http = HttpEngine::new(RequestLimiter::default())
+            .unwrap()
+            .with_retry_base(std::time::Duration::from_millis(1));
+        let token = CancellationToken::new();
+        let source = http.probe(&url, &token).await.unwrap();
+        let layout = vec![
+            ByteRange {
+                start: 0,
+                end: half as u64,
+            },
+            ByteRange {
+                start: half as u64,
+                end: data.len() as u64,
+            },
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = http.plan_with_layout(source, 2, layout).unwrap();
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan: std::sync::Arc::new(plan),
+                metadata: store.client(),
+                budget: BufferBudget::new(4, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = run.run(&token).await;
+        assert_eq!(report.transfer.is_ok(), expect_ok, "{:?}", report.transfer);
+        if expect_ok {
+            let mut work = run.finish_io().await.unwrap();
+            let mut actual = vec![0; data.len()];
+            assert_eq!(work.read_at(0, &mut actual).unwrap(), data.len());
+            assert!(actual == data);
+        }
+        worker.abort();
+    }
 }
 
 /// 无版本来源断流后先作持久失效再覆盖，最终工作文件只能包含第二完整响应的新内容。

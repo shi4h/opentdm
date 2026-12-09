@@ -1,6 +1,7 @@
 //! 普通下载的可靠接收、唯一调度器及单项／批量控制；不执行最终文件发布。
 mod actor;
 mod batch;
+mod convert;
 mod disposition;
 mod prepare;
 mod service;

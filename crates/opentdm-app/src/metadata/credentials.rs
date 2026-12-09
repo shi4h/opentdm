@@ -1,15 +1,16 @@
-//! 当前 Windows 用户的 HF 凭据。独立文件只存 DPAPI 密文，稳定熵取自 V2 数据库。
+//! 当前用户的 HF 凭据。Windows 独立文件只存 DPAPI 密文，稳定熵取自 V2 数据库；Linux 令牌存 Secret Service，文件仅存占位标记。
 use super::{Error, MetadataClient, Pending, Result};
 use rusqlite::Connection;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::Path,
-    ptr,
 };
+#[cfg(windows)]
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
 const NAME: &str = "hf-token-v2.dpapi";
+pub(super) mod ftp;
 const MAX_CIPHER: u64 = 16 * 1024;
 /// 校验头值前拒绝空白、控制字符和异常长度，错误不引用输入。
 fn valid(token: &str) -> bool {
@@ -26,7 +27,9 @@ fn space(conn: &Connection) -> Result<[u8; 16]> {
     )?)
 }
 /// DPAPI 在当前用户上下文运行，输入和熵在同步调用期间有效，系统返回的内存用 LocalFree 释放。
+#[cfg(windows)]
 fn protect(input: &[u8], space: &[u8; 16], encrypt: bool) -> Result<Vec<u8>> {
+    use std::ptr;
     let blob = |bytes: &[u8]| CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
         pbData: bytes.as_ptr().cast_mut(),
@@ -73,6 +76,45 @@ fn protect(input: &[u8], space: &[u8; 16], encrypt: bool) -> Result<Vec<u8>> {
         result
     };
     Ok(result)
+}
+/// Unix 密文文件只存占位标记，令牌本体保存在会话的 Secret Service（以数据空间标识区分）。
+#[cfg(unix)]
+const MARKER: &[u8] = b"secret-service:v1";
+/// 服务不可用、被锁定或条目缺失均归为凭据不可用，绝不落盘明文，也不退回匿名访问。
+#[cfg(unix)]
+fn entry(space: &[u8; 16]) -> Result<keyring::Entry> {
+    let user: String = space.iter().map(|byte| format!("{byte:02x}")).collect();
+    keyring::Entry::new("opentdm-v2-hf-token", &user).map_err(|_| Error::CredentialUnavailable)
+}
+#[cfg(unix)]
+fn protect(input: &[u8], space: &[u8; 16], encrypt: bool) -> Result<Vec<u8>> {
+    let entry = entry(space)?;
+    if encrypt {
+        let token = std::str::from_utf8(input).map_err(|_| Error::CredentialUnavailable)?;
+        entry
+            .set_password(token)
+            .map_err(|_| Error::CredentialUnavailable)?;
+        Ok(MARKER.to_vec())
+    } else if input == MARKER {
+        entry
+            .get_password()
+            .map(String::into_bytes)
+            .map_err(|_| Error::CredentialUnavailable)
+    } else {
+        Err(Error::CredentialUnavailable)
+    }
+}
+/// 清除时同步删除 Secret Service 条目；条目本就不存在视为成功。
+#[cfg(unix)]
+fn forget(conn: &Connection) -> Result<()> {
+    match entry(&space(conn)?)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(Error::CredentialUnavailable),
+    }
+}
+#[cfg(windows)]
+fn forget(_conn: &Connection) -> Result<()> {
+    Ok(())
 }
 /// 只将文件缺失解释为未配置；密文损坏、空间不符及读取错误均不能退回匿名访问。
 fn read(conn: &Connection, root: &Path) -> Result<Option<String>> {
@@ -134,13 +176,14 @@ impl MetadataClient {
     }
     /// 清除仅作用于 V2 固定文件，重复清除成功，凭据变更不调度任何任务。
     pub fn clear_hf_token(&self) -> Result<Pending<()>> {
-        self.enqueue(|_, root| {
+        self.enqueue(|conn, root| {
             let path = root.join(NAME);
             crate::data_root::check_path(&path)?;
             match fs::remove_file(path) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => Ok(other?),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
             }
+            forget(conn)
         })
     }
 }

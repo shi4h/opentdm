@@ -1,0 +1,185 @@
+use super::*;
+use librqbit::{spawn_utils::BlockingSpawner, create_torrent, CreateTorrentOptions};
+use std::{net::Ipv4Addr, time::Duration};
+
+fn local_options() -> SessionOptions {
+    SessionOptions {
+        dht: None,
+        disable_local_service_discovery: true,
+        listen: Some(ListenerOptions {
+            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..ListenerOptions::default()
+        }),
+        ..SessionOptions::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loopback_peer_downloads_a_single_file_torrent() {
+    let temp = tempfile::tempdir().unwrap();
+    let seed_dir = temp.path().join("seed");
+    let out_dir = temp.path().join("out");
+    std::fs::create_dir(&seed_dir).unwrap();
+    std::fs::create_dir(&out_dir).unwrap();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let source = seed_dir.join("payload.bin");
+    std::fs::write(&source, &data).unwrap();
+    let created = create_torrent(
+        &source,
+        CreateTorrentOptions { piece_length: Some(16384), ..Default::default() },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let torrent_bytes = created.as_bytes().unwrap();
+
+    let seeder = Session::new_with_opts(temp.path().join("unused"), local_options()).await.unwrap();
+    let handle = seeder
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(seed_dir.to_string_lossy().into_owned()),
+                ..AddTorrentOptions::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !handle.stats().finished {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("seeder never became complete");
+    let address = seeder.listen_addr().expect("seeder listen address");
+
+    let session = Session::new_with_opts(temp.path().join("unused2"), local_options()).await.unwrap();
+    let client = Client(session);
+    let torrent = client
+        .add(Source::File(torrent_bytes.to_vec()), out_dir.clone(), None, vec![address])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !torrent.progress().finished {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("download never finished");
+    let progress = torrent.progress();
+    assert_eq!(progress.total, data.len() as u64);
+    assert_eq!(progress.saved, data.len() as u64);
+    assert_eq!(std::fs::read(out_dir.join("payload.bin")).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_reports_files_of_a_multi_file_torrent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("album");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("a.bin"), vec![1u8; 20_000]).unwrap();
+    std::fs::write(root.join("sub").join("b.bin"), vec![2u8; 5_000]).unwrap();
+    let created = create_torrent(
+        &root,
+        CreateTorrentOptions { piece_length: Some(16384), ..Default::default() },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let bytes = created.as_bytes().unwrap();
+    let session = Session::new_with_opts(temp.path().join("unused"), local_options()).await.unwrap();
+    let client = Client(session);
+    let listing = client
+        .list(Source::File(bytes.to_vec()), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(listing.name.as_deref(), Some("album"));
+    let mut files: Vec<(String, u64)> =
+        listing.files.iter().map(|file| (file.path.join("/"), file.size)).collect();
+    files.sort();
+    assert_eq!(
+        files,
+        vec![("a.bin".to_string(), 20_000), ("sub/b.bin".to_string(), 5_000)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loopback_multi_file_selection_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("album");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let first: Vec<u8> = (0..32_768u32).map(|i| (i % 13) as u8).collect();
+    let second: Vec<u8> = (0..32_768u32).map(|i| (i % 7) as u8).collect();
+    std::fs::write(root.join("a.bin"), &first).unwrap();
+    std::fs::write(root.join("sub").join("b.bin"), &second).unwrap();
+    let created = create_torrent(
+        &root,
+        CreateTorrentOptions { piece_length: Some(16384), ..Default::default() },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let bytes = created.as_bytes().unwrap();
+    let seeder = Session::new_with_opts(temp.path().join("unused"), local_options()).await.unwrap();
+    let handle = seeder
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(root.to_string_lossy().into_owned()),
+                ..AddTorrentOptions::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !handle.stats().finished {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("seeder never became complete");
+    let address = seeder.listen_addr().unwrap();
+
+    let out_dir = temp.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let session = Session::new_with_opts(temp.path().join("unused2"), local_options()).await.unwrap();
+    let client = Client(session);
+    let listing = client.list(Source::File(bytes.to_vec()), Duration::from_secs(5)).await.unwrap();
+    let index = listing.files.iter().position(|file| file.path == vec!["a.bin".to_string()]).unwrap();
+    let torrent = client
+        .add(Source::File(bytes.to_vec()), out_dir.clone(), Some(vec![index]), vec![address])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !torrent.progress().finished {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("download never finished");
+    let mut found = Vec::new();
+    fn walk(path: &Path, base: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap().path();
+            if entry.is_dir() {
+                walk(&entry, base, found);
+            } else {
+                found.push(entry.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    walk(&out_dir, &out_dir, &mut found);
+    found.sort();
+    assert_eq!(found, vec!["a.bin".to_string(), "sub/b.bin".to_string()]);
+    let skipped = std::fs::read(out_dir.join("sub").join("b.bin")).unwrap();
+    let chosen = std::fs::read(out_dir.join("a.bin")).unwrap();
+    assert!(chosen == first);
+    assert_eq!(skipped.len(), 0);
+    client.forget(&torrent).await.unwrap();
+}

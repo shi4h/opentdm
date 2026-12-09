@@ -2,7 +2,7 @@ use super::types::*;
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct RetryState {
+pub(crate) struct RetryState {
     pub range: Option<ByteRange>,
     pub attempts: u8,
     pub no_progress: u8,

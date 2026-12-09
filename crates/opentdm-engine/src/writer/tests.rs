@@ -316,3 +316,73 @@ async fn restored_prefix_and_buffer_identity_are_checked() {
     );
     writer.finish_io().await.unwrap();
 }
+
+/// 拆分在写入线程内生效：边界按 4 KiB 对齐并领先已写前缀至少一个缓冲，受害区间越过新边界的写入被拒绝，
+/// 新区间追加为末尾序号并可独立写入；剩余量不足或区间数已满时不拆分。
+#[tokio::test]
+async fn steal_splits_largest_remainder_and_bounds_the_victim() {
+    let size = 4 * 1024 * 1024u64;
+    let budget = BufferBudget::new(4, 4).unwrap();
+    let target = Target {
+        bytes: Arc::new(Mutex::new(vec![0; size as usize])),
+        writes: Arc::new(AtomicUsize::new(0)),
+        sync_fail: Arc::new(AtomicBool::new(false)),
+        write_fail: false,
+        gate: None,
+    };
+    let plan = WriterPlan {
+        total_size: size,
+        ranges: vec![RangeProgress {
+            range: ByteRange {
+                start: 0,
+                end: size,
+            },
+            written: 0,
+        }],
+        ..plan()
+    };
+    let mut writer = Writer::start(target, plan, budget.clone()).unwrap();
+    let client = writer.client();
+    let cancel = CancellationToken::new();
+    client
+        .write(message(&budget, 0, 0, b"abcd").await, &cancel)
+        .await
+        .unwrap();
+    let observed = Arc::new(Mutex::new(None));
+    let sink = observed.clone();
+    let split = client
+        .steal(StealRequest {
+            min_remaining: MIN_STEAL_REMAINING,
+            apply: Box::new(move |split| *sink.lock().unwrap() = Some(*split)),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(split), *observed.lock().unwrap());
+    assert_eq!((split.victim, split.new_index, split.end), (0, 1, size));
+    assert_eq!(split.boundary % 4096, 0);
+    assert!(split.boundary >= 4 + crate::http::BUFFER_SIZE as u64 && split.boundary < size);
+    let error = client
+        .write(message(&budget, 0, 4, b"ef").await, &cancel)
+        .await;
+    assert!(error.is_ok());
+    let proof = client.checkpoint().await.unwrap();
+    assert_eq!(proof.plan().ranges.len(), 2);
+    assert_eq!(proof.plan().ranges[0].range.end, split.boundary);
+    assert_eq!(proof.plan().ranges[1].range.start, split.boundary);
+    client
+        .write(message(&budget, 1, split.boundary, b"tail").await, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .steal(StealRequest {
+                min_remaining: size,
+                apply: Box::new(|_| panic!("不应拆分")),
+            })
+            .await
+            .unwrap(),
+        None
+    );
+    writer.finish_io().await.unwrap();
+}

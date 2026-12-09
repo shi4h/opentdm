@@ -819,6 +819,7 @@ fn real_process_lock_and_release() {
     let root = temporary.path().join("data-v2");
     let mut first = child(&root, "hold");
     // 持锁期间禁止锁文件被改名，否则第二实例可能创建不同文件对象绕开互斥。
+    #[cfg(windows)]
     assert!(fs::rename(root.join("instance.lock"), root.join("moved.lock")).is_err());
     assert!(matches!(
         MetadataStore::open(root.clone()),
@@ -883,7 +884,7 @@ fn schema_one_upgrade_preserves_existing_v2_data_and_backup() {
         .unwrap();
     drop(old);
     let store = MetadataStore::open(root.clone()).unwrap();
-    assert_eq!(store.info().schema_version, 2);
+    assert_eq!(store.info().schema_version, 3);
     assert_eq!(
         store
             .client()
@@ -977,7 +978,7 @@ fn schema_upgrade_write_failure_rolls_back_without_reset() {
     old.execute_batch("PRAGMA query_only=OFF").unwrap();
     drop(old);
     let store = MetadataStore::open(root).unwrap();
-    assert_eq!(store.info().schema_version, 2);
+    assert_eq!(store.info().schema_version, 3);
     assert_eq!(
         store
             .client()
@@ -988,4 +989,40 @@ fn schema_upgrade_write_failure_rolls_back_without_reset() {
             .len(),
         1
     );
+}
+
+/// schema 2 库升级到 3：先做一致备份，旧任务原样保留，BT 表可用且结构与参照一致。
+#[test]
+fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("data-v2");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("metadata.sqlite3");
+    let mut old = Connection::open(&path).unwrap();
+    old.execute_batch(database::SCHEMA).unwrap();
+    old.execute_batch(database::UPGRADE_V2).unwrap();
+    transactions::accept(&mut old, submission("kept")).unwrap();
+    drop(old);
+    let store = MetadataStore::open(root.clone()).unwrap();
+    assert_eq!(store.info().schema_version, 3);
+    drop(store);
+    let backups = fs::read_dir(&root)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("backup-schema-2-")
+        })
+        .count();
+    assert_eq!(backups, 1);
+    let current = Connection::open(&path).unwrap();
+    let count = |sql: &str| current.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM tasks"), 1);
+    for table in ["bt_tasks", "bt_files", "bt_submissions"] {
+        assert_eq!(count(&format!("SELECT count(*) FROM {table}")), 0);
+    }
+    assert_eq!(count("PRAGMA user_version"), 3);
 }

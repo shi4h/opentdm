@@ -9,6 +9,7 @@
     "allow-read-task-list", "allow-set-list-visibility", "allow-pause-task", "allow-resume-task", "allow-retry-task",
     "allow-reveal-completed-file", "allow-choose-download-directory",
     "allow-open-task-details", "allow-select-task-details", "allow-request-app-close",
+    "allow-bt-choose-torrent", "allow-bt-preview", "allow-bt-add", "allow-bt-list", "allow-bt-control",
     "core:event:allow-listen", "core:event:allow-unlisten"
   ]
 }

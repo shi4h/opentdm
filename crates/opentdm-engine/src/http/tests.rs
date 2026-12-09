@@ -178,7 +178,7 @@ fn whole(engine: &HttpEngine, source: Source, cancel: CancellationToken) -> Tran
         .unwrap()
 }
 
-/// 本地 GET 探测和 32 个逻辑区间的字节精确拼接，实际并发偏好不影响区间布局。
+/// 本地 GET 探测和 16 个初始逻辑区间的字节精确拼接，实际并发偏好不影响区间布局。
 #[tokio::test]
 async fn real_get_ranges_and_connection_preferences() {
     let data: Vec<u8> = (0..128).collect();
@@ -188,7 +188,7 @@ async fn real_get_ranges_and_connection_preferences() {
     let cancel = CancellationToken::new();
     let source = engine.probe(&server.url, &cancel).await.unwrap();
     assert!(source.can_resume());
-    assert_eq!(source.ranges().len(), 32);
+    assert_eq!(source.ranges().len(), 16);
     for connections in [1, 8, 16, 32] {
         let plan = engine.plan(source.clone(), connections).unwrap();
         assert_eq!(plan.connections(), connections);

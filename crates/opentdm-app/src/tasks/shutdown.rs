@@ -75,6 +75,10 @@ impl Application {
             .ok_or(ServiceError::new(ErrorCode::Closed))?
             .client())
     }
+    /// BT 服务共用同一数据库客户端；确认退出后不再提供。
+    pub fn metadata(&self) -> Result<crate::metadata::MetadataClient> {
+        self.credentials()
+    }
     /// 凭据面板仅显示可读取状态，账号权限由下载响应判定。
     pub fn hf_token_status(
         &self,

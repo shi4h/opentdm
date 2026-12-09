@@ -1,4 +1,4 @@
-use super::types::*;
+use crate::files::types::*;
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
@@ -17,7 +17,7 @@ use windows_sys::{
 };
 
 /// 仅打开本地盘符根；后续路径逐组件相对句柄打开，不再次经盘符解析子路径。
-pub(super) fn open_root(root: &str) -> Result<File> {
+pub(in crate::files) fn open_root(root: &str) -> Result<File> {
     OpenOptions::new()
         .access_mode(win::FILE_READ_ATTRIBUTES | win::FILE_TRAVERSE | win::SYNCHRONIZE)
         .share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_WRITE)
@@ -26,16 +26,17 @@ pub(super) fn open_root(root: &str) -> Result<File> {
         .map_err(|error| io_error(Operation::OpenDirectory, error))
 }
 
-pub(super) enum OpenKind {
+pub(in crate::files) enum OpenKind {
     InspectTarget,
     PublishedRead,
     Directory,
     NewWork,
+    NewDirectory,
     ExistingWork,
 }
 
 /// 相对已经固定的父目录打开单组件；不跟随重解析点，文件使用独占共享和 DELETE 权限。
-pub(super) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) -> Result<File> {
+pub(in crate::files) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) -> Result<File> {
     let mut wide: Vec<u16> = name.encode_wide().collect();
     if wide.is_empty() || wide.len() > 255 || wide.contains(&0) {
         return Err(Error::InvalidName);
@@ -85,6 +86,13 @@ pub(super) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) -> Result<
             nt::FILE_NON_DIRECTORY_FILE,
             Operation::Create,
         ),
+        OpenKind::NewDirectory => (
+            win::FILE_READ_ATTRIBUTES | win::FILE_TRAVERSE | win::SYNCHRONIZE,
+            win::FILE_SHARE_READ | win::FILE_SHARE_WRITE,
+            nt::FILE_CREATE,
+            nt::FILE_DIRECTORY_FILE,
+            Operation::Create,
+        ),
         OpenKind::ExistingWork => (
             win::FILE_GENERIC_READ | win::FILE_GENERIC_WRITE | win::DELETE,
             0,
@@ -123,14 +131,23 @@ pub(super) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) -> Result<
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-pub(super) struct Facts {
+/// 相对已固定的父目录独占创建一级子目录；同名对象存在时返回 `TargetExists`。
+pub(in crate::files) fn create_directory(parent: &File, name: &OsStr) -> Result<()> {
+    match open_child(parent, name, OpenKind::NewDirectory) {
+        Ok(_) => Ok(()),
+        Err(Error::Io { kind: io::ErrorKind::AlreadyExists, .. }) => Err(Error::TargetExists),
+        Err(error) => Err(error),
+    }
+}
+
+pub(in crate::files) struct Facts {
     pub identity: ObjectIdentity,
     pub size: u64,
     pub links: u32,
 }
 
 /// 对句柄查询身份与类型，不通过可被替换的路径重新识别；文件链接数必须由上层核对。
-pub(super) fn facts(file: &File, directory: bool) -> Result<Facts> {
+pub(in crate::files) fn facts(file: &File, directory: bool) -> Result<Facts> {
     let mut attributes = win::FILE_ATTRIBUTE_TAG_INFO::default();
     let mut identity = win::FILE_ID_INFO::default();
     let mut basic = win::FILE_BASIC_INFO::default();
@@ -180,7 +197,7 @@ unsafe fn query<T>(
 }
 
 /// 从真实句柄取得卷 GUID 和文件系统，再按 GUID 核对本地驱动器类型，避免盘符映射误判。
-pub(super) fn volume(file: &File) -> Result<VolumeInfo> {
+pub(in crate::files) fn volume(file: &File) -> Result<VolumeInfo> {
     let mut path = vec![0u16; 32768];
     let length = unsafe {
         win::GetFinalPathNameByHandleW(
@@ -234,7 +251,7 @@ pub(super) fn volume(file: &File) -> Result<VolumeInfo> {
 }
 
 /// 通过源文件句柄和固定父目录改名，ReplaceIfExists=false 由内核原子拒绝目标抢占。
-pub(super) fn publish(file: &File, parent: &File, name: &str) -> Result<()> {
+pub(in crate::files) fn publish(file: &File, parent: &File, _from: &str, name: &str) -> Result<()> {
     let wide: Vec<u16> = name.encode_utf16().collect();
     let bytes = offset_of!(nt::FILE_RENAME_INFORMATION, FileName) + (wide.len() + 1) * 2;
     // 用 usize 缓冲保证结构对齐，并为可变长 UTF-16 尾部及终止零留足空间。
@@ -273,7 +290,7 @@ pub(super) fn publish(file: &File, parent: &File, name: &str) -> Result<()> {
 }
 
 /// 仅在明确清理调用中标记这个已核验句柄，并由上层马上关闭；普通 Drop 从不触发删除。
-pub(super) fn remove(file: &File) -> Result<()> {
+pub(in crate::files) fn remove(file: &File, _parent: &File, _name: &str) -> Result<()> {
     let info = win::FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {
         win::SetFileInformationByHandle(
@@ -287,4 +304,65 @@ pub(super) fn remove(file: &File) -> Result<()> {
         return Err(io_error(Operation::Remove, io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// Windows 的文件系统在句柄创建和改名时已由内核持久化元数据，不需要额外的目录同步。
+pub(in crate::files) fn sync_directory(_parent: &File) -> Result<()> {
+    Ok(())
+}
+
+/// 仅扩展到计划大小，不缩短已有内容。
+pub(in crate::files) fn allocate(file: &File, size: u64) -> Result<()> {
+    file.set_len(size)
+        .map_err(|error| io_error(Operation::Resize, error))
+}
+
+pub(in crate::files) fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_write(file, bytes, offset)
+}
+
+pub(in crate::files) fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, bytes, offset)
+}
+
+/// Windows 要求目录链上每一级与根在同一卷，拒绝跨卷挂载重解析点。
+pub(in crate::files) const CHAIN_SAME_VOLUME: bool = true;
+
+/// 只接受本地固定盘或移动盘上的 NTFS。
+pub(in crate::files) fn classify_volume(info: &VolumeInfo) -> Result<()> {
+    if !matches!(info.drive_type, 2 | 3) {
+        return Err(Error::UnsupportedLocation);
+    }
+    if info.file_system != "NTFS" {
+        return Err(Error::UnsupportedFileSystem);
+    }
+    Ok(())
+}
+
+/// 拒绝 UNC、设备路径、相对路径和折叠组件；内部以句柄访问，不依赖字符串 canonicalize。
+pub(in crate::files) fn directory_components(path: &std::path::Path) -> Result<Vec<String>> {
+    let text = path.to_str().ok_or(Error::InvalidPath)?.replace('/', "\\");
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+        || text.encode_utf16().count() >= 32760
+    {
+        return Err(Error::InvalidPath);
+    }
+    let mut parts = vec![text[..3].to_owned()];
+    let tail = text[3..].trim_end_matches('\\');
+    if !tail.is_empty() {
+        for name in tail.split('\\') {
+            validate_windows_name(name)?;
+            parts.push(name.to_owned());
+        }
+    }
+    Ok(parts)
+}
+
+/// Windows 路径在选择时无需额外规范化。
+pub(in crate::files) fn canonical_directory(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    Ok(path.to_path_buf())
 }

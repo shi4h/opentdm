@@ -11,6 +11,8 @@ pub struct Transfer {
     pub(super) quota_wait: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) reservation: Option<super::plan::RangeReservation>,
     pub(super) slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) limit: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    body_end: u64,
     retry_updates: tokio::sync::watch::Sender<RetrySnapshot>,
     engine: HttpEngine,
     source: Source,
@@ -58,6 +60,8 @@ impl Transfer {
         Ok(Self {
             quota_wait: Default::default(),
             slot: None,
+            limit: None,
+            body_end: range.end,
             reservation: None,
             retry_updates,
             engine,
@@ -74,6 +78,15 @@ impl Transfer {
             restart: !resumable,
             awaiting_reset: false,
             terminal: false,
+        })
+    }
+
+    /// 区间末端可被工作窃取缩短（只减不增）；读取到该位置即视为区间完整，多余响应体直接丢弃。
+    fn end(&self) -> u64 {
+        self.limit.as_ref().map_or(self.range.end, |limit| {
+            limit
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(self.range.end)
         })
     }
 
@@ -143,7 +156,7 @@ impl Transfer {
                 });
             }
             if self.body.is_none() {
-                if self.source.can_resume() && self.position == self.range.end {
+                if self.source.can_resume() && self.position == self.end() {
                     return Ok(StreamEvent::Complete);
                 }
                 if !self.retry.next_wait.is_zero() {
@@ -172,10 +185,16 @@ impl Transfer {
                 }
             }
             // 多读一个字节可识别过长的分块响应；读到 EOF 前绝不宣称完整完成。
-            let remaining = self.range.end - self.position;
+            let end = self.end();
+            let shortened = end < self.body_end;
+            if shortened && self.position == end {
+                return Ok(StreamEvent::Complete);
+            }
+            let remaining = end - self.position;
+            let probe = u64::from(!shortened);
             let capacity = buffer
                 .len()
-                .min((remaining + 1).min(BUFFER_SIZE as u64) as usize);
+                .min((remaining + probe).min(BUFFER_SIZE as u64) as usize);
             let result = self
                 .body
                 .as_mut()
@@ -228,8 +247,9 @@ impl Transfer {
         let ranged = self.source.can_resume();
         let expected = ByteRange {
             start: self.position,
-            end: self.range.end,
+            end: self.end(),
         };
+        self.body_end = expected.end;
         let spec = RequestSpec {
             quota_wait: Some(self.quota_wait.clone()),
             authorization: self.source.authorization.clone(),
@@ -274,5 +294,20 @@ impl Transfer {
             return Err(Error::new(Stage::Headers, Failure::InvalidLength).into());
         }
         Ok(opened.into_body())
+    }
+}
+
+impl crate::transfer::RangeStream for Transfer {
+    fn next<'a>(
+        &'a mut self,
+        buffer: &'a mut [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<StreamEvent>> {
+        Box::pin(Transfer::next(self, buffer))
+    }
+    fn position(&self) -> u64 {
+        self.position
+    }
+    fn acknowledge_restart(&mut self) -> Result<()> {
+        Transfer::acknowledge_restart(self)
     }
 }

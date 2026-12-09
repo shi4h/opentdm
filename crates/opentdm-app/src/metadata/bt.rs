@@ -1,0 +1,391 @@
+//! BT 任务元数据：独立于单文件流水线，只读写 bt_* 表；删除先持久化 removing，清理成功后才移除行。
+use super::{Error, MetadataClient, Pending, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+
+const MAX_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Debug)]
+pub struct BtFile {
+    pub path: String,
+    pub size: u64,
+    pub selected: bool,
+}
+
+#[derive(Clone)]
+pub struct BtRegistration {
+    pub key: String,
+    pub fingerprint: [u8; 32],
+    pub id: String,
+    pub source_identity: [u8; 32],
+    pub info_hash: [u8; 20],
+    pub magnet: Option<String>,
+    pub torrent: Option<Vec<u8>>,
+    pub directory: String,
+    pub directory_record: String,
+    pub folder_name: String,
+    pub target_key: String,
+    pub total: u64,
+    pub files: Vec<BtFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BtAcceptance {
+    Accepted(String),
+    Existing(String),
+}
+
+#[derive(Clone)]
+pub struct BtRow {
+    pub id: String,
+    pub state: String,
+    pub generation: i64,
+    pub info_hash: [u8; 20],
+    pub magnet: Option<String>,
+    pub torrent: Option<Vec<u8>>,
+    pub directory: String,
+    pub directory_record: String,
+    pub folder_name: String,
+    pub total: u64,
+    pub saved: u64,
+    pub error: Option<String>,
+    pub seed: bool,
+    pub files: Vec<BtFile>,
+}
+
+fn bad(condition: bool) -> Result<()> {
+    if condition {
+        Err(Error::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+
+fn read(connection: &Connection, id: &str) -> Result<BtRow> {
+    let mut row = connection
+        .query_row(
+            "SELECT id,state,generation,info_hash,magnet,torrent,directory_path,directory_record,folder_name,coalesce(total_bytes,0),saved_bytes,last_error,seed FROM bt_tasks WHERE id=?1",
+            [id],
+            |row| {
+                let hash: Vec<u8> = row.get(3)?;
+                Ok(BtRow {
+                    id: row.get(0)?,
+                    state: row.get(1)?,
+                    generation: row.get(2)?,
+                    info_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    magnet: row.get(4)?,
+                    torrent: row.get(5)?,
+                    directory: row.get(6)?,
+                    directory_record: row.get(7)?,
+                    folder_name: row.get(8)?,
+                    total: row.get::<_, i64>(9)? as u64,
+                    saved: row.get::<_, i64>(10)? as u64,
+                    error: row.get(11)?,
+                    seed: row.get::<_, i64>(12)? == 1,
+                    files: Vec::new(),
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    let mut statement = connection
+        .prepare("SELECT path,size,selected FROM bt_files WHERE task_id=?1 ORDER BY ordinal")?;
+    row.files = statement
+        .query_map([id], |file| {
+            Ok(BtFile {
+                path: file.get(0)?,
+                size: file.get::<_, i64>(1)? as u64,
+                selected: file.get::<_, i64>(2)? == 1,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(row)
+}
+
+fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcceptance, BtRow)> {
+    let transaction = connection.transaction()?;
+    let existing: Option<(String, Vec<u8>)> = transaction
+        .query_row(
+            "SELECT task_id,fingerprint FROM bt_submissions WHERE key=?1",
+            [&input.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, fingerprint)) = existing {
+        if fingerprint != input.fingerprint {
+            return Err(Error::IdentityConflict);
+        }
+        return Ok((BtAcceptance::Existing(id.clone()), read(&transaction, &id)?));
+    }
+    let conflict: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bt_tasks WHERE target_key=?1 OR info_hash=?2)",
+        params![input.target_key, input.info_hash.as_slice()],
+        |row| row.get(0),
+    )?;
+    if conflict {
+        return Err(Error::TargetConflict);
+    }
+    let count: i64 = transaction.query_row("SELECT count(*) FROM bt_tasks", [], |row| row.get(0))?;
+    if count >= 10_000 {
+        return Err(Error::Capacity);
+    }
+    transaction.execute(
+        "INSERT INTO bt_tasks(id,source_identity,info_hash,magnet,torrent,directory_path,directory_record,folder_name,target_key,state,total_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'paused',?10)",
+        params![
+            input.id,
+            input.source_identity.as_slice(),
+            input.info_hash.as_slice(),
+            input.magnet,
+            input.torrent,
+            input.directory,
+            input.directory_record,
+            input.folder_name,
+            input.target_key,
+            input.total as i64
+        ],
+    )?;
+    for (ordinal, file) in input.files.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO bt_files(task_id,ordinal,path,size,selected) VALUES(?1,?2,?3,?4,?5)",
+            params![input.id, ordinal as i64, file.path, file.size as i64, file.selected as i64],
+        )?;
+    }
+    transaction.execute(
+        "INSERT INTO bt_submissions(key,fingerprint,task_id) VALUES(?1,?2,?3)",
+        params![input.key, input.fingerprint.as_slice(), input.id],
+    )?;
+    let row = read(&transaction, &input.id)?;
+    transaction.commit()?;
+    Ok((BtAcceptance::Accepted(input.id), row))
+}
+
+fn transition(
+    connection: &mut Connection,
+    id: &str,
+    generation: i64,
+    state: &'static str,
+    error: Option<String>,
+) -> Result<BtRow> {
+    let transaction = connection.transaction()?;
+    let row = read(&transaction, id)?;
+    if row.generation != generation || row.state == "removing" {
+        return Err(Error::StaleGeneration);
+    }
+    let next = generation
+        .checked_add(1)
+        .filter(|value| *value <= MAX_INTEGER)
+        .ok_or(Error::StaleGeneration)?;
+    transaction.execute(
+        "UPDATE bt_tasks SET state=?2,generation=?3,last_error=?4 WHERE id=?1",
+        params![id, state, next, error],
+    )?;
+    let row = read(&transaction, id)?;
+    transaction.commit()?;
+    Ok(row)
+}
+
+impl MetadataClient {
+    pub fn bt_register(&self, input: BtRegistration) -> Result<Pending<(BtAcceptance, BtRow)>> {
+        bad(!super::types::valid_id(&input.key) || !super::types::valid_id(&input.id))?;
+        bad(input.magnet.is_none() && input.torrent.is_none())?;
+        bad(input.folder_name.is_empty() || input.folder_name.contains(['/', '\\']))?;
+        bad(input.target_key.len() != 64 || input.files.is_empty() || input.files.len() > 100_000)?;
+        self.enqueue(move |connection, _| register(connection, input))
+    }
+
+    pub fn bt_row(&self, id: String) -> Result<Pending<BtRow>> {
+        self.enqueue(move |connection, _| read(connection, &id))
+    }
+
+    pub fn bt_list(&self) -> Result<Pending<Vec<BtRow>>> {
+        self.enqueue(|connection, _| {
+            let ids = connection
+                .prepare("SELECT id FROM bt_tasks ORDER BY id LIMIT 10000")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.iter().map(|id| read(connection, id)).collect()
+        })
+    }
+
+    /// 状态转换提升代次，迟到的进度或完成事件不能覆盖删除与新一轮状态。
+    pub fn bt_transition(
+        &self,
+        id: String,
+        generation: i64,
+        state: &'static str,
+        error: Option<String>,
+    ) -> Result<Pending<BtRow>> {
+        bad(!matches!(state, "paused" | "downloading" | "completed" | "failed"))?;
+        bad(error.as_ref().is_some_and(|text| text.len() > 64))?;
+        self.enqueue(move |connection, _| transition(connection, &id, generation, state, error))
+    }
+
+    pub fn bt_save_progress(&self, id: String, generation: i64, saved: u64) -> Result<Pending<()>> {
+        self.enqueue(move |connection, _| {
+            let changed = connection.execute(
+                "UPDATE bt_tasks SET saved_bytes=min(?3,coalesce(total_bytes,?3)) WHERE id=?1 AND generation=?2 AND state!='removing'",
+                params![id, generation, saved as i64],
+            )?;
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err(Error::StaleGeneration)
+            }
+        })
+    }
+
+    pub fn bt_set_seed(&self, id: String, seed: bool) -> Result<Pending<()>> {
+        self.enqueue(move |connection, _| {
+            let changed = connection.execute(
+                "UPDATE bt_tasks SET seed=?2 WHERE id=?1 AND state!='removing'",
+                params![id, seed as i64],
+            )?;
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err(Error::NotFound)
+            }
+        })
+    }
+
+    /// 启动恢复：运行中的 BT 任务一律变为暂停并提升代次，不在启动时联网。
+    pub fn bt_recover(&self) -> Result<Pending<()>> {
+        self.enqueue(|connection, _| {
+            connection.execute(
+                "UPDATE bt_tasks SET state='paused',generation=generation+1 WHERE state='downloading'",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 先持久化删除责任；已在 removing 时幂等返回当前代次，避免重试使清理证明失效。
+    pub fn bt_begin_delete(&self, id: String) -> Result<Pending<i64>> {
+        self.enqueue(move |connection, _| {
+            let transaction = connection.transaction()?;
+            let row = read(&transaction, &id)?;
+            if row.state == "removing" {
+                return Ok(row.generation);
+            }
+            let next = row
+                .generation
+                .checked_add(1)
+                .filter(|value| *value <= MAX_INTEGER)
+                .ok_or(Error::StaleGeneration)?;
+            transaction.execute(
+                "UPDATE bt_tasks SET state='removing',generation=?2 WHERE id=?1",
+                params![id, next],
+            )?;
+            transaction.commit()?;
+            Ok(next)
+        })
+    }
+
+    /// 清理核验成功后才移除任务行；级联只删内部元数据，不触碰下载内容。
+    pub fn bt_finish_delete(&self, id: String, generation: i64) -> Result<Pending<()>> {
+        self.enqueue(move |connection, _| {
+            let transaction = connection.transaction()?;
+            let row = read(&transaction, &id)?;
+            if row.state != "removing" || row.generation != generation {
+                return Err(Error::InvalidState);
+            }
+            transaction.execute("DELETE FROM bt_tasks WHERE id=?1", [&id])?;
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::MetadataStore;
+
+    fn registration(key: &str, id: &str, hash: u8, target: char) -> BtRegistration {
+        BtRegistration {
+            key: key.into(),
+            fingerprint: [1; 32],
+            id: id.into(),
+            source_identity: [2; 32],
+            info_hash: [hash; 20],
+            magnet: Some("magnet:?xt=urn:btih:synthetic".into()),
+            torrent: None,
+            directory: "/tmp/downloads".into(),
+            directory_record: "{}".into(),
+            folder_name: format!("folder-{id}"),
+            target_key: target.to_string().repeat(64),
+            total: 300,
+            files: vec![
+                BtFile { path: "a/one.bin".into(), size: 100, selected: true },
+                BtFile { path: "a/two.bin".into(), size: 200, selected: false },
+            ],
+        }
+    }
+
+    fn open() -> (tempfile::TempDir, MetadataStore) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data-v2");
+        std::fs::create_dir(&root).unwrap();
+        let store = MetadataStore::open(root).unwrap();
+        (temp, store)
+    }
+
+    #[test]
+    fn register_is_idempotent_and_keeps_the_file_receipt() {
+        let (_temp, store) = open();
+        let client = store.client();
+        let (first, row) = client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
+        assert_eq!(first, BtAcceptance::Accepted("t1".into()));
+        assert_eq!(row.state, "paused");
+        assert_eq!(row.files.len(), 2);
+        assert!(row.files[0].selected && !row.files[1].selected);
+        let (again, _) = client.bt_register(registration("k1", "t9", 9, 'b')).unwrap().blocking_wait().unwrap();
+        assert_eq!(again, BtAcceptance::Existing("t1".into()));
+        let mut changed = registration("k1", "t9", 9, 'b');
+        changed.fingerprint = [5; 32];
+        assert_eq!(client.bt_register(changed).unwrap().blocking_wait().err(), Some(Error::IdentityConflict));
+    }
+
+    #[test]
+    fn duplicate_info_hash_or_target_is_rejected() {
+        let (_temp, store) = open();
+        let client = store.client();
+        client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
+        let same_hash = client.bt_register(registration("k2", "t2", 7, 'b')).unwrap().blocking_wait();
+        assert_eq!(same_hash.err(), Some(Error::TargetConflict));
+        let same_target = client.bt_register(registration("k3", "t3", 8, 'a')).unwrap().blocking_wait();
+        assert_eq!(same_target.err(), Some(Error::TargetConflict));
+    }
+
+    #[test]
+    fn stale_generation_cannot_override_and_recovery_pauses_running_tasks() {
+        let (_temp, store) = open();
+        let client = store.client();
+        client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
+        let running = client.bt_transition("t1".into(), 0, "downloading", None).unwrap().blocking_wait().unwrap();
+        assert_eq!((running.state.as_str(), running.generation), ("downloading", 1));
+        let stale = client.bt_transition("t1".into(), 0, "failed", None).unwrap().blocking_wait();
+        assert_eq!(stale.err(), Some(Error::StaleGeneration));
+        client.bt_save_progress("t1".into(), 1, 150).unwrap().blocking_wait().unwrap();
+        client.bt_recover().unwrap().blocking_wait().unwrap();
+        let row = client.bt_row("t1".into()).unwrap().blocking_wait().unwrap();
+        assert_eq!((row.state.as_str(), row.generation, row.saved), ("paused", 2, 150));
+        let late = client.bt_save_progress("t1".into(), 1, 200).unwrap().blocking_wait();
+        assert_eq!(late.err(), Some(Error::StaleGeneration));
+    }
+
+    #[test]
+    fn delete_is_two_phase_and_idempotent() {
+        let (_temp, store) = open();
+        let client = store.client();
+        client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
+        let generation = client.bt_begin_delete("t1".into()).unwrap().blocking_wait().unwrap();
+        let again = client.bt_begin_delete("t1".into()).unwrap().blocking_wait().unwrap();
+        assert_eq!(generation, again);
+        let late = client.bt_transition("t1".into(), generation, "paused", None).unwrap().blocking_wait();
+        assert_eq!(late.err(), Some(Error::StaleGeneration));
+        assert_eq!(client.bt_finish_delete("t1".into(), generation - 1).unwrap().blocking_wait().err(), Some(Error::InvalidState));
+        client.bt_finish_delete("t1".into(), generation).unwrap().blocking_wait().unwrap();
+        assert_eq!(client.bt_row("t1".into()).unwrap().blocking_wait().err(), Some(Error::NotFound));
+        assert!(client.bt_list().unwrap().blocking_wait().unwrap().is_empty());
+    }
+}

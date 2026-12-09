@@ -1,0 +1,164 @@
+//! BT 引擎窄封装：会话、添加种子或磁力、进度与暂停。存储与续传交给 librqbit，不进入单工作文件账本。
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, ManagedTorrent, Session,
+    SessionOptions, TorrentStatsState,
+};
+use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
+
+#[cfg(test)]
+mod tests;
+#[cfg(any(test, feature = "loopback-test"))]
+pub mod testing;
+
+/// BT 任务的粗粒度状态，不暴露底层库类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Initializing,
+    Live,
+    Paused,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct Progress {
+    pub state: State,
+    pub finished: bool,
+    pub saved: u64,
+    pub total: u64,
+    pub uploaded: u64,
+}
+
+/// 一个已加入会话的种子；克隆共享同一个底层句柄。
+#[derive(Clone)]
+pub struct Torrent(Arc<ManagedTorrent>);
+
+impl Torrent {
+    pub fn progress(&self) -> Progress {
+        let stats = self.0.stats();
+        Progress {
+            state: match stats.state {
+                TorrentStatsState::Initializing { .. } => State::Initializing,
+                TorrentStatsState::Live => State::Live,
+                TorrentStatsState::Paused => State::Paused,
+                TorrentStatsState::Error => State::Failed,
+            },
+            finished: stats.finished,
+            saved: stats.progress_bytes,
+            total: stats.total_bytes,
+            uploaded: stats.uploaded_bytes,
+        }
+    }
+}
+
+/// 默认保守：保留 DHT，关闭 UPnP 与本地发现；做种由调用方在完成后停止。
+pub struct Client(Arc<Session>);
+
+impl Client {
+    #[cfg(any(test, feature = "loopback-test"))]
+    pub(crate) fn from_session(session: Arc<Session>) -> Self {
+        Self(session)
+    }
+
+    pub async fn new(default_output: &Path) -> Result<Self, String> {
+        let options = SessionOptions {
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions::default()),
+            ..SessionOptions::default()
+        };
+        Session::new_with_opts(default_output.to_owned(), options)
+            .await
+            .map(Self)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// `source` 为磁力链接，或 .torrent 文件字节；`folder` 是本任务独占的输出目录。
+    pub async fn add(
+        &self,
+        source: Source,
+        folder: PathBuf,
+        only_files: Option<Vec<usize>>,
+        peers: Vec<SocketAddr>,
+    ) -> Result<Torrent, String> {
+        let add = match source {
+            Source::Magnet(link) => AddTorrent::Url(link.into()),
+            Source::File(bytes) => AddTorrent::TorrentFileBytes(bytes.into()),
+        };
+        let options = AddTorrentOptions {
+            output_folder: Some(folder.to_string_lossy().into_owned()),
+            only_files,
+            overwrite: true,
+            initial_peers: (!peers.is_empty()).then_some(peers),
+            ..AddTorrentOptions::default()
+        };
+        match self.0.add_torrent(add, Some(options)).await {
+            Ok(AddTorrentResponse::Added(_, handle) | AddTorrentResponse::AlreadyManaged(_, handle)) => {
+                Ok(Torrent(handle))
+            }
+            Ok(AddTorrentResponse::ListOnly(_)) => Err("unexpected list-only response".into()),
+            Err(error) => Err(format!("{error:#}")),
+        }
+    }
+
+    pub async fn pause(&self, torrent: &Torrent) -> Result<(), String> {
+        self.0.pause(&torrent.0).await.map_err(|error| format!("{error:#}"))
+    }
+
+    pub async fn resume(&self, torrent: &Torrent) -> Result<(), String> {
+        self.0.unpause(&torrent.0).await.map_err(|error| format!("{error:#}"))
+    }
+
+    /// 移出会话并停止上传，保留磁盘文件；用于完成后默认不做种和删除任务前。
+    pub async fn forget(&self, torrent: &Torrent) -> Result<(), String> {
+        self.0
+            .delete(librqbit::api::TorrentIdOrHash::Id(torrent.0.id()), false)
+            .await
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// 只解析元数据不下载；磁力需要先从对端取元数据，超过 `wait` 视为失败而不无限等待。
+    pub async fn list(&self, source: Source, wait: std::time::Duration) -> Result<Listing, String> {
+        let add = match source {
+            Source::Magnet(link) => AddTorrent::Url(link.into()),
+            Source::File(bytes) => AddTorrent::TorrentFileBytes(bytes.into()),
+        };
+        let options = AddTorrentOptions { list_only: true, ..AddTorrentOptions::default() };
+        let response = tokio::time::timeout(wait, self.0.add_torrent(add, Some(options)))
+            .await
+            .map_err(|_| "timed out waiting for torrent metadata".to_string())?
+            .map_err(|error| format!("{error:#}"))?;
+        let AddTorrentResponse::ListOnly(listed) = response else {
+            return Err("unexpected non-list response".into());
+        };
+        let files = listed
+            .info
+            .iter_file_details()
+            .map(|detail| ListedFile { path: detail.filename.to_vec(), size: detail.len })
+            .collect();
+        Ok(Listing {
+            info_hash: listed.info_hash.0,
+            name: listed.info.name().map(|name| name.into_owned()),
+            torrent: listed.torrent_bytes.to_vec(),
+            files,
+        })
+    }
+}
+
+pub enum Source {
+    Magnet(String),
+    File(Vec<u8>),
+}
+
+/// 只列文件的结果：路径分量未经清洗，由应用层负责拒绝或净化。
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub info_hash: [u8; 20],
+    pub name: Option<String>,
+    pub torrent: Vec<u8>,
+    pub files: Vec<ListedFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListedFile {
+    pub path: Vec<String>,
+    pub size: u64,
+}

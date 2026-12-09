@@ -159,6 +159,16 @@ pub struct InvalidateRange {
     pub range: usize,
 }
 
+/// 工作窃取拆分：受害区间缩到 `boundary`，新区间 `[boundary, end)` 以下一个序号追加，代次不变。
+pub struct SplitRange {
+    pub task_id: String,
+    pub generation: i64,
+    pub work_identity: String,
+    pub victim: usize,
+    pub boundary: i64,
+    pub end: i64,
+}
+
 /// 清理完成证明同样不开放构造；V2-09 核对文件清理结果后才能结束删除事务。
 pub struct CleanupCompleted {
     pub(super) version: TaskVersion,

@@ -1,13 +1,11 @@
 //! 应用服务入口；启动配置与事务元数据独立于 Tauri，下载调度在后续票中接入。
 
 mod data_root;
-#[cfg(windows)]
+pub mod bt;
 pub mod download;
-#[cfg(windows)]
 pub mod files;
 pub mod metadata;
 mod startup;
-#[cfg(windows)]
 pub mod tasks;
 
 pub use data_root::prepare_runtime_directory;

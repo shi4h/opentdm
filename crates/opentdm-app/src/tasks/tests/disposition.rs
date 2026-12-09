@@ -1,7 +1,7 @@
 use super::*;
 
 /// 经真实批量接口删除一个固定集合，保留逐项结果以测试部分失败和重复确认。
-async fn remove(client: &TaskClient, ids: Vec<String>) -> BatchControlResult {
+pub(super) async fn remove(client: &TaskClient, ids: Vec<String>) -> BatchControlResult {
     client
         .control_batch(BatchControlRequest {
             action: ControlAction::Remove,

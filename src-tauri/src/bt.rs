@@ -1,0 +1,220 @@
+//! BT 桌面命令：种子字节只在后端暂存，页面看到的只有预览、固定错误文案和进度，不含路径或种子内容。
+use crate::{
+    desktop::{DesktopError, DesktopState},
+    native,
+};
+use opentdm_app::{
+    bt::{BtAdd, BtSource, Error},
+    metadata::BtRow,
+};
+use serde_json::{json, Value};
+use std::{io::Read, path::PathBuf};
+use tauri::Emitter;
+
+const MAX_TORRENT_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRequest {
+    magnet: String,
+    use_file: bool,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddRequest {
+    key: String,
+    magnet: String,
+    use_file: bool,
+    directory: String,
+    selected: Option<Vec<usize>>,
+}
+#[derive(serde::Deserialize)]
+pub struct ControlRequest {
+    id: String,
+    action: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 固定文案，不回显种子名、路径或引擎内部错误。
+pub fn message(error: &Error) -> &'static str {
+    match error {
+        Error::Source => "无法解析种子或磁力链接，或等待元数据超时。",
+        Error::UnsafeName => "种子中含不安全的文件名，已拒绝。",
+        Error::Directory => "下载目录不可用，或同名内容已存在。",
+        Error::Engine => "BT 引擎操作失败，请稍后重试。",
+        Error::Metadata(_) => "保存失败，或该种子已存在。",
+    }
+}
+
+fn row_json(row: &BtRow) -> Value {
+    let selected = row.files.iter().filter(|file| file.selected).count();
+    let error = if row.state == "failed" {
+        "下载失败，可继续重试。"
+    } else {
+        ""
+    };
+    json!({"id":row.id,"state":row.state,"name":row.folder_name,"infoHash":hex(&row.info_hash),
+        "total":row.total,"saved":row.saved,"seed":row.seed,"error":error,
+        "files":row.files.len(),"selectedFiles":selected})
+}
+
+/// 读取用户选择的种子，限制大小，避免异常大文件占满内存。
+fn read_torrent(path: PathBuf) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TORRENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_TORRENT_BYTES && !bytes.is_empty()).then_some(bytes)
+}
+
+fn source(
+    magnet: &str,
+    use_file: bool,
+    state: &DesktopState,
+) -> Result<BtSource, &'static str> {
+    if use_file {
+        let held = state.torrent.lock().map_err(|_| "应用服务暂时不可用。")?;
+        return held
+            .clone()
+            .map(BtSource::Torrent)
+            .ok_or("请先选择种子文件。");
+    }
+    let link = magnet.trim();
+    if !link.to_ascii_lowercase().starts_with("magnet:?") || link.len() > 8192 {
+        return Err("请输入有效的磁力链接。");
+    }
+    Ok(BtSource::Magnet(link.to_owned()))
+}
+
+fn preview_json(preview: &opentdm_app::bt::BtPreview) -> Value {
+    json!({"name":preview.name,"infoHash":hex(&preview.info_hash),"total":preview.total,
+        "files":preview.files.iter().enumerate().map(|(index,file)|json!({"index":index,"path":file.path,"size":file.size})).collect::<Vec<_>>()})
+}
+
+/// 弹出系统文件选择器，读取并暂存种子，随即解析预览。
+#[tauri::command]
+pub async fn bt_choose_torrent(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let owner = native::webview_owner(&window)?;
+    let chosen = tauri::async_runtime::spawn_blocking(move || native::torrent_file(owner))
+        .await
+        .map_err(|_| DesktopError::window())??;
+    let Some(path) = chosen else {
+        return Ok(json!({"cancelled":true,"error":""}));
+    };
+    let Some(bytes) = tauri::async_runtime::spawn_blocking(move || read_torrent(path))
+        .await
+        .map_err(|_| DesktopError::window())?
+    else {
+        return Ok(json!({"cancelled":false,"error":"种子文件无法读取，或超过 10 MB。"}));
+    };
+    match state.bt.preview(&BtSource::Torrent(bytes.clone())).await {
+        Ok(preview) => {
+            *state.torrent.lock().map_err(|_| DesktopError::window())? = Some(bytes);
+            Ok(json!({"cancelled":false,"error":"","preview":preview_json(&preview)}))
+        }
+        Err(error) => Ok(json!({"cancelled":false,"error":message(&error)})),
+    }
+}
+
+/// 解析磁力或已暂存的种子；磁力需要联网取元数据，期间带超时。
+#[tauri::command]
+pub async fn bt_preview(
+    request: SourceRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let source = match source(&request.magnet, request.use_file, &state) {
+        Ok(source) => source,
+        Err(text) => return Ok(json!({"error":text})),
+    };
+    Ok(match state.bt.preview(&source).await {
+        Ok(preview) => json!({"error":"","preview":preview_json(&preview)}),
+        Err(error) => json!({"error":message(&error)}),
+    })
+}
+
+/// 登记后立即开始；登记成功而启动失败时仍返回任务，用户可从列表继续。
+#[tauri::command]
+pub async fn bt_add(
+    request: AddRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let source = match source(&request.magnet, request.use_file, &state) {
+        Ok(source) => source,
+        Err(text) => return Ok(json!({"id":"","error":text})),
+    };
+    let directory = if request.directory.trim().is_empty() {
+        state.default_directory.clone()
+    } else {
+        request.directory
+    };
+    if directory.is_empty() {
+        return Ok(json!({"id":"","error":"请选择下载目录。"}));
+    }
+    let added = state
+        .bt
+        .add(BtAdd {
+            key: request.key,
+            source,
+            directory: PathBuf::from(directory),
+            selected: request.selected,
+        })
+        .await;
+    let result = match added {
+        Ok((acceptance, _)) => {
+            let id = match acceptance {
+                opentdm_app::metadata::BtAcceptance::Accepted(id)
+                | opentdm_app::metadata::BtAcceptance::Existing(id) => id,
+            };
+            let started = state.bt.start(&id).await.is_ok();
+            json!({"id":id,"error":"","started":started})
+        }
+        Err(error) => json!({"id":"","error":message(&error)}),
+    };
+    let _ = app.emit_to("main", "bt:changed", ());
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn bt_list(state: tauri::State<'_, DesktopState>) -> Result<Value, DesktopError> {
+    let rows = state.bt.rows().await.map_err(|_| DesktopError::window())?;
+    Ok(json!({"rows":rows.iter().map(row_json).collect::<Vec<_>>()}))
+}
+
+/// 开始、暂停、删除、做种开关；删除报告被保留的未知文件数量，不回显其路径。
+#[tauri::command]
+pub async fn bt_control(
+    request: ControlRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let id = request.id;
+    let outcome: Result<Value, Error> = match request.action.as_str() {
+        "start" => state.bt.start(&id).await.map(|_| json!({"kept":0})),
+        "pause" => state.bt.pause(&id).await.map(|_| json!({"kept":0})),
+        "seed" => state.bt.set_seed(&id, true).await.map(|_| json!({"kept":0})),
+        "unseed" => state.bt.set_seed(&id, false).await.map(|_| json!({"kept":0})),
+        "delete" => state
+            .bt
+            .delete(&id)
+            .await
+            .map(|report| json!({"kept":report.kept.len()})),
+        _ => return Ok(json!({"error":"不支持的操作。"})),
+    };
+    let _ = app.emit_to("main", "bt:changed", ());
+    Ok(match outcome {
+        Ok(mut value) => {
+            value["error"] = json!("");
+            value
+        }
+        Err(error) => json!({"error":message(&error),"kept":0}),
+    })
+}

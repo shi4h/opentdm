@@ -94,8 +94,15 @@ pub enum Operation {
     Saving,
     Waiting,
 }
+/// HLS 任务完成后的转封装结果；原 TS 在任何结果下都保留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conversion {
+    Converted,
+    Failed,
+}
 #[derive(Debug, Clone)]
 pub struct TaskView {
+    pub conversion: Option<Conversion>,
     pub chunks: Vec<&'static str>,
     pub backoff: (u8, u8, u8, u64),
     pub diagnostic: Option<FailureFacts>,
@@ -149,6 +156,7 @@ pub struct CompletionCandidate {
 pub(crate) fn view(row: &metadata::TaskRow) -> TaskView {
     let runtime = row.runtime.as_ref();
     TaskView {
+        conversion: None,
         chunks: Vec::new(),
         backoff: (0, 0, 0, 0),
         diagnostic: runtime
@@ -195,7 +203,7 @@ impl FailureFacts {
     /// 保存引擎出错当次的区间编号、尝试、上限、时间及 HTTP 状态，不接收服务端文本。
     pub(crate) fn capture(
         error: &opentdm_engine::http::Error,
-        plan: &opentdm_engine::http::DownloadPlan,
+        plan: &dyn opentdm_engine::transfer::RangedPlan,
         code: ErrorCode,
     ) -> Self {
         use opentdm_engine::http::{Failure, Stage, MAX_ATTEMPTS};
@@ -256,6 +264,7 @@ pub(crate) fn summary(row: metadata::TaskSummary) -> TaskView {
     let missing = row.filename.is_none();
     let operation = (row.state == "queued").then_some(Operation::Waiting);
     TaskView {
+        conversion: None,
         chunks: Vec::new(),
         backoff: (0, 0, 0, 0),
         diagnostic: row.error.as_deref().and_then(decode_facts),

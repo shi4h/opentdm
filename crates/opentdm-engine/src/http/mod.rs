@@ -1,11 +1,13 @@
 //! 普通 HTTP(S) 的可信来源、严格范围响应、有界重试和拉取式正文；不写磁盘或提交检查点。
 mod hf;
+mod fetch;
+pub use fetch::Fetched;
 pub use hf::{verify_publish_digest, HfTokenReader};
 pub mod limit;
 mod plan;
 mod protocol;
 mod request;
-mod retry;
+pub(crate) mod retry;
 mod transfer;
 mod types;
 pub use plan::DownloadPlan;
@@ -26,9 +28,28 @@ pub struct HttpEngine {
     retry_base: Duration,
 }
 impl HttpEngine {
+    /// FTP 等其他协议共用同一个限流器，全局与单主机配额不因协议而分裂。
+    pub fn limiter(&self) -> RequestLimiter {
+        self.transport.limiter.clone()
+    }
     /// 本轮并发配置固定为 1～32，逻辑区间与并发独立；三任务调度仍由应用层负责。
     pub fn plan(&self, source: Source, connections: u8) -> Result<DownloadPlan> {
-        DownloadPlan::new(self.clone(), source, connections)
+        let layout = source.ranges();
+        DownloadPlan::new(self.clone(), source, connections, layout)
+    }
+    /// 恢复任务按持久账本的当前布局（含历史拆分）建立计划；布局必须无缝覆盖来源。
+    pub fn plan_with_layout(
+        &self,
+        source: Source,
+        connections: u8,
+        layout: Vec<ByteRange>,
+    ) -> Result<DownloadPlan> {
+        DownloadPlan::new(self.clone(), source, connections, layout)
+    }
+    /// 调整重试退避基数（默认 250 ms），次数、无进展与等待总量上限不变；主要供需要快速耗尽预算的测试使用。
+    pub fn with_retry_base(mut self, base: Duration) -> Self {
+        self.retry_base = base;
+        self
     }
     /// 首版使用平台 TLS 证书验证，禁用内容解压；不读取或迁移任何旧凭据。
     pub fn new(limiter: RequestLimiter) -> Result<Self> {

@@ -22,6 +22,11 @@ fn main() {
         "read_current_details",
         "close_details",
         "request_app_close",
+        "bt_choose_torrent",
+        "bt_preview",
+        "bt_add",
+        "bt_list",
+        "bt_control",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("生成桌面资源及权限失败");

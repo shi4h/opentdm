@@ -1,15 +1,13 @@
 //! 独立 V2 元数据：专用线程独占 SQLite，通过有界业务命令访问，不向调用者暴露连接。
-#[cfg(windows)]
+mod bt;
 mod credentials;
 mod database;
-#[cfg(windows)]
 mod disposition;
-#[cfg(windows)]
 mod lifecycle;
 mod transactions;
 mod types;
-#[cfg(windows)]
 pub(crate) use lifecycle::*;
+pub use bt::*;
 pub use types::*;
 
 use rusqlite::Connection;
@@ -160,7 +158,6 @@ impl MetadataClient {
         self.enqueue(move |connection,_|{connection.execute_batch(if reject{"CREATE TEMP TRIGGER reject_state BEFORE UPDATE OF state ON tasks BEGIN SELECT RAISE(ABORT,'test state fault'); END;"}else{"DROP TRIGGER reject_state;"})?;Ok(())})
     }
     /// 一个元数据实例只能拥有一个调度器，重复启动不会各自开放三个活动槽位。
-    #[cfg(windows)]
     pub(crate) fn claim_service(&self) -> Result<ServiceLease> {
         self.service_claim
             .compare_exchange(
@@ -266,6 +263,17 @@ impl MetadataClient {
             return Err(Error::InvalidInput);
         }
         self.enqueue(move |connection, _| transactions::invalidate_range(connection, input))
+    }
+
+    /// 工作窃取的拆分事务；成功后新布局才可出现在检查点中，失败由调用方作任务级错误处理。
+    pub fn split_range(&self, input: SplitRange) -> Result<Pending<()>> {
+        if !types::valid_id(&input.task_id)
+            || !types::valid_text(&input.work_identity, 256)
+            || input.victim >= 32
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.enqueue(move |connection, _| transactions::split_range(connection, input))
     }
 
     /// 持久化删除责任，不执行物理删除；返回代次供后续停止写入和清理协议关联。

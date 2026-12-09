@@ -72,7 +72,7 @@ pub struct WriterPlan {
     pub ranges: Vec<RangeProgress>,
 }
 impl WriterPlan {
-    /// 恢复计划必须来自已核验数据库；布局覆盖全文件，最多 32 个非空且不重叠区间。
+    /// 恢复计划必须来自已核验数据库；布局覆盖全文件，最多 32 个非空且不重叠区间，序号顺序可因拆分而不同于文件顺序。
     pub(super) fn validate(&self) -> Result<()> {
         if self.task_id.is_empty()
             || self.task_id.len() > 128
@@ -89,12 +89,15 @@ impl WriterPlan {
         {
             return Err(Error::InvalidPlan);
         }
+        // 序号是账本身份，拆分只追加；覆盖校验按起点排序，因此序号顺序不必等于文件顺序。
+        let mut sorted: Vec<_> = self.ranges.iter().collect();
+        sorted.sort_by_key(|progress| progress.range.start);
         let mut end = 0;
-        for progress in &self.ranges {
+        for progress in sorted {
             if progress.range.start != end
                 || progress.range.end <= end
                 || progress.range.end > self.total_size
-                || progress.written > progress.range.end - end
+                || progress.written > progress.range.end - progress.range.start
             {
                 return Err(Error::InvalidPlan);
             }
@@ -137,6 +140,9 @@ pub struct WriteSnapshot {
     pub written: u64,
     pub last_error: Option<Error>,
 }
+
+/// 窃取最小剩余量：受害区间未写字节不足此值不拆分，拆后两段各约 256 KiB 以上。
+pub const MIN_STEAL_REMAINING: u64 = 512 * 1024;
 
 pub struct ResetRange {
     pub expected_generation: u64,

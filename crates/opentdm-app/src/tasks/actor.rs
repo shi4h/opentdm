@@ -34,7 +34,7 @@ struct Activity {
     pause: bool,
     action: Option<Reply<()>>,
     pauses: Vec<Reply<()>>,
-    plan: Option<opentdm_engine::http::DownloadPlan>,
+    plan: Option<std::sync::Arc<dyn opentdm_engine::transfer::RangedPlan>>,
     sample: Option<(std::time::Instant, u64)>,
     progress: Option<watch::Receiver<WriteSnapshot>>,
     held: Option<Held>,
@@ -555,13 +555,25 @@ impl Actor {
                 Err(error) => Err(error),
                 Ok(prepared) => {
                     let input = prepared.input;
+                    let task_id = format!("t{}", uuid::Uuid::new_v4().simple());
+                    let saved = match prepared.source.login() {
+                        None => Ok(()),
+                        Some((user, secret)) => match self
+                            .resources
+                            .metadata
+                            .save_ftp_login(task_id.clone(), user, secret)
+                        {
+                            Ok(pending) => pending.resolve().await,
+                            Err(error) => Err(error),
+                        },
+                    };
                     let registration = metadata::Registration {
                         submission: metadata::Submission {
                             key: input.key,
                             fingerprint: input.fingerprint,
-                            task_id: format!("t{}", uuid::Uuid::new_v4().simple()),
+                            task_id,
                             source_identity: prepared.source.identity_digest(),
-                            source_locator: prepared.source.hf_locator().unwrap_or(input.url),
+                            source_locator: prepared.source.locator(&input.url),
                             target_path: input
                                 .directory
                                 .join(&prepared.filename)
@@ -575,7 +587,7 @@ impl Actor {
                         directory_identity: prepared.target.identity().clone(),
                         total: prepared.source.size(),
                     };
-                    match self.resources.metadata.register_task(registration) {
+                    match saved.and_then(|_| self.resources.metadata.register_task(registration)) {
                         Ok(pending) => match pending.resolve().await {
                             Ok((accepted, task)) => {
                                 // 接收事务直接返回已提交投影，不能在提交后的第二次读取失败时丢失调度登记。
@@ -760,7 +772,7 @@ impl Actor {
         if !pause {
             if let (Err(RunError::Http(error)), Some(code)) = (&held.report.transfer, failure) {
                 self.entries.get_mut(&event.id).unwrap().view.diagnostic = Some(
-                    FailureFacts::capture(error, &held.run.observed_plan(), code),
+                    FailureFacts::capture(error, held.run.observed_plan().as_ref(), code),
                 );
             }
         }

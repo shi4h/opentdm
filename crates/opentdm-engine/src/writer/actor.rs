@@ -6,6 +6,11 @@ use std::sync::{
 };
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
+/// 在写入线程内、与写入严格排序地执行拆分；`apply` 在账本修改后立即缩短受害传输的末端。
+pub struct StealRequest {
+    pub min_remaining: u64,
+    pub apply: Box<dyn FnOnce(&crate::transfer::Split) + Send>,
+}
 pub struct WriteRequest {
     pub generation: u64,
     pub range: usize,
@@ -16,6 +21,10 @@ enum Command {
     Write(WriteRequest, oneshot::Sender<Result<WriteAck>>),
     Sync(oneshot::Sender<Result<SyncProof>>),
     Reset(ResetRange, oneshot::Sender<Result<()>>),
+    Steal(
+        StealRequest,
+        oneshot::Sender<Result<Option<crate::transfer::Split>>>,
+    ),
     Shutdown,
 }
 struct Envelope {
@@ -82,6 +91,7 @@ impl<T: WriteTarget> Writer<T> {
                     });
                 if ready.send(checked.clone()).is_ok() && checked.is_ok() {
                     let mut state = State {
+                        pace: vec![Pace::default(); plan.ranges.len()],
                         plan,
                         sequence: 0,
                         fatal: None,
@@ -222,6 +232,13 @@ impl WriterClient {
         self.control(Command::Reset(request, reply)).await?;
         result.await.map_err(|_| Error::ResultUnknown)?
     }
+    /// 选未写字节最多的区间，在其剩余部分中点（对齐 4 KiB）处拆分，新区间追加为最后序号；
+    /// 边界至少领先已写前缀一个缓冲，使受害传输已读取或已排队的数据不会越界。
+    pub async fn steal(&self, request: StealRequest) -> Result<Option<crate::transfer::Split>> {
+        let (reply, result) = oneshot::channel();
+        self.control(Command::Steal(request, reply)).await?;
+        result.await.map_err(|_| Error::ResultUnknown)?
+    }
     /// 控制消息也受同一条数上限约束，结束标记发出后不能再插入迟到同步或重置。
     async fn control(&self, command: Command) -> Result<()> {
         let slot = self
@@ -246,6 +263,26 @@ struct State {
     plan: WriterPlan,
     sequence: u64,
     fatal: Option<Error>,
+    pace: Vec<Pace>,
+}
+/// 区间自首次确认写入起的平均速率，只用于按剩余时间挑选与切分窃取对象，不进入持久账本。
+#[derive(Default, Clone, Copy)]
+struct Pace {
+    since: Option<std::time::Instant>,
+    bytes: u64,
+}
+impl Pace {
+    fn record(&mut self, length: u64) {
+        match self.since {
+            None => self.since = Some(std::time::Instant::now()),
+            Some(_) => self.bytes += length,
+        }
+    }
+    /// 观察不足半秒不给速率，避免连接建立抖动决定拆分比例。
+    fn rate(&self) -> Option<f64> {
+        let elapsed = self.since?.elapsed().as_secs_f64();
+        (elapsed >= 0.5 && self.bytes > 0).then(|| self.bytes as f64 / elapsed)
+    }
 }
 
 /// 分开裁决数据、同步和代次重置；写入失败锁存，防止继续修改磁盘后再伪造完整检查点。
@@ -270,8 +307,83 @@ fn handle<T: WriteTarget>(target: &mut T, state: &mut State, command: Command, g
             let result = reset(state, request);
             let _ = reply.send(result);
         }
+        Command::Steal(request, reply) => {
+            let _ = reply.send(steal(state, request));
+        }
         Command::Shutdown => {}
     }
+}
+/// 只改内存账本与传输末端；数据库拆分事务由调用方在同一保存闸门内提交，失败即任务级错误。
+/// 受害区间取预计剩余时间最长者（未测得速率按其他区间中位数估计，停滞者最优先）；
+/// 边界按速度比例分配：慢区间只保留与其速度相称的部分，其余交给新连接，速度未知时对半。
+fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::transfer::Split>> {
+    if let Some(error) = &state.fatal {
+        return Err(error.clone());
+    }
+    if state.plan.ranges.len() >= 32 {
+        return Ok(None);
+    }
+    let remaining =
+        |progress: &RangeProgress| progress.range.end - progress.range.start - progress.written;
+    let mut known: Vec<f64> = state.pace.iter().filter_map(Pace::rate).collect();
+    known.sort_by(f64::total_cmp);
+    let median = known.get(known.len() / 2).copied();
+    let rate_of = |index: usize| state.pace[index].rate().or(median);
+    let Some((victim, _)) = state
+        .plan
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, progress)| remaining(progress) >= request.min_remaining)
+        .map(|(index, progress)| {
+            let seconds = rate_of(index).map_or(remaining(progress) as f64, |rate| {
+                remaining(progress) as f64 / rate.max(1024.0)
+            });
+            (index, seconds)
+        })
+        .max_by(|left, right| left.1.total_cmp(&right.1).then(right.0.cmp(&left.0)))
+    else {
+        return Ok(None);
+    };
+    let victim_rate = rate_of(victim);
+    let peer_rate = state
+        .pace
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != victim)
+        .filter_map(|(_, pace)| pace.rate())
+        .max_by(f64::total_cmp);
+    let share = match (victim_rate, peer_rate) {
+        (Some(slow), Some(fast)) => (slow / (slow + fast)).clamp(0.05, 0.95),
+        _ => 0.5,
+    };
+    let progress = &mut state.plan.ranges[victim];
+    let cursor = progress.range.start + progress.written;
+    let keep = (remaining(progress) as f64 * share) as u64;
+    let midpoint = cursor + keep;
+    let boundary = midpoint - midpoint % 4096;
+    if boundary < cursor + crate::http::BUFFER_SIZE as u64 || boundary >= progress.range.end {
+        return Ok(None);
+    }
+    let end = progress.range.end;
+    progress.range.end = boundary;
+    let new_index = state.plan.ranges.len();
+    state.pace.push(Pace::default());
+    state.plan.ranges.push(RangeProgress {
+        range: crate::http::ByteRange {
+            start: boundary,
+            end,
+        },
+        written: 0,
+    });
+    let split = crate::transfer::Split {
+        victim,
+        new_index,
+        boundary,
+        end,
+    };
+    (request.apply)(&split);
+    Ok(Some(split))
 }
 /// 在触碰第一个字节之前校验代次、区间、顺序及末端；单区间内只接受连续前缀。
 fn write<T: WriteTarget>(
@@ -306,6 +418,7 @@ fn write<T: WriteTarget>(
         .map_err(Error::Write)?;
     progress.written += length;
     let written = progress.written;
+    state.pace[request.range].record(length);
     Ok(WriteAck {
         generation: state.plan.generation,
         range: request.range,
@@ -342,6 +455,7 @@ fn reset(state: &mut State, request: ResetRange) -> Result<()> {
         .get_mut(request.range)
         .ok_or(Error::InvalidRange)?
         .written = 0;
+    state.pace[request.range] = Pace::default();
     state.plan.generation = request.new_generation;
     Ok(())
 }

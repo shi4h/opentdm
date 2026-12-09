@@ -210,10 +210,7 @@ pub async fn copy_task_diagnostic(
     } else {
         text
     };
-    native::copy(
-        window.hwnd().map_err(|_| DesktopError::window())?.0 as isize,
-        &text,
-    )?;
+    native::copy(native::webview_owner(&window)?, &text)?;
     action(Ok(()), "诊断已复制。")
 }
 /// 从已完成记录取文件路径并核对实际对象，系统定位只接收核验过的路径。
@@ -238,7 +235,7 @@ pub async fn choose_download_directory(
     request: DirectoryRequest,
     window: tauri::WebviewWindow,
 ) -> Result<String, DesktopError> {
-    let owner = window.hwnd().map_err(|_| DesktopError::window())?.0 as isize;
+    let owner = native::webview_owner(&window)?;
     tauri::async_runtime::spawn_blocking(move || native::directory(owner, request.current))
         .await
         .map_err(|_| DesktopError::window())?

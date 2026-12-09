@@ -44,7 +44,7 @@ pub struct QuotaSnapshot {
     pub hosts: usize,
 }
 
-pub(super) struct Permit {
+pub(crate) struct Permit {
     limiter: RequestLimiter,
     id: u64,
 }
@@ -68,7 +68,7 @@ impl RequestLimiter {
     }
 
     /// 排队有界且可取消；等待者按可运行的到达顺序授予，饱和主机不阻塞其他主机。
-    pub(super) async fn acquire(
+    pub(crate) async fn acquire(
         &self,
         host: String,
         class: RequestClass,

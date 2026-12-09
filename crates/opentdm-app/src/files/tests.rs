@@ -1,8 +1,12 @@
 use super::*;
-use std::{fs, fs::OpenOptions, os::windows::fs::OpenOptionsExt, process::Command};
+use std::fs;
+#[cfg(windows)]
+use std::fs::OpenOptions;
+#[cfg(windows)]
+use std::{os::windows::fs::OpenOptionsExt, process::Command};
 use tempfile::TempDir;
 
-/// 测试目录是实际本地临时目录，必须通过与产品相同的 NTFS 检查，不静默跳过能力失败。
+/// 测试目录是实际本地临时目录，必须通过与产品相同的文件系统检查；Linux 须用 TMPDIR 指向 ext4／btrfs／xfs／ntfs3，tmpfs 会被拒绝，不静默跳过能力失败。
 fn target() -> (TempDir, TargetDirectory) {
     let temp = tempfile::tempdir().unwrap();
     let directory = TargetDirectory::open(temp.path()).unwrap();
@@ -123,6 +127,7 @@ fn cleanup_preserves_unknown_neighbors_and_final_files() {
 }
 
 /// 测试内替换为同对象只读句柄制造真实权限失败，验证保存／清理失败不谎报成功或丢文件。
+#[cfg(windows)]
 #[test]
 fn real_handle_permission_failure_preserves_work_and_dirty_state() {
     let (temp, directory) = target();
@@ -221,6 +226,7 @@ fn replaced_file_and_wrong_directory_or_volume_identity_are_rejected() {
 }
 
 /// 排他文件句柄阻止第三方读写和路径替换，父目录句柄同时固定祖先目录名称。
+#[cfg(windows)]
 #[test]
 fn held_handles_block_replacement_and_competing_writers() {
     let temp = tempfile::tempdir().unwrap();
@@ -266,6 +272,7 @@ fn hard_link_alias_prevents_work_recovery() {
 }
 
 /// 真实 junction 在目标、祖先及工作路径均被拒绝，不顺着链接操作无关目录内容。
+#[cfg(windows)]
 #[test]
 fn junctions_never_redirect_target_or_work_operations() {
     let temp = tempfile::tempdir().unwrap();
@@ -363,6 +370,7 @@ fn short_write_loop_preserves_offsets_and_reports_failures() {
 }
 
 /// 文件系统和设备分类使用受控输入；这些断言不声称实际连接过移动盘或网络盘。
+#[cfg(windows)]
 #[test]
 fn unsupported_file_systems_and_unavailable_devices_are_explicit() {
     for drive in [2, 3] {
@@ -403,6 +411,7 @@ fn unsupported_file_systems_and_unavailable_devices_are_explicit() {
 }
 
 /// 原始路径和名称不能通过流、设备、回退组件或内部文件名绕开文件所有权。
+#[cfg(windows)]
 #[test]
 fn paths_and_names_reject_aliasing_and_escape() {
     for name in [
@@ -442,4 +451,142 @@ fn paths_and_names_reject_aliasing_and_escape() {
         Err(Error::InvalidRecord)
     ));
     assert_eq!(fs::read(temp.path().join("user-file")).unwrap(), b"user");
+}
+
+#[cfg(unix)]
+mod unix_specific {
+    use super::*;
+
+    /// 第二个持有者不能认领已被 flock 锁定的工作文件，释放后才可恢复。
+    #[test]
+    fn flock_blocks_competing_writer_until_released() {
+        let (_temp, directory) = target();
+        let work = directory.create_work(request("result.bin", 4)).unwrap();
+        let record = work.record().clone();
+        assert!(directory.reopen_work(record.clone()).is_err());
+        drop(work);
+        directory.reopen_work(record).unwrap().remove().unwrap();
+    }
+
+    /// 指向无关目录的符号链接在目标和工作路径上都被拒绝，不改动被指向的内容。
+    #[test]
+    fn symlinks_never_redirect_target_or_work_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("user-file"), b"preserve").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(TargetDirectory::open(&link).is_err());
+        assert!(TargetDirectory::open(&link.join("nested")).is_err());
+        assert_eq!(fs::read(real.join("user-file")).unwrap(), b"preserve");
+        let directory = TargetDirectory::open(temp.path()).unwrap();
+        let work = directory.create_work(request("result.bin", 0)).unwrap();
+        let record = work.record().clone();
+        drop(work);
+        let work_path = temp.path().join(&record.work_name);
+        fs::rename(&work_path, temp.path().join("retained-work")).unwrap();
+        std::os::unix::fs::symlink(&real, &work_path).unwrap();
+        assert!(directory.reopen_work(record).is_err());
+        assert_eq!(fs::read(real.join("user-file")).unwrap(), b"preserve");
+        assert!(directory.ensure_target_available("link").is_err());
+    }
+
+    /// 目标名字被符号链接占用时视为已占用，发布不能顺着链接写到别处。
+    #[test]
+    fn symlink_at_final_name_is_never_replaced_or_followed() {
+        let (temp, directory) = target();
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, temp.path().join("result.bin")).unwrap();
+        assert_eq!(
+            directory.ensure_target_available("result.bin"),
+            Err(Error::TargetExists)
+        );
+        let mut work = directory.create_work(request("result.bin", 1)).unwrap();
+        work.write_at(0, b"x").unwrap();
+        work.sync_all().unwrap();
+        assert_eq!(work.publish(), Err(Error::TargetExists));
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    }
+
+    /// 原生文件系统接受 Windows 会拒绝的名字，但仍拒绝分隔符、点目录和超长名字。
+    #[test]
+    fn native_names_are_permissive_but_never_escape() {
+        let (_temp, directory) = target();
+        assert!(directory.ensure_target_available("a:b?.bin").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(directory.ensure_target_available(bad).is_err(), "{bad:?}");
+        }
+        assert!(directory.ensure_target_available(&"x".repeat(256)).is_err());
+        assert!(directory.ensure_target_available(".opentdm-x").is_err());
+    }
+
+    /// 相对路径、回退段与当前目录段在以句柄打开之前即被拒绝。
+    #[test]
+    fn directory_paths_reject_aliasing() {
+        for path in ["relative", "/a/../b", "/a/./b", ""] {
+            assert!(
+                platform::directory_components(Path::new(path)).is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            platform::directory_components(Path::new("/a/b")).unwrap(),
+            vec!["/", "a", "b"]
+        );
+    }
+
+    /// 网络、FUSE 与 tmpfs 不属于受支持位置或文件系统，分类结果明确而不降级。
+    #[test]
+    fn file_system_classification_is_explicit() {
+        let info = |name: &str| VolumeInfo {
+            guid: "uuid:test".into(),
+            file_system: name.into(),
+            drive_type: 0,
+        };
+        for ok in ["ext4", "btrfs", "xfs", "ntfs3"] {
+            assert!(types::classify_volume(&info(ok)).is_ok(), "{ok}");
+        }
+        for remote in ["nfs", "smb", "fuse", "9p"] {
+            assert_eq!(
+                types::classify_volume(&info(remote)),
+                Err(Error::UnsupportedLocation)
+            );
+        }
+        for other in ["tmpfs", "other"] {
+            assert_eq!(
+                types::classify_volume(&info(other)),
+                Err(Error::UnsupportedFileSystem)
+            );
+        }
+    }
+
+    /// 重新打开同一目录得到相同的目录与文件身份，持久化的身份可以跨打开比较。
+    #[test]
+    fn identities_are_stable_across_reopen() {
+        let (temp, first) = target();
+        let second = TargetDirectory::open(temp.path()).unwrap();
+        assert_eq!(first.identity(), second.identity());
+        assert!(
+            first.identity().volume_guid.starts_with("uuid:")
+                || first.identity().volume_guid.starts_with("fsid:")
+        );
+        let work = first.create_work(request("result.bin", 0)).unwrap();
+        let record = work.record().clone();
+        drop(work);
+        let mut reopened = second.reopen_work(record.clone()).unwrap();
+        assert_eq!(reopened.record().file, record.file);
+        reopened.remove().unwrap();
+    }
+
+    /// fallocate 预分配后文件长度等于计划大小，且不超过边界。
+    #[test]
+    fn prepare_length_allocates_planned_size() {
+        let (_temp, directory) = target();
+        let mut work = directory.create_work(request("big.bin", 1 << 20)).unwrap();
+        work.prepare_length().unwrap();
+        assert_eq!(work.actual_length().unwrap(), 1 << 20);
+        work.remove().unwrap();
+    }
 }

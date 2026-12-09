@@ -26,6 +26,8 @@ use tokio::{
 };
 mod batches;
 mod disposition;
+mod ftp;
+mod hls;
 
 #[derive(Clone)]
 struct SourceControl {
@@ -571,7 +573,14 @@ async fn target_reservations_and_field_errors_are_explicit() {
     assert_eq!(error.code, ErrorCode::TargetConflict);
     assert_eq!(fs::read(directory.join("occupied.bin")).unwrap(), b"user");
     let mut invalid = request(&server, &directory, "invalid");
-    invalid.filename = Some("bad:stream".into());
+    invalid.filename = Some(
+        if cfg!(windows) {
+            "bad:stream"
+        } else {
+            "bad/name"
+        }
+        .into(),
+    );
     assert_eq!(
         client.add(invalid).await.unwrap_err().field,
         Some("filename")

@@ -1,5 +1,5 @@
 //! 阻塞文件协调工作由任务服务跟踪，每次只接受一份持久任务上下文。
-use super::{prepare::file_error, types::*};
+use super::{convert, prepare::file_error, types::*};
 use crate::{
     files::{self, TargetDirectory},
     metadata::{MetadataClient, TaskRow, TaskVersion},
@@ -41,7 +41,7 @@ fn missing(error: &files::Error) -> bool {
 }
 
 /// 内容齐备后先保存发布意图，再不覆盖改名；重启后已有意图必须匹配原摘要和实际对象。
-pub(super) fn publish(meta: &MetadataClient, row: &TaskRow) -> Result<()> {
+pub(super) fn publish(meta: &MetadataClient, row: &TaskRow) -> Result<Option<Conversion>> {
     let (runtime, dir) = context(row)?;
     let record = runtime
         .work
@@ -83,7 +83,7 @@ pub(super) fn publish(meta: &MetadataClient, row: &TaskRow) -> Result<()> {
         Err(error) => return Err(file_error(error)),
     }
     boundary("completed");
-    Ok(())
+    Ok(convert::after_publish(row))
 }
 #[cfg(test)]
 type RenameGate = (

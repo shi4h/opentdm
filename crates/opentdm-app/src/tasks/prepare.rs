@@ -5,7 +5,10 @@ use crate::{
     metadata::{self, MetadataClient},
 };
 use opentdm_engine::{
+    ftp,
+    hls,
     http::{self, CancellationToken, HttpEngine, Source},
+    transfer::RangedPlan,
     writer::BufferBudget,
 };
 use sha2::{Digest, Sha256};
@@ -22,7 +25,7 @@ pub(crate) struct ValidatedAdd {
 }
 pub(crate) struct ProbedAdd {
     pub input: ValidatedAdd,
-    pub source: Source,
+    pub source: Origin,
     pub target: TargetDirectory,
     pub filename: String,
     pub target_key: String,
@@ -32,6 +35,80 @@ pub(crate) struct Resources {
     pub metadata: MetadataClient,
     pub http: HttpEngine,
     pub budget: BufferBudget,
+}
+
+/// 已探测的可信来源；HTTP、FTP 与 HLS 共用同一套登记、恢复与区间下载流程。
+#[derive(Clone)]
+pub(crate) enum Origin {
+    Http(Source),
+    Ftp(ftp::Source),
+    Hls(hls::Source),
+}
+impl Origin {
+    pub fn identity_digest(&self) -> [u8; 32] {
+        match self {
+            Self::Http(source) => source.identity_digest(),
+            Self::Ftp(source) => source.identity_digest(),
+            Self::Hls(source) => source.identity_digest(),
+        }
+    }
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Http(source) => source.size(),
+            Self::Ftp(source) => source.size(),
+            Self::Hls(source) => source.size(),
+        }
+    }
+    pub fn can_resume(&self) -> bool {
+        match self {
+            Self::Http(source) => source.can_resume(),
+            Self::Ftp(source) => source.can_resume(),
+            Self::Hls(_) => true,
+        }
+    }
+    pub fn suggested_filename(&self) -> &str {
+        match self {
+            Self::Http(source) => source.suggested_filename(),
+            Self::Ftp(source) => source.suggested_filename(),
+            Self::Hls(source) => source.suggested_filename(),
+        }
+    }
+    pub fn ranges(&self) -> Vec<http::ByteRange> {
+        match self {
+            Self::Http(source) => source.ranges(),
+            Self::Ftp(source) => source.ranges(),
+            Self::Hls(source) => source.ranges(),
+        }
+    }
+    /// 入库地址：模型用固定提交定位，FTP 用脱敏地址，其余沿用提交原文。
+    pub fn locator(&self, submitted: &str) -> String {
+        match self {
+            Self::Http(source) => source.hf_locator().unwrap_or_else(|| submitted.to_owned()),
+            Self::Ftp(source) => source.locator().to_owned(),
+            Self::Hls(source) => source.locator().to_owned(),
+        }
+    }
+    /// 只有 FTP 来源带账号口令，需要单独保存。
+    pub fn login(&self) -> Option<(String, String)> {
+        match self {
+            Self::Http(_) => None,
+            Self::Hls(_) => None,
+            Self::Ftp(source) => source.login(),
+        }
+    }
+    pub fn plan(
+        self,
+        engine: &HttpEngine,
+        connections: u8,
+        layout: Vec<http::ByteRange>,
+    ) -> http::Result<std::sync::Arc<dyn RangedPlan>> {
+        Ok(match self {
+            Self::Http(source) => std::sync::Arc::new(engine.plan_with_layout(source, connections, layout)?)
+                as std::sync::Arc<dyn RangedPlan>,
+            Self::Ftp(source) => std::sync::Arc::new(source.plan(engine.limiter(), connections, layout)?),
+            Self::Hls(source) => std::sync::Arc::new(source.plan(engine, connections, layout)?),
+        })
+    }
 }
 
 /// 在任何 I/O 前统一输入与指纹，默认八路和显式八路是相同业务请求。
@@ -48,7 +125,12 @@ pub(crate) fn validate(input: AddRequest) -> Result<ValidatedAdd> {
             field: Some("submission"),
         });
     }
-    let url = http::normalize_locator(&input.url).map_err(|_| ServiceError {
+    let url = if ftp::source::is_ftp(&input.url) {
+        ftp::parse(&input.url).map(|_| input.url.trim().to_owned())
+    } else {
+        http::normalize_locator(&input.url)
+    }
+    .map_err(|_| ServiceError {
         code: ErrorCode::InvalidInput,
         field: Some("url"),
     })?;
@@ -101,11 +183,27 @@ pub(crate) async fn probe_add(
         .await
         .map_err(|_| ServiceError::new(ErrorCode::Internal))?
         .map_err(file_error)?;
-    let source = resources
-        .http
-        .probe_submission(&input.url, &cancel)
-        .await
-        .map_err(http_error)?;
+    let source = if hls::is_hls(&input.url) {
+        Origin::Hls(
+            hls::Source::probe(&resources.http, &input.url, &cancel)
+                .await
+                .map_err(http_error)?,
+        )
+    } else if ftp::source::is_ftp(&input.url) {
+        Origin::Ftp(
+            ftp::Source::probe(&input.url, &cancel)
+                .await
+                .map_err(http_error)?,
+        )
+    } else {
+        Origin::Http(
+            resources
+                .http
+                .probe_submission(&input.url, &cancel)
+                .await
+                .map_err(http_error)?,
+        )
+    };
     let filename = input
         .filename
         .clone()
@@ -213,15 +311,28 @@ pub(crate) async fn start_task(
         work
     };
     cancelled(&cancel)?;
+    let layout: Vec<_> = resources
+        .metadata
+        .read_writer_plan(id.clone())?
+        .resolve()
+        .await?
+        .ranges
+        .iter()
+        .map(|progress| progress.range)
+        .collect();
     PreparedDownload::attach(
         work,
         PreparedRequest {
             task_id: id,
-            source,
-            http: resources.http,
+            plan: source
+                .plan(
+                    &resources.http,
+                    runtime.running_connections.unwrap_or(task.connections),
+                    layout,
+                )
+                .map_err(|error| run_error(error.into()))?,
             metadata: resources.metadata,
             budget: resources.budget,
-            connections: runtime.running_connections.unwrap_or(task.connections),
         },
     )
     .await
@@ -232,16 +343,37 @@ async fn source_and_target(
     task: &metadata::TaskRow,
     resources: &Resources,
     cancel: &CancellationToken,
-) -> Result<(Source, TargetDirectory)> {
+) -> Result<(Origin, TargetDirectory)> {
     let runtime = task
         .runtime
         .as_ref()
         .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;
-    let source = resources
-        .http
-        .probe_registered(&task.source_locator, cancel)
-        .await
-        .map_err(http_error)?;
+    let source = if hls::is_hls(&task.source_locator) {
+        Origin::Hls(
+            hls::Source::probe(&resources.http, &task.source_locator, cancel)
+                .await
+                .map_err(http_error)?,
+        )
+    } else if ftp::source::is_ftp(&task.source_locator) {
+        let login = resources
+            .metadata
+            .ftp_login(task.id.clone())?
+            .resolve()
+            .await?;
+        Origin::Ftp(
+            ftp::Source::probe_registered(&task.source_locator, login, cancel)
+                .await
+                .map_err(http_error)?,
+        )
+    } else {
+        Origin::Http(
+            resources
+                .http
+                .probe_registered(&task.source_locator, cancel)
+                .await
+                .map_err(http_error)?,
+        )
+    };
     if source.identity_digest() != task.source_identity || source.size() != task.total {
         return Err(ServiceError::new(ErrorCode::SourceChanged));
     }
@@ -280,6 +412,7 @@ pub(crate) fn http_error(error: http::Error) -> ServiceError {
         http::Failure::InvalidToken => ErrorCode::InvalidToken,
         http::Failure::TokenRequired => ErrorCode::TokenRequired,
         http::Failure::Forbidden => ErrorCode::Forbidden,
+        http::Failure::FtpLogin => ErrorCode::Forbidden,
         http::Failure::GatedRepo => ErrorCode::GatedRepo,
         http::Failure::DataDenied => ErrorCode::DataDenied,
         http::Failure::AddressExpired => ErrorCode::AddressExpired,

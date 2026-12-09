@@ -67,7 +67,7 @@ pub fn task(t: &TaskView) -> Value {
         error.to_owned()
     };
     json!({"id":t.id,"filename":t.filename,"directory":t.directory,"state":if removing{"paused"}else{&t.state},"operation":operation,
-        "notice":if t.state=="finalizing" {error}else{""},"error":reason,"errorStage":stage,"errorEpoch":facts.map(|f|f.5),"removing":removing,"ranges":t.resumable==Some(true),"rangeKnown":t.resumable.is_some(),"restart":t.resumable==Some(false),
+        "notice":if t.state=="finalizing" {error}else{match t.conversion{Some(Conversion::Converted)=>"已另存为同名 mp4，原 TS 文件已保留。",Some(Conversion::Failed)=>"转换为 mp4 失败，已保留原 TS 文件。",None=>""}},"error":reason,"errorStage":stage,"conversion":match t.conversion{Some(Conversion::Converted)=>"converted",Some(Conversion::Failed)=>"failed",None=>""},"errorEpoch":facts.map(|f|f.5),"removing":removing,"ranges":t.resumable==Some(true),"rangeKnown":t.resumable.is_some(),"restart":t.resumable==Some(false),
         "size":t.total_bytes,"downloaded":t.written_bytes,"saved":t.saved_bytes,"speed":speed,"remaining":remaining,"connections":t.connections,
         "runningConnections":t.running_connections.unwrap_or(0),"activeTransfers":if active{t.working}else{0},"waitingResources":if active{t.waiting}else{0},
         "errorChunk":facts.map_or(0,|f|f.2),"errorAttempts":facts.map_or(0,|f|f.3),"errorAttemptLimit":facts.map_or(0,|f|f.4),"retry":{"waiting":t.backoff.0,"attempt":t.backoff.1,"limit":t.backoff.2,"delaySeconds":t.backoff.3}})
@@ -80,7 +80,10 @@ pub fn list(s: TaskSnapshot, state: &DesktopState) -> Value {
 /// 区间的半开终点只在桌面边界转成闭区间；每个分块展示真实的已提交前缀。
 pub fn detail(d: TaskDetails) -> Value {
     let mut result = task(&d.task);
-    result["chunks"]=Value::Array(d.ranges.iter().enumerate().map(|(i,r)|{
+    // 账本序号因工作窃取的拆分而追加，展示按文件位置排序；状态仍按账本序号取，不错位。
+    let mut ordered: Vec<_> = d.ranges.iter().enumerate().collect();
+    ordered.sort_by_key(|(_, r)| r.start);
+    result["chunks"]=Value::Array(ordered.into_iter().map(|(i,r)|{
         let complete=r.saved==r.end-r.start;
         json!({"start":r.start,"end":r.end-1,"downloaded":r.saved,"complete":complete,"state":if complete{"complete"}else if d.task.state=="paused"{"paused"}else if d.task.state=="failed"{"failed"}else{d.task.chunks.get(i).copied().unwrap_or("waiting")}})
     }).collect());

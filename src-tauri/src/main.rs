@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+mod bt;
 mod commands;
 mod desktop;
 mod native;
@@ -12,14 +13,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         executable: std::env::current_exe()?,
         data_directory: std::env::var_os("OPENTDM_V2_DATA_DIR").map(PathBuf::from),
         development: cfg!(debug_assertions),
+        user_data_home: native::data_home(),
     })?;
     let service = opentdm_app::tasks::Application::open(data_directory.clone())?;
+    let bt = opentdm_app::bt::BtService::new(
+        service.metadata()?,
+        PathBuf::from(native::download_directory()),
+    );
+    tauri::async_runtime::block_on(bt.recover()).map_err(|_| "BT 任务恢复失败")?;
     // 浏览器缓存子目录也可能已被替换成链接；检查真正写入位置及全部祖先后才启动。
     let webview_directory = data_directory.join("webview2");
     opentdm_app::prepare_runtime_directory(&webview_directory)?;
     // 命令权限按窗口划分，业务拒绝与真正的窗口能力分别交付。
     tauri::Builder::default()
-        .manage(desktop::DesktopState::new(webview_directory, service))
+        .manage(desktop::DesktopState::new(webview_directory, service, bt))
         .invoke_handler(tauri::generate_handler![
             commands::read_bootstrap_status,
             commands::add_download,
@@ -42,6 +49,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::read_current_details,
             commands::close_details,
             commands::request_app_close,
+            bt::bt_choose_torrent,
+            bt::bt_preview,
+            bt::bt_add,
+            bt::bt_list,
+            bt::bt_control,
         ])
         .setup(|app| {
             desktop::create_main(app)?;
@@ -58,7 +70,7 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("OpenTDM V2 启动失败：{error}");
         // 发布版没有控制台，启动失败必须有可见反馈，不能无声退出让用户误以为已运行。
-        #[cfg(not(debug_assertions))]
+        #[cfg(all(windows, not(debug_assertions)))]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
             let message: Vec<u16> = format!("OpenTDM V2 启动失败：{error}")

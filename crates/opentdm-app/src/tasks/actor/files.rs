@@ -3,7 +3,7 @@ use super::*;
 use crate::metadata::{DeleteResult, TaskVersion};
 use std::collections::HashSet;
 
-type FileEvent = (String, bool, Result<()>);
+type FileEvent = (String, bool, Result<Option<Conversion>>);
 #[derive(Default)]
 pub(super) struct FileJobs {
     pub(super) queue: VecDeque<(String, bool)>,
@@ -51,7 +51,7 @@ impl Actor {
                     let result = tokio::task::spawn_blocking(move || {
                         let row = meta.task_row(key)?.blocking_wait()?;
                         if remove {
-                            super::super::disposition::cleanup(&meta, &row)
+                            super::super::disposition::cleanup(&meta, &row).map(|()| None)
                         } else {
                             super::super::disposition::publish(&meta, &row)
                         }
@@ -164,7 +164,9 @@ impl Actor {
         }
     }
     /// 回执晚于真实文件工作结束与元数据提交；失败保留记录和责任供手动重试。
-    pub(super) async fn file_finished(&mut self, (id, remove, result): FileEvent) {
+    pub(super) async fn file_finished(&mut self, (id, remove, raw): FileEvent) {
+        let conversion = raw.as_ref().ok().copied().flatten();
+        let result: Result<()> = raw.map(|_| ());
         if self.closing
             && result
                 .as_ref()
@@ -190,6 +192,7 @@ impl Actor {
             if let Some(entry) = self.entries.get_mut(&id) {
                 if result.is_ok() {
                     entry.view.state = "completed".into();
+                    entry.view.conversion = conversion;
                     entry.view.error = None;
                 } else {
                     entry.view.error = result.as_ref().err().map(|e| e.code);

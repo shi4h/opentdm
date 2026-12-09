@@ -336,6 +336,52 @@ pub(super) fn invalidate_range(connection: &mut Connection, input: InvalidateRan
     Ok(next)
 }
 
+/// 单事务拆分一个区间：核对代次、文件身份、受害区间旧末端与已保存前缀，再缩短并追加新区间。
+/// 数据库先于任何带新布局的检查点；拆分不改变代次，已在途的同代次写入保持有效。
+pub(super) fn split_range(connection: &mut Connection, input: SplitRange) -> Result<()> {
+    let transaction = connection.transaction()?;
+    let plan = writer_plan(&transaction, &input.task_id)?;
+    if plan.generation as i64 != input.generation {
+        return Err(Error::StaleGeneration);
+    }
+    if plan.file_identity != input.work_identity {
+        return Err(Error::IdentityConflict);
+    }
+    let intent: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM intents WHERE task_id=?1)",
+        [&input.task_id],
+        |row| row.get(0),
+    )?;
+    if intent {
+        return Err(Error::InvalidState);
+    }
+    let ranges = read_ranges(&transaction, &input.task_id)?;
+    let victim = ranges.get(input.victim).ok_or(Error::InvalidInput)?;
+    if ranges.len() >= 32
+        || victim.end != input.end
+        || input.boundary <= victim.start + victim.saved
+        || input.boundary >= victim.end
+    {
+        return Err(Error::InvalidInput);
+    }
+    transaction.execute(
+        "UPDATE ranges SET end=?3 WHERE task_id=?1 AND ordinal=?2",
+        params![input.task_id, input.victim as i64, input.boundary],
+    )?;
+    transaction.execute(
+        "INSERT INTO ranges VALUES(?1,?2,?3,?4,?5,0)",
+        params![
+            input.task_id,
+            ranges.len() as i64,
+            input.generation,
+            input.boundary,
+            input.end
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 /// 保存到数据根内固定名称，由调用方选择有界标签；只用于元数据快照和未来升级准备。
 pub(super) fn backup(connection: &Connection, root: &std::path::Path, label: &str) -> Result<()> {
     database::backup(connection, &root.join(format!("backup-{label}.sqlite3")))

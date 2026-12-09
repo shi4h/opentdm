@@ -5,8 +5,9 @@ use std::{fs::OpenOptions, path::Path, time::Duration};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
 pub(super) const UPGRADE_V2: &str = include_str!("schema-v2.sql");
+pub(super) const UPGRADE_V3: &str = include_str!("schema-v3.sql");
 const APPLICATION_ID: i64 = 1_330_922_546;
-pub(super) const SCHEMA_VERSION: i64 = 2;
+pub(super) const SCHEMA_VERSION: i64 = 3;
 
 /// 已有库先以只读方式识别和核验，再开启写连接；任何未知文件都不得初始化成空库。
 pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
@@ -63,10 +64,13 @@ pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
         let transaction = connection.transaction()?;
         transaction.execute_batch(SCHEMA)?;
         transaction.execute_batch(UPGRADE_V2)?;
+        transaction.execute_batch(UPGRADE_V3)?;
         transaction.commit()?;
-    } else if connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 1 {
+    } else if let version @ (1 | 2) =
+        connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?
+    {
         // 已确认保留 V2 自身数据：先取得包含 WAL 的一致快照，成功后才开始版本专属事务。
-        upgrade_v1(&mut connection, root)?;
+        upgrade(&mut connection, root, version)?;
     }
     validate(&connection)?;
     let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
@@ -87,11 +91,20 @@ pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
 }
 
 /// 已知 V2 自身版本的保留升级：备份必须先成功，DDL 和版本号同事务失败回滚。
+#[cfg(test)]
 pub(super) fn upgrade_v1(connection: &mut Connection, root: &Path) -> Result<()> {
-    let backup_name = format!("backup-schema-1-{}.sqlite3", uuid::Uuid::new_v4().simple());
+    upgrade(connection, root, 1)
+}
+
+/// 从 schema 1 或 2 逐级升到当前版本；升级只增表，旧表与既有记录保持不变。
+pub(super) fn upgrade(connection: &mut Connection, root: &Path, version: i64) -> Result<()> {
+    let backup_name = format!("backup-schema-{version}-{}.sqlite3", uuid::Uuid::new_v4().simple());
     backup(connection, &root.join(backup_name))?;
     let transaction = connection.transaction()?;
-    transaction.execute_batch(UPGRADE_V2)?;
+    if version == 1 {
+        transaction.execute_batch(UPGRADE_V2)?;
+    }
+    transaction.execute_batch(UPGRADE_V3)?;
     transaction.commit()?;
     Ok(())
 }
@@ -104,14 +117,17 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
         return Err(Error::UnknownDatabase);
     }
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != 1 && version != SCHEMA_VERSION {
+    if !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(Error::UnsupportedVersion);
     }
     // 对照本版本的完整 schema，防止只有版本号正确却缺表、丢约束或带陌生触发器。
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(SCHEMA)?;
-    if version == 2 {
+    if version >= 2 {
         reference.execute_batch(UPGRADE_V2)?;
+    }
+    if version >= 3 {
+        reference.execute_batch(UPGRADE_V3)?;
     }
     if schema_rows(connection)? != schema_rows(&reference)? {
         return Err(Error::CorruptDatabase);

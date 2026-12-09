@@ -33,7 +33,15 @@ impl MetadataClient {
     }
     /// 唯一应用协调器核验清理结果后提交回执，外部调用方不能直接构造清理证明。
     pub(crate) fn confirm_cleanup(&self, version: TaskVersion) -> Result<Pending<()>> {
-        self.finish_delete(CleanupCompleted { version })
+        if !types::valid_id(&version.task_id) {
+            return Err(Error::InvalidInput);
+        }
+        let id = version.task_id.clone();
+        let proof = CleanupCompleted { version };
+        self.enqueue(move |connection, root| {
+            transactions::finish_delete(connection, proof)?;
+            credentials::ftp::erase(connection, root, &id)
+        })
     }
 }
 

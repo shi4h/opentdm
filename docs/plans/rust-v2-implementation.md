@@ -55,3 +55,7 @@ V2-07 已完成可靠接收、唯一调度器、三活动／四准备、暂停�
 V2-10 已接入 HF 固定提交、当前 Windows 用户凭据、协调刷新和发布前 LFS 摘要校验。[HF 验证报告](../reports/rust-v2/10-huggingface-credentials.md)
 
 V2-11 已完成真实桌面集成与窗口短时验证。V2-12 已交付本地 ZIP、进程组采样和 A01～A19 覆盖记录。[联合验收报告](../reports/rust-v2/12-package-and-acceptance.md) · [桌面验证报告](../reports/rust-v2/11-desktop-integration.md)
+
+## 扩展阶段 P7～P9
+
+依据 [ADR 0009](../adr/0009-multi-protocol-scope-and-stability-gates.md) 与 [ADR 0010](../adr/0010-windows-and-linux-platform-support.md)：P7 平台（V2-13～15），P8 来源抽象与高速调度（V2-16～17），P9 协议（V2-18～21，顺序 FTP→HLS→BT→ed2k）。详见 [ticket 总表](rust-v2-tickets.md)。上文 P0～P6 的范围与“仅 Windows、仅 HTTP/HF”描述是首发口径，不随扩展改写。

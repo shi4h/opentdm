@@ -5,6 +5,8 @@ pub struct LaunchOptions {
     pub executable: PathBuf,
     pub data_directory: Option<PathBuf>,
     pub development: bool,
+    /// 用户数据主目录（Linux 为 `$XDG_DATA_HOME`）；程序旁无 `data-v2` 时发布模式存于其下 `opentdm-v2/`。
+    pub user_data_home: Option<PathBuf>,
 }
 
 /// 解析独立 V2 数据位置，不创建目录或读取已有库。
@@ -15,11 +17,19 @@ pub fn resolve_data_directory(options: LaunchOptions) -> Result<PathBuf, String>
         None if options.development => {
             return Err("开发运行必须显式指定 OPENTDM_V2_DATA_DIR 隔离目录".into());
         }
-        None => options
-            .executable
-            .parent()
-            .ok_or("无法确定程序目录")?
-            .join("data-v2"),
+        None => {
+            let portable = options
+                .executable
+                .parent()
+                .ok_or("无法确定程序目录")?
+                .join("data-v2");
+            match options.user_data_home {
+                Some(home) if cfg!(unix) && !portable.exists() => {
+                    home.join("opentdm-v2").join("data-v2")
+                }
+                _ => portable,
+            }
+        }
     };
 
     // 固定独立目录名并拒绝相对路径与回退段，防止错误配置落入现用 Go data。
@@ -53,6 +63,7 @@ mod tests {
             executable: std::env::current_dir().unwrap().join("OpenTDM-V2.exe"),
             data_directory: directory,
             development,
+            user_data_home: None,
         }
     }
 
@@ -99,5 +110,27 @@ mod tests {
             Some(PathBuf::from(r"\\server\share\data-v2"))
         ))
         .is_err());
+    }
+
+    /// 程序旁已有 data-v2 时保持便携；否则 Linux 使用用户数据主目录，Windows 忽略该参数。
+    #[cfg(unix)]
+    #[test]
+    fn xdg_default_and_portable_override() {
+        let base = std::env::current_dir().unwrap().join("xdg-test");
+        let mut launch = options(false, None);
+        launch.user_data_home = Some(base.clone());
+        assert_eq!(
+            resolve_data_directory(launch).unwrap(),
+            base.join("opentdm-v2/data-v2")
+        );
+        let temporary =
+            std::env::temp_dir().join(format!("opentdm-portable-{}", std::process::id()));
+        std::fs::create_dir_all(temporary.join("data-v2")).unwrap();
+        let mut launch = options(false, None);
+        launch.executable = temporary.join("opentdm");
+        launch.user_data_home = Some(base);
+        let resolved = resolve_data_directory(launch).unwrap();
+        std::fs::remove_dir_all(&temporary).unwrap();
+        assert_eq!(resolved, temporary.join("data-v2"));
     }
 }

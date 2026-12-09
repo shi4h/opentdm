@@ -54,6 +54,8 @@ pub struct DesktopState {
     pub service: tauri::async_runtime::Mutex<opentdm_app::tasks::Application>,
     pub client: opentdm_app::tasks::TaskClient,
     pub default_directory: String,
+    pub bt: opentdm_app::bt::BtService,
+    pub torrent: Mutex<Option<Vec<u8>>>,
     pub prompting: AtomicBool,
     pub selection: Mutex<DetailSelection>,
     pub window_operation: tauri::async_runtime::Mutex<()>,
@@ -65,11 +67,17 @@ pub struct DesktopState {
 
 impl DesktopState {
     /// 桌面选择与展示可见性只存在内存中，不写入未来任务数据库。
-    pub fn new(webview_directory: PathBuf, service: opentdm_app::tasks::Application) -> Self {
+    pub fn new(
+        webview_directory: PathBuf,
+        service: opentdm_app::tasks::Application,
+        bt: opentdm_app::bt::BtService,
+    ) -> Self {
         Self {
             client: service.client(),
             service: tauri::async_runtime::Mutex::new(service),
             default_directory: crate::native::download_directory(),
+            bt,
+            torrent: Mutex::new(None),
             prompting: AtomicBool::new(false),
             selection: Mutex::new(DetailSelection::default()),
             window_operation: tauri::async_runtime::Mutex::new(()),
@@ -178,6 +186,8 @@ async fn save_and_close(app: AppHandle, owner: isize) {
     }
     state.closing.store(true, Ordering::Release);
     let _ = app.emit_to("main", "downloads:shutdown", ());
+    // 先暂停 BT 并持久化进度；失败的任务在下次启动恢复为暂停，不阻塞退出。
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), state.bt.stop()).await;
     let result = state
         .service
         .lock()
@@ -205,7 +215,7 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             api.prevent_close();
             if !state.prompting.swap(true, Ordering::AcqRel) {
                 let app = window.app_handle().clone();
-                let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or_default();
+                let owner = crate::native::window_owner(window);
                 tauri::async_runtime::spawn(save_and_close(app, owner));
             }
         }

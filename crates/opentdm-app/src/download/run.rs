@@ -1,14 +1,15 @@
 use super::FileTarget;
 use crate::{
     files::WorkFile,
-    metadata::{self, InvalidateRange, MetadataClient, SyncedCheckpoint},
+    metadata::{self, InvalidateRange, MetadataClient, SplitRange, SyncedCheckpoint},
 };
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use opentdm_engine::{
-    http::{self, CancellationToken, DownloadPlan, HttpEngine, Source, StreamEvent},
+    http::{self, CancellationToken, StreamEvent},
+    transfer::RangedPlan,
     writer::{
-        self, BufferBudget, ResetRange, WriteRequest, Writer, WriterClient, WriterPlan,
-        CHECKPOINT_BYTES, CHECKPOINT_INTERVAL,
+        self, BufferBudget, ResetRange, StealRequest, WriteRequest, Writer, WriterClient,
+        WriterPlan, CHECKPOINT_BYTES, CHECKPOINT_INTERVAL, MIN_STEAL_REMAINING,
     },
 };
 use std::{fmt, sync::Arc};
@@ -51,11 +52,9 @@ impl From<http::Error> for RunError {
 
 pub struct PreparedRequest {
     pub task_id: String,
-    pub source: Source,
-    pub http: HttpEngine,
+    pub plan: Arc<dyn RangedPlan>,
     pub metadata: MetadataClient,
     pub budget: BufferBudget,
-    pub connections: u8,
 }
 #[derive(Debug, Clone)]
 pub struct SavedCheckpoint {
@@ -73,7 +72,7 @@ pub struct PreparedDownload {
     client: WriterClient,
     metadata: MetadataClient,
     plan: WriterPlan,
-    download: DownloadPlan,
+    download: Arc<dyn RangedPlan>,
     resumable: bool,
     gate: Arc<Mutex<()>>,
     started: bool,
@@ -93,14 +92,14 @@ impl PreparedDownload {
             .await?;
         if plan.task_id != work.record().task_id
             || plan.file_identity != work.identity_key()
-            || plan.total_size != request.source.size()
-            || plan.source_identity != request.source.identity_digest()
-            || plan.ranges.iter().map(|r| r.range).collect::<Vec<_>>() != request.source.ranges()
+            || plan.total_size != request.plan.size()
+            || plan.source_identity != request.plan.identity_digest()
+            || plan.ranges.iter().map(|r| r.range).collect::<Vec<_>>() != request.plan.ranges()
         {
             return Err(RunError::InvalidPlan);
         }
-        let resumable = request.source.can_resume();
-        let download = request.http.plan(request.source, request.connections)?;
+        let resumable = request.plan.resumable();
+        let download = request.plan;
         let startup_plan = plan.clone();
         let budget = request.budget;
         // 启动期文件核验也不占异步执行器线程，长期实际写入由一个独立 OS 线程承担。
@@ -134,10 +133,16 @@ impl PreparedDownload {
         self.started = true;
         let stopped = cancel.child_token();
         let mut workers = FuturesUnordered::new();
-        for index in 0..self.plan.ranges.len() {
+        let actual = if self.resumable {
+            self.download.connections() as usize
+        } else {
+            1
+        };
+        // 区间数少于并发数时，多出的 worker 从一开始就去拆分最大的剩余区间；之后每个完成的 worker 同样窃取。
+        for slot in 0..self.plan.ranges.len().max(actual) {
             workers.push(drive(Drive {
                 download: self.download.clone(),
-                index,
+                index: (slot < self.plan.ranges.len()).then_some(slot),
                 plan: self.plan.clone(),
                 client: self.client.clone(),
                 metadata: self.metadata.clone(),
@@ -187,7 +192,7 @@ impl PreparedDownload {
         }
     }
     /// 同一轮运行器的轻量观察句柄，仅供调度器采样区间槽与来源能力。
-    pub(crate) fn observed_plan(&self) -> opentdm_engine::http::DownloadPlan {
+    pub(crate) fn observed_plan(&self) -> Arc<dyn RangedPlan> {
         self.download.clone()
     }
     /// 保存失败后保留工作对象及锁，调用方可以再次同步和提交，不重启网络或伪造暂停成功。
@@ -236,8 +241,8 @@ async fn save_checkpoint(
     Ok(saved)
 }
 struct Drive {
-    download: DownloadPlan,
-    index: usize,
+    download: Arc<dyn RangedPlan>,
+    index: Option<usize>,
     plan: WriterPlan,
     client: WriterClient,
     metadata: MetadataClient,
@@ -248,61 +253,148 @@ struct Drive {
 
 /// 每个区间最多持有一个计费缓冲，收到写入 ACK 后再拉取下一段，磁盘错误直接终止网络。
 async fn drive(context: Drive) -> Result<(), RunError> {
-    let prefix = if context.resumable {
-        context.plan.ranges[context.index].written
-    } else {
-        0
-    };
-    let mut transfer = context
-        .download
-        .open_range(context.index, prefix, context.cancel.clone())
-        .await?;
-    let mut generation = context.plan.generation;
-    let budget = context.client.budget();
+    let mut next = context.index;
     loop {
-        let mut buffer = budget.acquire(&context.cancel).await?;
-        match transfer.next(buffer.bytes_mut()).await? {
-            StreamEvent::Data { offset, length } => {
-                buffer.set_length(length)?;
-                context
-                    .client
-                    .write(
-                        WriteRequest {
-                            generation,
-                            range: context.index,
-                            offset,
-                            buffer,
-                        },
-                        &context.cancel,
-                    )
-                    .await?;
+        let index = match next.take() {
+            Some(index) => index,
+            None => match steal(&context).await? {
+                Some(index) => index,
+                None => return Ok(()),
+            },
+        };
+        drive_range(&context, index).await?;
+    }
+}
+
+/// 有空闲槽位时在保存闸门内拆分最大的剩余区间：先由写入者改内存账本并缩短受害传输，再提交数据库拆分。
+/// 数据库拆分失败属任务级存储错误；此后带新布局的检查点会被拒绝，进度只保留到上次已提交的检查点。
+async fn steal(context: &Drive) -> Result<Option<usize>, RunError> {
+    if context.cancel.is_cancelled() || !context.download.can_steal() {
+        return Ok(None);
+    }
+    let _guard = context.gate.lock().await;
+    let download = context.download.clone();
+    let split = context
+        .client
+        .steal(StealRequest {
+            min_remaining: MIN_STEAL_REMAINING,
+            apply: Box::new(move |split| download.apply_split(split)),
+        })
+        .await?;
+    let Some(split) = split else {
+        return Ok(None);
+    };
+    let generation = context.client.watch_written().borrow().generation as i64;
+    context
+        .metadata
+        .split_range(SplitRange {
+            task_id: context.plan.task_id.clone(),
+            generation,
+            work_identity: context.plan.file_identity.clone(),
+            victim: split.victim,
+            boundary: split.boundary as i64,
+            end: split.end as i64,
+        })?
+        .resolve()
+        .await?;
+    Ok(Some(split.new_index))
+}
+
+/// 单区间重试预算耗尽时，若其他区间仍在正常传输，则该区间可从已确认前缀重新领取一次新预算；
+/// 全部区间耗尽或再次失败才使任务失败。预算数值与重试规则不变。
+async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
+    let mut prefix = match context.plan.ranges.get(index) {
+        Some(progress) if context.resumable => progress.written,
+        _ => 0,
+    };
+    let mut releases = 0;
+    let mut generation = {
+        let current = context.client.watch_written().borrow().generation;
+        current
+    };
+    let budget = context.client.budget();
+    'lease: loop {
+        let mut transfer = context
+            .download
+            .open_range(index, prefix, context.cancel.clone())
+            .await?;
+        loop {
+            let mut buffer = budget.acquire(&context.cancel).await?;
+            let event = match transfer.next(buffer.bytes_mut()).await {
+                Ok(event) => event,
+                Err(error) => {
+                    if releases == 0
+                        && context.resumable
+                        && !context.cancel.is_cancelled()
+                        && budget_exhausted(&error)
+                        && context
+                            .download
+                            .range_activity()
+                            .iter()
+                            .any(|(state, _)| *state == "transferring")
+                    {
+                        let start = context.download.ranges()[index].start;
+                        prefix = transfer.position().saturating_sub(start);
+                        releases += 1;
+                        continue 'lease;
+                    }
+                    return Err(error.into());
+                }
+            };
+            match event {
+                StreamEvent::Data { offset, length } => {
+                    buffer.set_length(length)?;
+                    context
+                        .client
+                        .write(
+                            WriteRequest {
+                                generation,
+                                range: index,
+                                offset,
+                                buffer,
+                            },
+                            &context.cancel,
+                        )
+                        .await?;
+                }
+                StreamEvent::Restart { .. } => {
+                    drop(buffer);
+                    // 必须先耐久撤销旧前缀，再提升写者代次，最后允许 HTTP 从零覆盖；其他范围绝不截断。
+                    let _guard = context.gate.lock().await;
+                    let next = context
+                        .metadata
+                        .invalidate_range(InvalidateRange {
+                            task_id: context.plan.task_id.clone(),
+                            generation: generation as i64,
+                            work_identity: context.plan.file_identity.clone(),
+                            range: index,
+                        })?
+                        .resolve()
+                        .await? as u64;
+                    context
+                        .client
+                        .reset_after_invalidation(ResetRange {
+                            expected_generation: generation,
+                            new_generation: next,
+                            range: index,
+                        })
+                        .await?;
+                    generation = next;
+                    transfer.acknowledge_restart()?;
+                }
+                StreamEvent::Complete => return Ok(()),
             }
-            StreamEvent::Restart { .. } => {
-                drop(buffer);
-                // 必须先耐久撤销旧前缀，再提升写者代次，最后允许 HTTP 从零覆盖；其他范围绝不截断。
-                let _guard = context.gate.lock().await;
-                let next = context
-                    .metadata
-                    .invalidate_range(InvalidateRange {
-                        task_id: context.plan.task_id.clone(),
-                        generation: generation as i64,
-                        work_identity: context.plan.file_identity.clone(),
-                        range: context.index,
-                    })?
-                    .resolve()
-                    .await? as u64;
-                context
-                    .client
-                    .reset_after_invalidation(ResetRange {
-                        expected_generation: generation,
-                        new_generation: next,
-                        range: context.index,
-                    })
-                    .await?;
-                generation = next;
-                transfer.acknowledge_restart()?;
-            }
-            StreamEvent::Complete => return Ok(()),
         }
     }
+}
+
+/// 只有重试预算（次数、无进展、等待总量）耗尽才允许重新领取；协议、来源变化和消费端错误一律失败。
+fn budget_exhausted(error: &http::Error) -> bool {
+    error.stage == http::Stage::Retry
+        && matches!(
+            error.failure,
+            http::Failure::AttemptsExhausted
+                | http::Failure::NoProgress
+                | http::Failure::WaitBudget
+        )
 }

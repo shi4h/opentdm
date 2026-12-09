@@ -1,9 +1,15 @@
-//! Windows NTFS 工作对象封装；物理文件事实与数据库意图分离，由应用层串行安排发布／删除。
+//! 本地文件系统工作对象封装（Windows NTFS、Linux ext4/btrfs/xfs/ntfs3）；物理文件事实与数据库意图分离，由应用层串行安排发布／删除。
 mod platform;
 mod types;
 pub use types::*;
 
-use std::{ffi::OsStr, fs::File, io, os::windows::fs::FileExt, path::Path, sync::Arc};
+use std::{ffi::OsStr, fs::File, io, path::Path, sync::Arc};
+
+/// 因文件系统不支持 fallocate 而退回稀疏文件的累计次数，仅 Linux 有此情形。
+#[cfg(unix)]
+pub fn sparse_fallbacks() -> u64 {
+    platform::sparse_fallbacks()
+}
 
 struct DirectoryHandles {
     chain: Vec<File>,
@@ -55,7 +61,7 @@ impl TargetDirectory {
     }
     /// 先核对固定目录和最终单组件名称；只探测是否占用，不创建、覆盖或追随目标链接。
     pub fn ensure_target_available(&self, name: &str) -> Result<()> {
-        types::validate_final_name(name)?;
+        self.check_name(name)?;
         self.verify()?;
         match platform::open_child(
             self.handle(),
@@ -70,13 +76,18 @@ impl TargetDirectory {
             Err(error) => Err(error),
         }
     }
+    /// 独占创建一级子目录并同步父目录；名称按最终文件名规则检查，已有同名对象一律拒绝。
+    pub fn create_subdirectory(&self, name: &str) -> Result<()> {
+        self.check_name(name)?;
+        self.verify()?;
+        platform::create_directory(self.handle(), OsStr::new(name))?;
+        platform::sync_directory(self.handle())
+    }
     /// 逐组件相对句柄打开已存在目录；不自动创建或回退目录，默认目标也必须经过此入口。
     pub fn open(path: &Path) -> Result<Self> {
-        let components = directory_components(path)?;
+        let components = platform::directory_components(path)?;
         let root = platform::open_root(&components[0])?;
         let root_facts = platform::facts(&root, true)?;
-        let volume = platform::volume(&root)?;
-        types::classify_volume(&volume)?;
         let mut chain = vec![root];
         let mut identities = vec![root_facts.identity];
         // 始终从已固定父对象打开下一层，拒绝 junction、符号链接和跨卷挂载重解析点。
@@ -87,12 +98,16 @@ impl TargetDirectory {
                 platform::OpenKind::Directory,
             )?;
             let facts = platform::facts(&child, true)?;
-            if facts.identity.volume_serial != identities[0].volume_serial {
+            if platform::CHAIN_SAME_VOLUME
+                && facts.identity.volume_serial != identities[0].volume_serial
+            {
                 return Err(Error::IdentityMismatch);
             }
             identities.push(facts.identity);
             chain.push(child);
         }
+        let volume = platform::volume(chain.last().unwrap())?;
+        types::classify_volume(&volume)?;
         let identity = DirectoryIdentity {
             volume_guid: volume.guid.clone(),
             object: identities.last().unwrap().clone(),
@@ -103,6 +118,20 @@ impl TargetDirectory {
             identity,
             volume,
         })))
+    }
+
+    /// 选择目录时解析一次路径别名，之后的打开一律不跟随链接；Windows 原样返回。
+    pub fn canonical(path: &Path) -> Result<std::path::PathBuf> {
+        platform::canonical_directory(path)
+    }
+
+    /// NTFS 卷在任何平台上都沿用 Windows 文件名规则，其他文件系统只做基本检查。
+    pub(crate) fn check_name(&self, name: &str) -> Result<()> {
+        types::validate_final_name(name)?;
+        if matches!(self.0.volume.file_system.as_str(), "NTFS" | "ntfs3") {
+            types::validate_windows_name(name)?;
+        }
+        Ok(())
     }
 
     /// 返回实际卷信息用于诊断支持范围，不把固定盘测试冒充移动盘验证。
@@ -117,7 +146,7 @@ impl TargetDirectory {
 
     /// 独占创建一个全新对象；失败保留同名未知文件，绝不根据工作名前缀接管或清理。
     pub fn create_work(&self, input: CreateWork) -> Result<WorkFile> {
-        types::validate_final_name(&input.final_name)?;
+        self.check_name(&input.final_name)?;
         let name = types::work_name(&input.task_id, input.generation)?;
         if input.expected_size > MAX_FILE_SIZE {
             return Err(Error::Bounds);
@@ -128,6 +157,7 @@ impl TargetDirectory {
             OsStr::new(&name),
             platform::OpenKind::NewWork,
         )?;
+        platform::sync_directory(self.handle())?;
         let facts = platform::facts(&file, false)?;
         if facts.links != 1 || facts.identity.volume_serial != self.identity().object.volume_serial
         {
@@ -215,7 +245,8 @@ impl WorkFile {
                 .collect::<String>()
         };
         format!(
-            "ntfs:{}:{:016x}:{}:{:016x}:{}:{:016x}",
+            "{}:{}:{:016x}:{}:{:016x}:{}:{:016x}",
+            if cfg!(windows) { "ntfs" } else { "unix" },
             self.record.directory.volume_guid,
             self.record.file.volume_serial,
             hex(&self.record.file.file_id),
@@ -238,9 +269,7 @@ impl WorkFile {
     pub fn prepare_length(&mut self) -> Result<()> {
         self.verify()?;
         self.dirty = true;
-        self.working_file()?
-            .set_len(self.record.expected_size)
-            .map_err(|error| types::io_error(Operation::Resize, error))
+        platform::allocate(self.working_file()?, self.record.expected_size)
     }
 
     /// 显式偏移循环处理短写；只校验文件边界，区间预约、代次和消息顺序由 V2-06 控制。
@@ -251,7 +280,7 @@ impl WorkFile {
         self.dirty = true;
         let file = self.working_file()?;
         write_all_at(offset, bytes, |position, part| {
-            file.seek_write(part, position)
+            platform::write_at(file, part, position)
         })
         .map_err(|error| types::io_error(Operation::Write, error))
     }
@@ -272,8 +301,7 @@ impl WorkFile {
     pub fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<usize> {
         self.verify()?;
         check_bounds(offset, bytes.len(), self.record.expected_size)?;
-        self.working_file()?
-            .seek_read(bytes, offset)
+        platform::read_at(self.working_file()?, bytes, offset)
             .map_err(|error| types::io_error(Operation::Read, error))
     }
 
@@ -305,6 +333,7 @@ impl WorkFile {
         platform::publish(
             self.working_file()?,
             self.directory.handle(),
+            &self.record.work_name,
             &self.record.final_name,
         )?;
         // 改名成功已经越过发布边界，必须在任何后续处理前撤销写入和清理能力。
@@ -321,7 +350,11 @@ impl WorkFile {
     /// 应用须先保存删除意图并停止生产者；只清理当前登记且仍未发布的单个对象。
     pub fn remove(&mut self) -> Result<()> {
         self.verify()?;
-        platform::remove(self.working_file()?)?;
+        platform::remove(
+            self.working_file()?,
+            self.directory.handle(),
+            &self.record.work_name,
+        )?;
         // 显式删除请求成功后立即关闭独占句柄；正常退出或错误 Drop 从不隐式删除文件。
         drop(self.file.take());
         self.state = WorkState::Removed;
@@ -379,29 +412,6 @@ fn validate_record(record: &WorkRecord) -> Result<()> {
         return Err(Error::InvalidRecord);
     }
     types::validate_final_name(&record.final_name)
-}
-
-/// 拒绝 UNC、设备路径、相对路径和折叠组件；内部以句柄访问，不依赖字符串 canonicalize。
-fn directory_components(path: &Path) -> Result<Vec<String>> {
-    let text = path.to_str().ok_or(Error::InvalidPath)?.replace('/', "\\");
-    let bytes = text.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || bytes[2] != b'\\'
-        || text.encode_utf16().count() >= 32760
-    {
-        return Err(Error::InvalidPath);
-    }
-    let mut parts = vec![text[..3].to_owned()];
-    let tail = text[3..].trim_end_matches('\\');
-    if !tail.is_empty() {
-        for name in tail.split('\\') {
-            types::validate_name(name)?;
-            parts.push(name.to_owned());
-        }
-    }
-    Ok(parts)
 }
 
 /// 先做加法溢出及末端检查，确保错误写入在发生第一个字节 I/O 前就被拒绝。

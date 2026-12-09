@@ -53,7 +53,10 @@ impl std::error::Error for Error {}
 /// 将设备失联与普通 I/O 错误区分，调用者只能停止并保留记录，不能自动换目录。
 pub(super) fn io_error(operation: Operation, error: io::Error) -> Error {
     match error.raw_os_error() {
+        #[cfg(windows)]
         Some(code @ (21 | 55 | 433 | 1117 | 1167)) => Error::Unavailable { operation, code },
+        #[cfg(not(windows))]
+        Some(code @ (5 | 6 | 19 | 116)) => Error::Unavailable { operation, code },
         _ => Error::Io {
             operation,
             kind: error.kind(),
@@ -123,6 +126,31 @@ pub struct VolumeInfo {
 
 /// 文件名只允许单组件，拒绝流、设备名和 Windows 会折叠的末尾点／空格。
 pub(super) fn validate_name(name: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        validate_windows_name(name)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_basic_name(name)
+    }
+}
+
+/// Linux 原生文件系统只拒绝路径分隔符、NUL、点目录和超长名字。
+#[cfg_attr(windows, allow(dead_code))]
+pub(super) fn validate_basic_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\0'])
+    {
+        return Err(Error::InvalidName);
+    }
+    Ok(())
+}
+
+/// Windows 与 NTFS 目标使用的文件名规则。
+pub(super) fn validate_windows_name(name: &str) -> Result<()> {
     let stem = name
         .split('.')
         .next()
@@ -179,11 +207,5 @@ pub(super) fn validate_final_name(name: &str) -> Result<()> {
 
 /// 分类与系统查询分开，以便对缺少实物设备的分支进行明确的受控覆盖。
 pub(super) fn classify_volume(info: &VolumeInfo) -> Result<()> {
-    if !matches!(info.drive_type, 2 | 3) {
-        return Err(Error::UnsupportedLocation);
-    }
-    if info.file_system != "NTFS" {
-        return Err(Error::UnsupportedFileSystem);
-    }
-    Ok(())
+    super::platform::classify_volume(info)
 }
