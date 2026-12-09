@@ -148,3 +148,25 @@ progress { width: 100%; height: 12px; accent-color: var(--accent); margin: 12px 
   .toolbar-note { font-size: 11px; }
   th { padding-inline: 8px; }
 }
+/* BT 区块独立于常规 HTTP 列表，无任务时保持紧凑，有任务时限高滚动不挤占主列表。 */
+.bt-section { border-top: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; max-height: 42%; min-height: 0; }
+.bt-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 20px 6px; }
+.bt-heading-left { display: flex; align-items: baseline; gap: 10px; }
+.bt-count { font-size: 12px; color: var(--muted); }
+.bt-empty { padding: 0 20px 10px; }
+.bt-table-wrap { overflow: auto; min-height: 0; }
+.bt-table th, .bt-table td { padding: 7px 12px; font-variant-numeric: tabular-nums; }
+.bt-name-col { width: 28%; }
+.bt-name-cell { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+.bt-seed-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 400; margin: 0; }
+.bt-actions-cell { display: flex; gap: 6px; }
+.bt-actions-cell button { min-height: 26px; padding: 2px 10px; font-size: 12px; }
+.bt-source-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.bt-preview-panel { margin-top: 14px; border: 1px solid var(--line); border-radius: 4px; background: var(--background); padding: 10px 12px; }
+.bt-preview-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bt-preview-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.bt-select-all-label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 600; cursor: pointer; }
+.bt-file-list { list-style: none; margin: 6px 0 0; padding: 0; max-height: 180px; overflow: auto; }
+.bt-file-item { display: flex; align-items: center; gap: 8px; padding: 4px 2px; margin: 0; font-weight: 400; cursor: pointer; }
+.bt-file-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.bt-file-size { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; flex-shrink: 0; }

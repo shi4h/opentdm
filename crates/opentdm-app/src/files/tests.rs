@@ -438,7 +438,7 @@ fn paths_and_names_reject_aliasing_and_escape() {
         r"C:\a\.\b",
         r"C:\a\b:stream",
     ] {
-        assert!(directory_components(Path::new(path)).is_err(), "{path}");
+        assert!(platform::directory_components(Path::new(path)).is_err(), "{path}");
     }
     let (temp, directory) = target();
     let work = directory.create_work(request("result.bin", 0)).unwrap();

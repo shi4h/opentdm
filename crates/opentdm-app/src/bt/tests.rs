@@ -67,7 +67,14 @@ fn files_in(base: &Path) -> Vec<String> {
             if path.is_dir() {
                 walk(&path, base, found);
             } else {
-                found.push(path.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                let normalized = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                found.push(normalized);
             }
         }
     }
@@ -150,4 +157,84 @@ async fn delete_of_untouched_task_removes_its_empty_folder() {
     let report = fixture.service.delete(&row.id).await.unwrap();
     assert!(report.kept.is_empty());
     assert!(!fixture.downloads.join("album").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_resume_and_stop_manage_live_session_state() {
+    let fixture = fixture().await;
+    // 无初始 peer 时任务停留在 downloading，便于稳定验证进程内 pause -> start 复用与 stop 停机暂停。
+    let idle_client = loopback_client(&fixture._temp.path().join("idle-unused")).await;
+    let service = BtService::with_client(
+        fixture._store.client(),
+        fixture.downloads.clone(),
+        idle_client,
+        Vec::new(),
+    );
+    let (_, added) = service.add(request(&fixture, "key-pause", None)).await.unwrap();
+    let started = service.start(&added.id).await.unwrap();
+    assert_eq!(started.state, "downloading");
+    assert_eq!(service.live_count(), 1);
+
+    let paused = service.pause(&added.id).await.unwrap();
+    assert_eq!(paused.state, "paused");
+    assert_eq!(service.live_count(), 1);
+
+    let resumed = service.start(&added.id).await.unwrap();
+    assert_eq!(resumed.state, "downloading");
+    assert_eq!(service.live_count(), 1);
+
+    service.stop().await.unwrap();
+    assert_eq!(service.row(&added.id).await.unwrap().state, "paused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_recovers_to_paused_and_resumes_existing_pieces() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = temp.path().join("album");
+    std::fs::create_dir_all(content.join("sub")).unwrap();
+    let first: Vec<u8> = (0..32_768u32).map(|i| (i % 13) as u8).collect();
+    let second: Vec<u8> = (0..32_768u32).map(|i| (i % 7) as u8).collect();
+    std::fs::write(content.join("a.bin"), &first).unwrap();
+    std::fs::write(content.join("sub").join("b.bin"), &second).unwrap();
+    let torrent = make_torrent(&content, 16_384).await;
+    let seeder = seed(torrent.clone(), &content).await;
+
+    let root = temp.path().join("data-v2");
+    std::fs::create_dir(&root).unwrap();
+    let downloads = temp.path().join("downloads");
+    std::fs::create_dir(&downloads).unwrap();
+
+    // 第一阶段：登记并进入 downloading，且子目录已存在部分完整文件，随后直接丢弃服务模拟进程重启。
+    let task_id = {
+        let store = MetadataStore::open(root.clone()).unwrap();
+        let client = loopback_client(&temp.path().join("first-unused")).await;
+        let service = BtService::with_client(store.client(), downloads.clone(), client, Vec::new());
+        let (_, added) = service
+            .add(BtAdd {
+                key: "key-restart".into(),
+                source: BtSource::Torrent(torrent.clone()),
+                directory: downloads.clone(),
+                selected: None,
+            })
+            .await
+            .unwrap();
+        std::fs::write(downloads.join("album").join("a.bin"), &first).unwrap();
+        let running = service.start(&added.id).await.unwrap();
+        assert_eq!(running.state, "downloading");
+        added.id
+    };
+
+    // 第二阶段：重开数据库与全新 BT 会话，recover() 将运行中任务置为暂停，start() 校验已有分片并续传完成。
+    let store = MetadataStore::open(root).unwrap();
+    let client = loopback_client(&temp.path().join("second-unused")).await;
+    let service = BtService::with_client(store.client(), downloads.clone(), client, vec![seeder.address()]);
+    service.recover().await.unwrap();
+    assert_eq!(service.row(&task_id).await.unwrap().state, "paused");
+
+    service.start(&task_id).await.unwrap();
+    let done = finished(&service, &task_id).await;
+    assert_eq!(done.state, "completed");
+    assert_eq!(done.saved, 65_536);
+    assert_eq!(std::fs::read(downloads.join("album").join("a.bin")).unwrap(), first);
+    assert_eq!(std::fs::read(downloads.join("album").join("sub").join("b.bin")).unwrap(), second);
 }

@@ -54,15 +54,15 @@ V2-01～V2-12 保持已完成。以下为多协议与 Linux 支持的新增工�
 
 | 编号 | 阶段 | 可交付结果 | 前置 ticket | 状态 |
 | --- | --- | --- | --- | --- |
-| V2-13 | P7 | Linux 工具链就绪，现有 workspace 在 Linux 编译，平台无关测试通过；去除固定主机三元组 | V2-12 | 已完成（范围限于工具链与可编译性，见下）|
-| V2-14 | P7 | `platform/windows.rs`／`platform/unix.rs` 与共用文件行为契约测试；Linux 能力探测 | V2-13 | 已完成 |
-| V2-15 | P7 | 凭据 trait 与 Secret Service、XDG／便携数据目录、Linux `tar.gz` 与使用说明 | V2-14 | 已完成 |
-| V2-16 | P8 | 来源抽象与三种传输计划类型，HTTP 行为不变 | V2-15 | 已完成（范围缩减，见记录）|
-| V2-17 | P8 | 吞吐基准（对比 Gopeed、aria2）、检查点“拆分”事务、工作窃取、区间失败预算规则 | V2-16 | 已完成（耐久验证未做，见记录）|
-| V2-18 | P9 | FTP／FTPS：续传、独立配额、凭据脱敏 | V2-17 | 已完成（有限制） |
-| V2-19 | P9 | HLS 点播：分段、AES-128、单 mp4 输出；先调研转封装方案 | V2-17 | 已完成（有限制） |
-| V2-20 | P9 | BT：库集成、`.torrent` 与磁力、多文件、tracker、做种默认停止、多文件回执 | V2-17 | 部分完成（引擎层与应用层服务已通，Tauri 与前端未接） |
-| V2-21 | P9 | ed2k 可行性核实与是否实施的决定 | V2-20 | 未开始 |
+| [V2-13](../tasks/rust-v2/13-linux-toolchain.md) | P7 | Linux 工具链就绪，现有 workspace 在 Linux 编译，平台无关测试通过；去除固定主机三元组 | V2-12 | 已完成（范围限于工具链与可编译性，见下）|
+| [V2-14](../tasks/rust-v2/14-platform-file-layer.md) | P7 | `platform/windows.rs`／`platform/unix.rs` 与共用文件行为契约测试；Linux 能力探测 | V2-13 | 已完成 |
+| [V2-15](../tasks/rust-v2/15-linux-credentials-and-package.md) | P7 | 凭据 trait 与 Secret Service、XDG／便携数据目录、Linux `tar.gz` 与使用说明 | V2-14 | 已完成 |
+| [V2-16](../tasks/rust-v2/16-source-and-transfer-abstraction.md) | P8 | 来源抽象与三种传输计划类型，HTTP 行为不变 | V2-15 | 已完成（范围缩减，见记录）|
+| [V2-17](../tasks/rust-v2/17-work-stealing-and-benchmark.md) | P8 | 吞吐基准（对比 Gopeed、aria2）、检查点“拆分”事务、工作窃取、区间失败预算规则 | V2-16 | 已完成（耐久验证未做，见记录）|
+| [V2-18](../tasks/rust-v2/18-ftp-protocol.md) | P9 | FTP／FTPS：续传、独立配额、凭据脱敏 | V2-17 | 已完成（有限制） |
+| [V2-19](../tasks/rust-v2/19-hls-vod-and-transmux.md) | P9 | HLS 点播：分段、AES-128、单 mp4 输出；先调研转封装方案 | V2-17 | 已完成（有限制） |
+| [V2-20](../tasks/rust-v2/20-bt-protocol.md) | P9 | BT：库集成、`.torrent` 与磁力、多文件、tracker、做种默认停止、多文件回执 | V2-17 | 已完成（本地闭环与界面已通，公网／DHT／tracker 未实测） |
+| [V2-21](../tasks/rust-v2/21-ed2k-feasibility.md) | P9 | ed2k 可行性核实与是否实施的决定 | V2-20 | 已完成（核实后决定本期不实施） |
 
 新增协议与动态拆分必须通过长时间运行及大体量验证（ADR 0009）。
 
@@ -99,4 +99,13 @@ V2-20 阶段记录（2026-12-09）：设计见 docs/design/bt.md。结论是 BT 
 V2-19 应用层验证补充（2026-12-09）：新增 tasks/tests/hls.rs，3 个应用层端到端用例，均走本机回环 HTTP 服务：1）相对路径（./、../）与清单入口 302 重定向，下载内容与分段拼接逐字节一致；2）AES-128 四段（含非块对齐与整块对齐长度）解密一致，且被中途切断的分段确实被请求至少 3 次后重试成功；3）真实 H.264 加 AAC 的 TS 分段（本机 ffmpeg 生成，需设置 OPENTDM_HLS_FIXTURE，未设置则跳过）下载完成后转换，出现同目录 .mp4 且原 TS 保留。cargo test --workspace 全绿（app 94 加夹具 1，engine 47），clippy 无告警。此前票据里“没有应用层端到端测试，没有断线重试、相对路径或重定向的专门用例”的说法作废。仍未验证：多密钥轮换（KEY 在中途变化）、fMP4 来源、转换失败路径的应用层用例、真实站点、前端实机界面。
 
 V2-20 追加记录（2026-12-09）：应用层 `opentdm_app::bt::BtService` 已落地：预览（只列文件，磁力带 60 秒元数据超时）、登记（路径分量逐个拒绝而非改写，子目录独占创建，同键重试幂等，已存在目录不接管并回滚登记）、选文件下载、暂停、继续、完成后默认移出会话停止做种、两阶段删除（只清登记文件，未知文件保留并报告）、启动恢复。`TargetDirectory` 新增 `create_subdirectory`（Linux `mkdirat`，Windows `FILE_CREATE`）。回环测试：引擎 3 项、应用 BT 13 项（含多文件选择、重试幂等、删除保留未知文件）。`cargo test --workspace` 全绿（app 109、engine 49），clippy 无告警。观察：librqbit 会为未选中文件创建 0 字节占位文件，删除按登记的全部文件清理。
-未做与未验证：Tauri 命令、任务列表合并与前端文件选择界面；暂停后继续与重启后续传的专门测试；多 tracker、DHT、公网磁力；限速与额度共享；Windows 应用层未编译（本机缺 lib.exe，bundled SQLite 无法交叉检查），仅引擎层做过类型检查。
+
+V2-19／V2-20／V2-21 收尾与 Windows 全量验证（2026-12-09，Windows x64，rustc 1.100.1）：
+- **前端接 BT**：新增 `frontend/bt.js`、`frontend/bt-model.js` 与 `tests/bt.test.mjs`，更新 `frontend/bridge/contracts.js`、`frontend/bridge/desktop.js`、`frontend/index.html`、`frontend/downloads.js`、`frontend/styles.css`。BT 通过独立 5 个命令（`bt_choose_torrent`、`bt_preview`、`bt_add`、`bt_list`、`bt_control`）与 `bt:changed` 事件接入，不并入 `read_task_list`；活动 BT 任务期间按 1 秒周期轮询 `bt_list`，空闲或窗口隐藏自动停表。Node 前端测试 46 项全绿。
+- **BT 应用层余项测试**：新增 `pause_resume_and_stop_manage_live_session_state`（验证 `start` → `pause` → `start` 复用句柄与 `stop()` 停机暂停）与 `restart_recovers_to_paused_and_resumes_existing_pieces`（模拟重启重开库、`recover()` 置为暂停、全新会话 `start()` 校验已有磁盘分片并续传完成）。同步修复 Windows 下相对路径分隔符归一化（`service.rs` `collect` 与引擎／应用 BT 测试）以及 `files/tests.rs` 的 Windows-only 导入。
+- **HLS 余项测试**：新增 3 个应用层端到端用例：`rotating_aes_keys_and_plain_segment_decrypt_in_order`（多密钥轮换、显式 IV、序列号 IV 与 `METHOD=NONE` 切换）、`fmp4_with_init_map_downloads_in_order_without_ts_conversion`（fMP4 `#EXT-X-MAP` 与默认 `.mp4` 输出、不误触发 TS 转封装）、`corrupt_transport_stream_keeps_ts_and_marks_conversion_failed`（损坏 TS 转换失败后保留原 TS、标记 `Failed` 且不留 `.mp4`/`.partial`）。本机 FFmpeg 生成 H.264+AAC 夹具验证 `real_transport_stream_is_converted_after_completion` 与 `fixture_converts_once_and_never_overwrites` 均通过。
+- **Windows 全量验证**：`cargo test --workspace --locked` 全绿（`opentdm-app` 112 通过／4 忽略、`opentdm-engine` 49 通过、`opentdm-desktop` 2 通过），`cargo clippy --workspace --all-targets --locked -- -D warnings` 零告警；`src-tauri/src/native/windows.rs`（含 `torrent_file`）与 Windows DPAPI FTP 凭据代码均已编译验证。
+- **V2-21 ed2k 决策**：完成 Rust 生态许可证与工程成本核实，结论见 [ed2k 可行性评估](../design/ed2k-feasibility.md)，决定本期不实施 ed2k，不留占位代码。
+- **规格与票据补齐**：已在 [spec](../specs/rust-v2.md) 补齐 R16～R24 与 A20～A28，并生成 `docs/tasks/rust-v2/13..21` 全部 9 份票据文件。
+- **Windows 实机窗口核对**：在隔离数据目录启动 `target/debug/OpenTDM-V2.exe` 并核验完整窗口截图（150% DPI 物理 1672×1136），无 stderr 报错，成功初始化 SQLite WAL 与 WebView2，状态栏显示“就绪”；主工具栏（含 `BT 下载` 与 `HTTP / FTP / HLS / BT`）、常规列表空态及底部独立 `BT 下载` 区块布局对齐无遮挡。
+- **仍未验证项（如实记录）**：公网 BT 种子、多 tracker、DHT 发现与跨 NAT 传输未实测；BT 限速与 HTTP 全局额度共享未实现；FTPS TLS 握手未建自签服务端实测；真实公网 HLS 站点与非本机商用 FTP 服务端未实测；窗口内逐项交互点击（HTTP／FTP／HLS／BT 实时下载对话框与文件选择器操作）留待本机人工走查；Linux 端新增前端与测试本轮在 Windows 执行，未重新在 Linux 跑一遍。

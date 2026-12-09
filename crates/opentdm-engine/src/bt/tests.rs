@@ -170,7 +170,14 @@ async fn loopback_multi_file_selection_layout() {
             if entry.is_dir() {
                 walk(&entry, base, found);
             } else {
-                found.push(entry.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                let normalized = entry
+                    .strip_prefix(base)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                found.push(normalized);
             }
         }
     }

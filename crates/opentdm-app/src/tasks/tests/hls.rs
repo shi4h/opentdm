@@ -222,3 +222,143 @@ async fn real_transport_stream_is_converted_after_completion() {
     service.stop().await.unwrap();
     worker.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rotating_aes_keys_and_plain_segment_decrypt_in_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_store, mut service, directory) = setup(temp.path());
+    let client = service.client();
+    let key_a: [u8; 16] = *b"aaaaaaaaaaaaaaaa";
+    let key_b: [u8; 16] = *b"bbbbbbbbbbbbbbbb";
+    let explicit_iv: [u8; 16] = 0xaau128.to_be_bytes();
+    let media_sequence = 10u128;
+
+    let parts = [payload(1024, 1), payload(2048, 2), payload(3000, 3), payload(1500, 4)];
+    let mut files = HashMap::new();
+    files.insert("/key-a.bin".into(), key_a.to_vec());
+    files.insert("/key-b.bin".into(), key_b.to_vec());
+    files.insert(
+        "/seg0.ts".into(),
+        cbc::Encryptor::<aes::Aes128>::new(&key_a.into(), &explicit_iv.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(&parts[0]),
+    );
+    files.insert(
+        "/seg1.ts".into(),
+        cbc::Encryptor::<aes::Aes128>::new(&key_a.into(), &explicit_iv.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(&parts[1]),
+    );
+    let seq_iv = (media_sequence + 2).to_be_bytes();
+    files.insert(
+        "/seg2.ts".into(),
+        cbc::Encryptor::<aes::Aes128>::new(&key_b.into(), &seq_iv.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(&parts[2]),
+    );
+    files.insert("/seg3.ts".into(), parts[3].clone());
+
+    let manifest = concat!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:10\n",
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key-a.bin\",IV=0x000000000000000000000000000000aa\n",
+        "#EXTINF:4.0,\nseg0.ts\n",
+        "#EXTINF:4.0,\nseg1.ts\n",
+        "#EXT-X-KEY:METHOD=AES-128,URI=\"key-b.bin\"\n",
+        "#EXTINF:4.0,\nseg2.ts\n",
+        "#EXT-X-KEY:METHOD=NONE\n",
+        "#EXTINF:4.0,\nseg3.ts\n",
+        "#EXT-X-ENDLIST\n"
+    );
+    files.insert("/rotate.m3u8".into(), manifest.as_bytes().to_vec());
+
+    let (base, _faults, worker) = serve_hls(files, Faults::default()).await;
+    let done = run(&client, format!("{base}/rotate.m3u8"), &directory, "rotate").await;
+    assert_eq!(done.state, "completed", "{:?}", done.error);
+    let expected: Vec<u8> = parts.concat();
+    assert_eq!(fs::read(directory.join(&done.filename)).unwrap(), expected);
+    service.stop().await.unwrap();
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fmp4_with_init_map_downloads_in_order_without_ts_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_store, mut service, directory) = setup(temp.path());
+    let client = service.client();
+    let mut init = vec![0u8; 512];
+    init[4..8].copy_from_slice(b"ftyp");
+    let seg0 = payload(2048, 21);
+    let seg1 = payload(3072, 22);
+    let mut files = HashMap::new();
+    files.insert("/init.mp4".into(), init.clone());
+    files.insert("/seg0.m4s".into(), seg0.clone());
+    files.insert("/seg1.m4s".into(), seg1.clone());
+    let manifest = concat!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n",
+        "#EXT-X-MAP:URI=\"init.mp4\"\n",
+        "#EXTINF:4.0,\nseg0.m4s\n",
+        "#EXTINF:4.0,\nseg1.m4s\n",
+        "#EXT-X-ENDLIST\n"
+    );
+    files.insert("/clip.m3u8".into(), manifest.as_bytes().to_vec());
+
+    let (base, _faults, worker) = serve_hls(files, Faults::default()).await;
+    let id = client
+        .add(AddRequest {
+            submission: "fmp4".into(),
+            url: format!("{base}/clip.m3u8"),
+            directory: directory.clone(),
+            filename: None,
+            connections: Some(4),
+        })
+        .await
+        .unwrap()
+        .id;
+    let done = wait_task(&client, &id, |t| t.state == "completed" || t.error.is_some()).await;
+    assert_eq!(done.state, "completed", "{:?}", done.error);
+    assert_eq!(done.filename, "clip.mp4");
+    assert_eq!(done.conversion, None);
+    let expected: Vec<u8> = [init, seg0, seg1].concat();
+    assert_eq!(fs::read(directory.join("clip.mp4")).unwrap(), expected);
+    service.stop().await.unwrap();
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupt_transport_stream_keeps_ts_and_marks_conversion_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_store, mut service, directory) = setup(temp.path());
+    let client = service.client();
+    let mut seg0 = vec![0u8; 188 * 4];
+    let mut seg1 = vec![0u8; 188 * 4];
+    for index in 0..4 {
+        seg0[index * 188] = 0x47;
+        seg1[index * 188] = 0x47;
+    }
+    let mut files = HashMap::new();
+    files.insert("/seg0.ts".into(), seg0.clone());
+    files.insert("/seg1.ts".into(), seg1.clone());
+    files.insert(
+        "/bad.m3u8".into(),
+        playlist(&["seg0.ts", "seg1.ts"], None).into_bytes(),
+    );
+
+    let (base, _faults, worker) = serve_hls(files, Faults::default()).await;
+    let id = client
+        .add(AddRequest {
+            submission: "bad-ts".into(),
+            url: format!("{base}/bad.m3u8"),
+            directory: directory.clone(),
+            filename: Some("broken.ts".into()),
+            connections: Some(2),
+        })
+        .await
+        .unwrap()
+        .id;
+    let done = wait_task(&client, &id, |t| t.state == "completed" || t.error.is_some()).await;
+    assert_eq!(done.state, "completed", "{:?}", done.error);
+    let converted = wait_task(&client, &id, |t| t.conversion.is_some()).await;
+    assert_eq!(converted.conversion, Some(Conversion::Failed));
+    assert_eq!(fs::read(directory.join("broken.ts")).unwrap(), [seg0, seg1].concat());
+    assert!(!directory.join("broken.mp4").exists());
+    assert!(!directory.join(format!(".opentdm-{id}.mp4.partial")).exists());
+    service.stop().await.unwrap();
+    worker.abort();
+}

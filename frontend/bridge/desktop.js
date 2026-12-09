@@ -11,6 +11,12 @@ export const serviceCommands = Object.freeze({
   openTaskDetails: 'open_task_details', selectTaskDetails: 'select_task_details', readCurrentDetails: 'read_current_details',
 });
 
+// BT 命令与常规下载服务分开登记，避免把 BT 状态并入严格校验的 read_task_list。
+export const btCommands = Object.freeze({
+  btChooseTorrent: 'bt_choose_torrent', btPreview: 'bt_preview', btAdd: 'bt_add',
+  btList: 'bt_list', btControl: 'bt_control',
+});
+
 /** 只认可宿主固定错误码；任意字符串错误可能含敏感参数，统一保留结果未知。 */
 function bridgeFailure(error) {
   const messages = { NOT_READY: '下载与任务服务尚未接入。', WINDOW_ERROR: '窗口操作失败，请重试。', REVISION_LIMIT: '窗口版本超出安全范围，请重启应用。' };
@@ -63,9 +69,16 @@ export function createDesktopBridge(adapter) {
     readBootstrapStatus: () => invoke('read_bootstrap_status', undefined, contracts.bootstrapStatus, false),
     closeDetails: () => invoke('close_details', undefined, contracts.voidResult, false),
     requestAppClose: () => invoke('request_app_close', undefined, contracts.voidResult, false),
+    // BT 能力使用独立命令与契约校验；种子字节仅在后端暂存，页面不接触原始文件数据。
+    btChooseTorrent: () => invoke(btCommands.btChooseTorrent, undefined, contracts.btChooseTorrentResult, false),
+    btPreview: request => invoke(btCommands.btPreview, request, contracts.btPreviewResult),
+    btAdd: request => invoke(btCommands.btAdd, request, contracts.btAddResult),
+    btList: () => invoke(btCommands.btList, undefined, contracts.btListResult, false),
+    btControl: request => invoke(btCommands.btControl, request, contracts.btControlResult),
     // 事件只能订阅本窗口；页面没有发送任意应用事件的门面。
     onListSnapshot: (callback, onError) => listen('downloads:snapshot', contracts.listSnapshot, callback, onError),
     onListInvalidated: (callback, onError) => listen('downloads:changed', contracts.voidResult, callback, onError),
+    onBtChanged: (callback, onError) => listen('bt:changed', contracts.voidResult, callback, onError),
     onShutdownStarted: (callback, onError) => listen('downloads:shutdown', value => value === 'saveFailed' ? value : contracts.voidResult(value), callback, onError),
     onDetailSelection: (callback, onError) => listen('details:selected', contracts.selection, callback, onError),
     onDetailsClosing: (callback, onError) => listen('details:closing', contracts.voidResult, callback, onError),

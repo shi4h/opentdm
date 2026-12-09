@@ -10,6 +10,7 @@ import { installConnectionsDialog } from './connections.js';
 import { installAddForm } from './add-form.js';
 import { createControlSelection } from './control-model.js';
 import { installBatchControls } from './batch-controls.js';
+import { installBtPanel } from './bt.js';
 
 const feedback = document.querySelector('#feedback');
 const rows = new Map();
@@ -217,7 +218,7 @@ function renderRows() {
   const empty = document.querySelector('.empty-state');
   setProperty(empty, 'hidden', visible > 0);
   setText(empty.querySelector('h2'), !available ? '下载功能尚未接入' : snapshot.tasks.length ? '此分类暂无任务' : '还没有下载任务');
-  setText(empty.querySelector('p'), !available ? serviceMessage : snapshot.tasks.length ? '可以切换分类查看其他任务，或添加新的下载链接。' : '添加 HTTP 或 HTTPS 链接，开始下载文件。');
+  setText(empty.querySelector('p'), !available ? serviceMessage : snapshot.tasks.length ? '可以切换分类查看其他任务，或添加新的下载链接。' : '添加 HTTP、HTTPS、FTP 或 HLS（m3u8）链接，开始下载文件。');
   // 状态变化可能隐藏焦点所在行；将焦点退回当前分类，不让焦点落到不可见元素。
   const focusedRow = document.activeElement?.closest('tr');
   if (focusedRow?.hidden) document.querySelector('[data-filter][aria-current]').focus({ preventScroll: true });
@@ -236,6 +237,7 @@ function render() {
   setText(document.querySelector('#total-speed'), `总速度 ${bytes(summary.speed)}/s`);
   setText(document.querySelector('#status'), shutdownPhase === 'saveFailed' ? '保存未完成' : snapshot.closing ? available ? '正在停止并保存…' : '正在关闭…' : !available ? '服务尚未接入' : snapshot.storageError ? '保存失败，等待重试' : '就绪');
   for (const id of ['add', 'empty-add', 'hf-credentials']) setProperty(document.querySelector(`#${id}`), 'disabled', !available || snapshot.closing || Boolean(snapshot.storageError));
+  btPanel.sync();
   if (snapshot.storageError) showFeedback(`任务保存失败：${snapshot.storageError}。请检查磁盘后重试关闭保存。`);
 }
 
@@ -278,8 +280,20 @@ function disposeMain() {
   disposed = true;
   lifecycle.dispose();
   listRefresh.dispose();
+  btPanel.dispose();
   document.removeEventListener('visibilitychange', updateVisibility);
 }
+const btPanel = installBtPanel({
+  btChooseTorrent: desktop.btChooseTorrent,
+  btPreview: desktop.btPreview,
+  btAdd: desktop.btAdd,
+  btList: desktop.btList,
+  btControl: desktop.btControl,
+  onBtChanged: desktop.onBtChanged,
+  chooseDirectory: desktop.chooseDownloadDirectory,
+  defaultDirectory: () => snapshot.defaultDirectory,
+  isClosing: () => snapshot.closing || !available,
+});
 const lifecycle = createWindowLifecycle({
   subscriptions: [
     desktop.onShutdownStarted(reason => {
@@ -302,6 +316,7 @@ const lifecycle = createWindowLifecycle({
     render();
     updateVisibility();
     await refresh();
+    btPanel.refresh();
   },
   onError: () => showFeedback('桌面监听建立失败，请关闭后重新打开应用。'),
 });

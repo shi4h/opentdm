@@ -461,7 +461,12 @@ fn collect(base: &Path, dir: &Path, kept: &mut Vec<String>) {
         if is_dir {
             collect(base, &path, kept);
         } else if let Ok(relative) = path.strip_prefix(base) {
-            kept.push(relative.to_string_lossy().into_owned());
+            let normalized = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            kept.push(normalized);
         }
     }
     kept.sort();

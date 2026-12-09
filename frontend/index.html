@@ -18,7 +18,9 @@
     <button id="details" disabled>查看详情</button>
     <button id="configure-connections" disabled aria-haspopup="dialog">并发设置</button>
     <button id="locate" disabled title="选择当前分类中的已完成任务后定位文件">打开所在目录</button>
-    <span class="toolbar-note">HTTP 下载</span>
+    <span class="separator" aria-hidden="true"></span>
+    <button id="toolbar-bt-add" aria-haspopup="dialog" title="通过磁力链接或 .torrent 文件新建 BT 下载">BT 下载</button>
+    <span class="toolbar-note">HTTP / FTP / HLS / BT</span>
   </header>
   <div class="workspace">
     <nav class="sidebar" aria-label="任务状态">
@@ -41,13 +43,30 @@
         <div class="empty-state">
           <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M24 7v24m-8-8 8 8 8-8M9 30v10h30V30"/></svg>
           <h2>还没有下载任务</h2>
-          <p>添加 HTTP 或 HTTPS 链接，文件将保存到你选择的目录。</p>
+          <p>添加 HTTP、HTTPS、FTP 或 HLS（m3u8）链接，文件将保存到你选择的目录。</p>
           <button class="subtle" id="empty-add">新增下载</button>
         </div>
       </div>
       <p id="task-notice" class="feedback success" role="status" aria-live="polite"></p>
       <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
       <div id="control-feedback" class="control-feedback" hidden><span id="control-status" role="status" aria-live="polite"></span><button id="control-results-open" disabled aria-haspopup="dialog">操作结果</button></div>
+      <section id="bt-section" class="bt-section" aria-labelledby="bt-heading">
+        <div class="bt-heading">
+          <div class="bt-heading-left">
+            <h2 id="bt-heading">BT 下载</h2>
+            <span id="bt-count" class="bt-count">0 个任务</span>
+          </div>
+          <button id="bt-add-open" type="button" aria-haspopup="dialog">新增 BT</button>
+        </div>
+        <p id="bt-feedback" class="feedback success" role="status" aria-live="polite"></p>
+        <p id="bt-empty" class="bt-empty section-note">暂无 BT 任务。可添加磁力链接或选择本地 .torrent 文件并勾选需要下载的文件。</p>
+        <div class="bt-table-wrap" hidden>
+          <table class="bt-table" aria-label="BT 任务列表">
+            <thead><tr><th class="bt-name-col">名称</th><th>状态</th><th>文件</th><th>大小</th><th>进度</th><th>做种</th><th>操作</th></tr></thead>
+            <tbody id="bt-tasks"></tbody>
+          </table>
+        </div>
+      </section>
     </main>
   </div>
   <footer class="statusbar"><span id="total-count">任务 0</span><span id="active-count" title="包含排队、传输和完成处理中的任务">下载中 0</span><span id="total-speed">总速度 0 B/s</span><button hidden id="retry-close">重试保存退出</button><span class="status-end" id="status">正在连接桌面服务…</span></footer>
@@ -63,6 +82,11 @@
     <p id="remove-consequence" class="section-note"></p>
     <p id="remove-targets" class="section-note removal-targets"></p>
     <div class="form-actions"><button id="remove-cancel">取消</button><button id="remove-confirm">删除任务，保留文件</button></div>
+  </dialog>
+  <dialog id="bt-remove-dialog" aria-labelledby="bt-remove-summary" aria-describedby="bt-remove-consequence">
+    <h2 id="bt-remove-summary"></h2>
+    <p id="bt-remove-consequence" class="section-note"></p>
+    <div class="form-actions"><button id="bt-remove-cancel" type="button">取消</button><button id="bt-remove-confirm" type="button">确认删除</button></div>
   </dialog>
   <template id="add-template"><dialog id="add-dialog" aria-labelledby="add-title">
     <form id="add-form" novalidate>
@@ -120,6 +144,43 @@
       <p id="hf-notice" class="section-note" role="status" aria-live="polite"></p>
       <p class="section-note">清除凭据不会删除任务或文件。失败任务请在修改设置后手动重试。</p>
       <div class="form-actions"><button id="hf-clear" type="button" disabled>清除凭据</button><button id="hf-close" type="button">关闭</button><button id="hf-save" type="submit" class="primary">保存 Token</button></div>
+    </form>
+  </dialog></template>
+  <template id="bt-template"><dialog id="bt-dialog" aria-labelledby="bt-dialog-title">
+    <form id="bt-form" novalidate>
+      <h2 id="bt-dialog-title">新增 BT 下载</h2>
+      <p class="section-note">每个 BT 任务在保存目录下独占一个子目录，同名内容已存在时不会覆盖。完成后默认停止做种。</p>
+      <p id="bt-error" class="form-error" role="alert"></p>
+      <label for="bt-magnet">磁力链接</label>
+      <div class="directory-input">
+        <input id="bt-magnet" type="text" placeholder="magnet:?xt=urn:btih:..." autocomplete="off" spellcheck="false">
+        <button id="bt-preview-magnet" type="button">解析磁力</button>
+      </div>
+      <div class="bt-source-row">
+        <button id="bt-choose-torrent" type="button">选择 .torrent 文件…</button>
+        <span class="section-note">最大 10 MB，仅由后端暂存解析</span>
+      </div>
+      <section id="bt-preview-panel" class="bt-preview-panel" hidden aria-label="种子文件选择">
+        <div class="bt-preview-meta">
+          <strong id="bt-preview-name"></strong>
+          <span id="bt-preview-hash" class="section-note"></span>
+        </div>
+        <div class="bt-preview-bar">
+          <label class="bt-select-all-label"><input id="bt-select-all" type="checkbox">全选</label>
+          <span id="bt-preview-summary" class="section-note"></span>
+        </div>
+        <ul id="bt-file-list" class="bt-file-list"></ul>
+      </section>
+      <label for="bt-directory">保存目录</label>
+      <div class="directory-input">
+        <input id="bt-directory" type="text" required spellcheck="false">
+        <button id="bt-choose-directory" type="button">选择目录…</button>
+      </div>
+      <p id="bt-status" class="section-note" role="status" aria-live="polite"></p>
+      <div class="form-actions">
+        <button id="bt-cancel" type="button">取消</button>
+        <button id="bt-submit" type="submit" class="primary" disabled>开始 BT 下载</button>
+      </div>
     </form>
   </dialog></template>
 </body>

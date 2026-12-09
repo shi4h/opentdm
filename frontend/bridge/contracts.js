@@ -140,3 +140,74 @@ export function bootstrapStatus(value) { record(value); boolean(value.downloadsR
 export function voidResult(value) { if (value !== null && value !== undefined) throw new BridgeError(); }
 /** 目录取消保留空字符串，不将异常归一化为用户取消。 */
 export function stringResult(value) { return text(value); }
+
+/** 校验 BT 种子或磁力的文件清单预览，防止异常大数或缺失路径进入界面。 */
+function btPreview(value) {
+  const preview = { ...record(value) };
+  text(preview.name); text(preview.infoHash);
+  preview.total = safeInteger(preview.total);
+  if (!Array.isArray(preview.files)) throw new BridgeError();
+  preview.files = preview.files.map(item => {
+    const file = { ...record(item) };
+    text(file.path);
+    return { index: safeInteger(file.index), path: file.path, size: safeInteger(file.size) };
+  });
+  return preview;
+}
+
+/** 选种子结果区分取消、业务错误与有效预览；成功时必须携带预览清单。 */
+export function btChooseTorrentResult(value) {
+  const result = { ...record(value) };
+  boolean(result.cancelled); text(result.error);
+  if (result.cancelled || result.error) return { cancelled: result.cancelled, error: result.error, preview: null };
+  return { cancelled: false, error: '', preview: btPreview(result.preview) };
+}
+
+/** 预览结果成功必须附带文件清单，失败只传递固定中文文案。 */
+export function btPreviewResult(value) {
+  const result = { ...record(value) };
+  text(result.error);
+  if (result.error) return { error: result.error, preview: null };
+  return { error: '', preview: btPreview(result.preview) };
+}
+
+/** BT 登记回执要求成功必有任务 ID、失败必无任务 ID；started 缺省视为未启动。 */
+export function btAddResult(value) {
+  const result = { ...record(value) };
+  text(result.id); text(result.error);
+  if ((!result.error && !result.id) || (result.error && result.id)) throw new BridgeError();
+  const started = result.started === undefined ? false : boolean(result.started);
+  return { id: result.id, error: result.error, started };
+}
+
+/** BT 任务行与常规 HTTP 任务独立校验，不污染 taskView 既有状态枚举。 */
+function btRow(value) {
+  const row = { ...record(value) };
+  for (const key of ['id', 'state', 'name', 'infoHash', 'error']) text(row[key]);
+  if (!row.id || !['paused', 'downloading', 'completed', 'failed', 'removing'].includes(row.state)) throw new BridgeError();
+  boolean(row.seed);
+  return {
+    ...row,
+    total: safeInteger(row.total),
+    saved: safeInteger(row.saved),
+    files: safeInteger(row.files),
+    selectedFiles: safeInteger(row.selectedFiles),
+  };
+}
+
+/** BT 任务列表保证任务 ID 唯一，全部数值通过安全整数校验。 */
+export function btListResult(value) {
+  record(value);
+  if (!Array.isArray(value.rows)) throw new BridgeError();
+  const rows = value.rows.map(btRow);
+  if (new Set(rows.map(row => row.id)).size !== rows.length) throw new BridgeError();
+  return { rows };
+}
+
+/** BT 控制回执返回固定错误文案及删除保留的未知文件数量。 */
+export function btControlResult(value) {
+  const result = { ...record(value) };
+  text(result.error);
+  const kept = result.kept === undefined ? 0 : safeInteger(result.kept);
+  return { error: result.error, kept };
+}

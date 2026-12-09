@@ -148,6 +148,36 @@ CLI、跨平台、安装器、自动更新、媒体解析、整仓库下载、�
 | A18 | 退出取消保持传输，确认后等 I/O 与保存，失败留窗口及锁，可重试 | R14 | V2-09、V2-10、V2-11 |
 | A19 | ZIP 在隔离目录启动，版本／许可证／说明齐备；短时组合回归和资源记录可追溯 | R15 | V2-12 |
 
+## 3.1 扩展阶段需求与验收（ADR 0009、0010）
+
+在 V2-01～V2-12 保持原范围与交付记录不变的基础上，依据 [ADR 0009](../adr/0009-multi-protocol-scope-and-stability-gates.md) 与 [ADR 0010](../adr/0010-windows-and-linux-platform-support.md) 扩展跨平台（Linux x86_64）与多协议能力；按用户 2026-12-09 注记，长时间耐久与大体量文件验证不列为交付门槛，转由本地实际使用观察反馈。
+
+### 扩展需求（R16～R24）
+
+- **R16（跨平台工具链与原生层拆分）**：去除 `rust-toolchain.toml` 的固定 Windows 主机三元组；`src-tauri` 原生能力按平台拆分为 Windows／Linux 实现，差异如实记录。
+- **R17（双平台文件层契约）**：文件层拆为 `platform/windows.rs` 与 `platform/unix.rs`，Unix 仅接受受支持本地文件系统白名单（ext4、btrfs、xfs、ntfs3），拒绝 tmpfs 与网络盘，与 Windows 共用不覆盖发布、不跟随链接、身份校验与限定清理契约。
+- **R18（Linux 凭据、数据目录与便携包）**：Linux 凭据走 Secret Service（不可用时报错不落明文），默认使用 XDG 数据目录且两平台均支持程序旁 `data-v2` 便携模式；提供可复现 Linux `tar.gz` 打包脚本与使用说明。
+- **R19（来源与传输抽象）**：引擎层抽出协议无关的 `RangedPlan`／`RangeStream` 接口，HTTP 迁移至该接口且行为不变，不引入无调用方的推测性抽象。
+- **R20（动态拆分、工作窃取与失败预算）**：账本上限保持 32 区间，初始布局最多 16 区间；空闲工作者可按速度比例安全拆分慢区间并在单写入者与数据库事务中提交；单区间重试预算耗尽且同伴区间仍在进展时允许重领一次新预算；提供可复现本机回环吞吐基准。
+- **R21（FTP／FTPS）**：支持 `ftp://`、`ftpes://`、`ftps://` 多区间 `REST+RETR` 续传与工作窃取，接入共享连接配额；URL 账号口令不入库，按任务加密保存并在日志与界面脱敏，删除任务同步清理凭据。
+- **R22（HLS 点播与转封装）**：支持点播 `.m3u8`/`.m3u`（主清单选最高带宽、相对路径、重定向、AES-128 解密与多密钥轮换、fMP4 初始化段），拒绝直播与不支持加密形态；MPEG-TS 发布完成后使用纯 Rust `hls-transmux` 尽力而为生成同目录 `.mp4` 且保留原 TS，失败不留残余文件。
+- **R23（BT 下载）**：独立 `BtService` 与 SQLite schema v3 专属表（不破坏 ADR 0006 单工作文件账本）；支持 `.torrent` 与磁力预览、多文件勾选、独占子目录防覆盖、完成后默认停止做种、两阶段限定删除（未知文件保留并报告）、重启恢复暂停与校验续传；桌面层与前端通过独立命令和区块接入。
+- **R24（ed2k 可行性核实）**：动工前核实 Rust 生态许可证、自研成本与网络现状并给出明确书面结论，不在无结论或决定不实施时遗留占位入口。
+
+### 扩展验收映射（A20～A28）
+
+| 编号 | 可验证的通过条件 | 需求 | 责任 ticket |
+| --- | --- | --- | --- |
+| A20 | Linux 工具链可编译核心 crate，`src-tauri` 原生层按平台拆分且不破坏 Windows 编译 | R16 | [V2-13](../tasks/rust-v2/13-linux-toolchain.md) |
+| A21 | Windows／Linux 共用文件行为契约通过；Unix 拒绝 tmpfs 及不支持文件系统 | R17 | [V2-14](../tasks/rust-v2/14-platform-file-layer.md) |
+| A22 | Linux Secret Service 凭据、XDG／便携目录与 `tar.gz` 打包及隔离启动通过 | R18 | [V2-15](../tasks/rust-v2/15-linux-credentials-and-package.md) |
+| A23 | HTTP 迁入 `RangedPlan`／`RangeStream` 后既有测试全绿无回归 | R19 | [V2-16](../tasks/rust-v2/16-source-and-transfer-abstraction.md) |
+| A24 | 拆分写入单测、端到端账本一致性、新预算重领测试通过，并产出回环吞吐基准报告 | R20 | [V2-17](../tasks/rust-v2/17-work-stealing-and-benchmark.md) |
+| A25 | 本机 FTP 服务端覆盖并行重组、续传、共享配额、口令脱敏与删除清凭据（FTPS 握手等限制如实记录） | R21 | [V2-18](../tasks/rust-v2/18-ftp-protocol.md) |
+| A26 | 本机 HLS 服务端覆盖重定向、AES-128 重试、多密钥轮换、fMP4、TS 转封装成功与失败保留原文件 | R22 | [V2-19](../tasks/rust-v2/19-hls-vod-and-transmux.md) |
+| A27 | BT 预览、选文件、幂等、暂停／继续、重启续传、删除保留未知文件、前端契约与实机界面通过（公网／DHT 未测如实记录） | R23 | [V2-20](../tasks/rust-v2/20-bt-protocol.md) |
+| A28 | 完成 ed2k 生态与成本核实并落档决策，不遗留误导性占位代码 | R24 | [V2-21](../tasks/rust-v2/21-ed2k-feasibility.md) |
+
 ## 4. 共用实施约束
 
 新增或修改方法按仓库规范补充有业务含义的中文注释，超过五个参数封装对象；关键状态、持久化、权限、异常及兼容逻辑说明原因与边界。所有产物放根工程，`V1/` 只读；对照运行使用独立临时副本。无需为常规实现逐项审批，真正扩大产品／样式／兼容范围时再讨论，真实数据迁移或发布仍按具体授权执行。
