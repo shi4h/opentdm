@@ -63,12 +63,26 @@ def notices(files):
         for path in texts:
             files[prefix + path.relative_to(package).as_posix()] = path.read_bytes()
         if not texts:
-            fallback = {"alloc-stdlib": "alloc-stdlib-BSD.txt", "selectors": "selectors-MPL.txt"}.get(name)
+            # 部分 crate 发布时省略了仓库根目录的许可文件，按锁定源码的原文补齐。
+            supplements = {
+                "alloc-stdlib": ["alloc-stdlib-BSD.txt"],
+                "assert_cfg": ["assert_cfg-Zlib.txt"],
+                "governor": ["governor-MIT.txt"],
+                "lazy-regex-proc_macros": ["lazy-regex-MIT.txt"],
+                "selectors": ["selectors-MPL.txt"],
+                "suppaftp": ["Apache-2.0.txt", "suppaftp-MIT.txt"],
+            }.get(name)
             if name in {"webview2-com", "webview2-com-sys", "webview2-com-macros"}:
-                fallback = "webview2-rs-MIT.txt"
-            if not fallback:
+                supplements = ["webview2-rs-MIT.txt"]
+            # rqbit 工作区的这些组件共用上游版权声明与 Apache 2.0 许可。
+            if name in {"librqbit", "librqbit-bencode", "librqbit-buffers", "librqbit-clone-to-owned",
+                        "librqbit-core", "librqbit-dht", "librqbit-lsd", "librqbit-peer-protocol",
+                        "librqbit-sha1-wrapper", "librqbit-tracker-comms", "librqbit-upnp"}:
+                supplements = ["rqbit-Apache.txt", "Apache-2.0.txt"]
+            if not supplements:
                 raise ValueError(f"缺少原始许可证 {name}-{version}")
-            files[prefix + fallback] = (EXTRA / fallback).read_bytes()
+            for filename in supplements:
+                files[prefix + filename] = (EXTRA / filename).read_bytes()
         component = {"name": name, "version": version, "license": meta.get("license", meta.get("license-file")),
                      "sha256": checksums[name, version], "source": f"https://static.crates.io/crates/{name}/{name}-{version}.crate"}
         components.append(component)

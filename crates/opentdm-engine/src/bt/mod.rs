@@ -146,15 +146,14 @@ impl Client {
         }
     }
 
+    /// 暂停指定任务并返回引擎回执。重复暂停保持幂等，以便保存进度后移出会话。
     pub async fn pause(&self, torrent: &Torrent) -> Result<(), String> {
+        // 初始校验被暂停后可能一直停留在 Initializing，等待初始化完成会卡住删除和退出。
+        // librqbit 同步标记暂停，后续 forget 通过存储层取走并同步已登记的文件句柄。
         if !torrent.0.is_paused() {
             self.0.pause(&torrent.0).await.map_err(|e| e.to_string())?;
         }
-        torrent
-            .0
-            .wait_until_initialized()
-            .await
-            .map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub async fn resume(&self, torrent: &Torrent) -> Result<(), String> {

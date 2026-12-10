@@ -1,5 +1,8 @@
 //! Tracker payload and task facts commit together. The Unix wrapping key lives in Secret Service.
-use super::{space, Error, Result};
+// Unix 密钥环显式映射凭据错误，Windows 的 DPAPI 封装已完成映射。
+#[cfg(unix)]
+use super::Error;
+use super::{space, Result};
 use rusqlite::Connection;
 
 #[cfg(unix)]
