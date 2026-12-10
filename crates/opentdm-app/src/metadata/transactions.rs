@@ -30,16 +30,27 @@ pub(super) fn accept_in(transaction: &Connection, input: Submission) -> Result<A
     if used {
         return Err(Error::IdentityConflict);
     }
-    let count: u32 = transaction.query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))?;
-    if count >= MAX_TASKS {
-        return Err(Error::Capacity);
-    }
+    require_capacity(transaction)?;
     transaction.execute("INSERT INTO tasks(id,source_identity,source_locator,target_path,connections,state) VALUES(?1,?2,?3,?4,?5,'paused')", params![input.task_id,input.source_identity,input.source_locator,input.target_path,input.connections])?;
     transaction.execute(
         "INSERT INTO submissions(key,fingerprint,task_id) VALUES(?1,?2,?3)",
         params![input.key, input.fingerprint, input.task_id],
     )?;
     Ok(Acceptance::Accepted(input.task_id))
+}
+
+/// 同一写事务内统计全部在册任务，清理完成后才释放名额。
+pub(super) fn require_capacity(transaction: &Connection) -> Result<()> {
+    let count: i64 = transaction.query_row(
+        "SELECT (SELECT count(*) FROM tasks) + (SELECT count(*) FROM bt_tasks)",
+        [],
+        |row| row.get(0),
+    )?;
+    if count >= i64::from(MAX_TASKS) {
+        Err(Error::Capacity)
+    } else {
+        Ok(())
+    }
 }
 
 /// 新运行计划只允许从无已有区间的暂停记录建立；恢复和完整重下由 V2-07 明确裁决。

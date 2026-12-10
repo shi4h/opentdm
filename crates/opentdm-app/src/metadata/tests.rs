@@ -16,7 +16,7 @@ fn store() -> (TempDir, MetadataStore) {
 }
 
 /// 合成来源仅作为数据库字段，不发起网络请求；身份固定便于重试核对。
-fn submission(id: &str) -> Submission {
+pub(super) fn submission(id: &str) -> Submission {
     Submission {
         key: format!("key_{id}"),
         fingerprint: [7; 32],
@@ -863,6 +863,18 @@ fn process_termination_preserves_transaction_atomicity() {
     }
 }
 
+// 用旧格式原生 SQL 制造升级输入，当前接收事务只运行于升级后的库。
+fn legacy_submission(connection: &Connection, id: &str) {
+    let input = submission(id);
+    connection.execute("INSERT INTO tasks(id,source_identity,source_locator,target_path,connections,state) VALUES(?1,?2,?3,?4,?5,'paused')", rusqlite::params![id,input.source_identity,input.source_locator,input.target_path,input.connections]).unwrap();
+    connection
+        .execute(
+            "INSERT INTO submissions VALUES(?1,?2,?3)",
+            rusqlite::params![input.key, input.fingerprint, id],
+        )
+        .unwrap();
+}
+
 /// 已知 schema 1 升级前创建一致备份，所有任务、前缀、回执和数据空间身份均保持原值。
 #[test]
 fn schema_one_upgrade_preserves_existing_v2_data_and_backup() {
@@ -870,9 +882,9 @@ fn schema_one_upgrade_preserves_existing_v2_data_and_backup() {
     let root = temporary.path().join("data-v2");
     fs::create_dir(&root).unwrap();
     let path = root.join("metadata.sqlite3");
-    let mut old = Connection::open(&path).unwrap();
+    let old = Connection::open(&path).unwrap();
     old.execute_batch(database::SCHEMA).unwrap();
-    transactions::accept(&mut old, submission("retained")).unwrap();
+    legacy_submission(&old, "retained");
     old.execute_batch("UPDATE tasks SET generation=1,total_bytes=8,work_identity='legacy-object' WHERE id='retained'; INSERT INTO ranges VALUES('retained',0,1,0,8,3);").unwrap();
     old.execute(
         "INSERT INTO deletion_receipts VALUES('gone',zeroblob(32),'deleted-id')",
@@ -965,7 +977,7 @@ fn schema_upgrade_write_failure_rolls_back_without_reset() {
     let path = root.join("metadata.sqlite3");
     let mut old = Connection::open(&path).unwrap();
     old.execute_batch(database::SCHEMA).unwrap();
-    transactions::accept(&mut old, submission("retained")).unwrap();
+    legacy_submission(&old, "retained");
     let before = fs::read(&path).unwrap();
     old.execute_batch("PRAGMA query_only=ON").unwrap();
     assert!(database::upgrade_v1(&mut old, &root).is_err());
@@ -998,10 +1010,10 @@ fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
     let root = temporary.path().join("data-v2");
     fs::create_dir(&root).unwrap();
     let path = root.join("metadata.sqlite3");
-    let mut old = Connection::open(&path).unwrap();
+    let old = Connection::open(&path).unwrap();
     old.execute_batch(database::SCHEMA).unwrap();
     old.execute_batch(database::UPGRADE_V2).unwrap();
-    transactions::accept(&mut old, submission("kept")).unwrap();
+    legacy_submission(&old, "kept");
     drop(old);
     let store = MetadataStore::open(root.clone()).unwrap();
     assert_eq!(store.info().schema_version, 4);

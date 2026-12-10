@@ -138,11 +138,7 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
     if conflict {
         return Err(Error::TargetConflict);
     }
-    let count: i64 =
-        transaction.query_row("SELECT count(*) FROM bt_tasks", [], |row| row.get(0))?;
-    if count >= 10_000 {
-        return Err(Error::Capacity);
-    }
+    super::transactions::require_capacity(&transaction)?;
     transaction.execute(
         "INSERT INTO bt_tasks(id,source_identity,info_hash,magnet,torrent,directory_path,directory_record,folder_name,target_key,state,total_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'paused',?10)",
         params![
@@ -381,6 +377,115 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let store = MetadataStore::open(root).unwrap();
         (temp, store)
+    }
+
+    #[test]
+    fn mixed_tasks_compete_for_last_slot_and_preserve_overfull_database() {
+        use crate::metadata::tests::submission;
+        let (temp, store) = open();
+        let client = store.client();
+        client
+            .bt_register(registration("held", "held", 1, 'a'))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        client.enqueue(|db, _| {
+            db.execute_batch("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<9998) INSERT INTO tasks(id,source_identity,source_locator,target_path,connections,state) SELECT 't'||i,zeroblob(32),'x','y',1,'completed' FROM seq")?;
+            Ok(())
+        }).unwrap().blocking_wait().unwrap();
+        let bt = || {
+            client
+                .bt_register(registration("contender", "contender", 2, 'b'))
+                .unwrap()
+                .blocking_wait()
+        };
+        let ordinary = || {
+            client
+                .accept(submission("ordinary"))
+                .unwrap()
+                .blocking_wait()
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let task = scope.spawn(bt);
+            (ordinary(), task.join().unwrap())
+        });
+        assert!(matches!(
+            (one, two),
+            (Ok(_), Err(Error::Capacity)) | (Err(Error::Capacity), Ok(_))
+        ));
+        assert_eq!(
+            client
+                .bt_register(registration("held", "held", 1, 'a'))
+                .unwrap()
+                .blocking_wait()
+                .unwrap()
+                .0,
+            BtAcceptance::Existing("held".into())
+        );
+        let generation = client
+            .bt_begin_delete("held".into())
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        assert_eq!(
+            client.accept(submission("extra")).unwrap().blocking_wait(),
+            Err(Error::Capacity)
+        );
+        // 模拟旧版已按两表分别计数的超限库，再从磁盘重新打开。
+        client.enqueue(|db, _| {
+            db.execute("INSERT INTO tasks(id,source_identity,source_locator,target_path,connections,state) VALUES('legacy',zeroblob(32),'x','y',1,'paused')", [])?;
+            Ok(())
+        }).unwrap().blocking_wait().unwrap();
+        store.close().unwrap();
+        let reopened = MetadataStore::open(temp.path().join("data-v2")).unwrap();
+        let client = reopened.client();
+        assert_eq!(
+            client
+                .bt_row("held".into())
+                .unwrap()
+                .blocking_wait()
+                .unwrap()
+                .state,
+            "removing"
+        );
+        assert_eq!(
+            client
+                .bt_register(registration("extra", "extra", 3, 'c'))
+                .unwrap()
+                .blocking_wait()
+                .err(),
+            Some(Error::Capacity)
+        );
+        client
+            .bt_finish_delete("held".into(), generation)
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        assert_eq!(
+            client.accept(submission("extra")).unwrap().blocking_wait(),
+            Err(Error::Capacity)
+        );
+        assert_eq!(
+            client
+                .bt_register(registration("held", "held", 1, 'a'))
+                .unwrap()
+                .blocking_wait()
+                .err(),
+            Some(Error::InvalidState)
+        );
+        client
+            .enqueue(|db, _| {
+                db.execute("DELETE FROM tasks WHERE id='legacy'", [])?;
+                Ok(())
+            })
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        client
+            .accept(submission("extra"))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
     }
 
     #[test]
