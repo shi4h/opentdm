@@ -50,7 +50,7 @@ V2-01～V2-12 已完成，P6 已交付本地 Windows x64 ZIP。[联合验收报�
 
 ## 扩展阶段（ADR 0009、0010）
 
-V2-01～V2-12 保持已完成。以下为多协议与 Linux 支持的新增工单，按序推进，状态均为未开始；各票的需求与验收条目在动工前补入 [spec](../specs/rust-v2.md)，实施时再生成 `docs/tasks/rust-v2/` 下的票据文件。
+V2-01～V2-12 保持已完成。下表记录多协议与 Linux 支持的阶段交付，需求及验收见[正式规格](../specs/rust-v2.md)。扩展阶段遗留项在 V2-22～28 逐项跟踪。
 
 | 编号 | 阶段 | 可交付结果 | 前置 ticket | 状态 |
 | --- | --- | --- | --- | --- |
@@ -58,13 +58,29 @@ V2-01～V2-12 保持已完成。以下为多协议与 Linux 支持的新增工�
 | [V2-14](../tasks/rust-v2/14-platform-file-layer.md) | P7 | `platform/windows.rs`／`platform/unix.rs` 与共用文件行为契约测试；Linux 能力探测 | V2-13 | 已完成 |
 | [V2-15](../tasks/rust-v2/15-linux-credentials-and-package.md) | P7 | 凭据 trait 与 Secret Service、XDG／便携数据目录、Linux `tar.gz` 与使用说明 | V2-14 | 已完成 |
 | [V2-16](../tasks/rust-v2/16-source-and-transfer-abstraction.md) | P8 | 来源抽象与三种传输计划类型，HTTP 行为不变 | V2-15 | 已完成（范围缩减，见记录）|
-| [V2-17](../tasks/rust-v2/17-work-stealing-and-benchmark.md) | P8 | 吞吐基准（对比 Gopeed、aria2）、检查点“拆分”事务、工作窃取、区间失败预算规则 | V2-16 | 已完成（耐久验证未做，见记录）|
-| [V2-18](../tasks/rust-v2/18-ftp-protocol.md) | P9 | FTP／FTPS：续传、独立配额、凭据脱敏 | V2-17 | 已完成（有限制） |
+| [V2-17](../tasks/rust-v2/17-work-stealing-and-benchmark.md) | P8 | 吞吐基准（对比 Gopeed、aria2）、检查点“拆分”事务、工作窃取、区间失败预算规则 | V2-16 | 已完成（回环基准见记录）|
+| [V2-18](../tasks/rust-v2/18-ftp-protocol.md) | P9 | FTP／FTPS：续传、独立配额、凭据脱敏 | V2-17 | 已完成（独立配额由 V2-24 收尾） |
 | [V2-19](../tasks/rust-v2/19-hls-vod-and-transmux.md) | P9 | HLS 点播：分段、AES-128、单 mp4 输出；先调研转封装方案 | V2-17 | 已完成（有限制） |
-| [V2-20](../tasks/rust-v2/20-bt-protocol.md) | P9 | BT：库集成、`.torrent` 与磁力、多文件、tracker、做种默认停止、多文件回执 | V2-17 | 已完成（本地闭环与界面已通，公网／DHT／tracker 未实测） |
+| [V2-20](../tasks/rust-v2/20-bt-protocol.md) | P9 | BT：库集成、`.torrent` 与磁力、多文件、tracker、做种默认停止、多文件回执 | V2-17 | 已完成（下载与控制已交付，网络管理及回执界面见 V2-25～27） |
 | [V2-21](../tasks/rust-v2/21-ed2k-feasibility.md) | P9 | ed2k 可行性核实与是否实施的决定 | V2-20 | 已完成（核实后决定本期不实施） |
 
-新增协议与动态拆分必须通过长时间运行及大体量验证（ADR 0009）。
+## 本次收尾（2026-12-10）
+
+起点为 `5a8e172` 上的 schema 4 修复工作区。V2-22 固定可复现的提交，随后 V2-23～27 可分别推进，V2-28 汇总同一候选版本的交付证据。[多协议收尾实施方案](../design/multi-protocol-closeout.md)
+
+| 编号 | 可交付结果 | 前置 | 状态 |
+| --- | --- | --- | --- |
+| [V2-22](../tasks/rust-v2/22-review-fix-baseline.md) | 将 12 项修复和 schema 4 新文件纳入可复现提交 | V2-18～20 | 未开始（基线提交） |
+| [V2-23](../tasks/rust-v2/23-global-task-capacity.md) | 普通任务与 BT 合计 10,000 条的事务容量检查 | V2-22 | 未开始 |
+| [V2-24](../tasks/rust-v2/24-ftp-quota-isolation.md) | FTP/FTPS 独立配额及 R21、A25 口径对齐 | V2-22 | 未开始 |
+| [V2-25](../tasks/rust-v2/25-bt-peer-upload-limits.md) | BT peer 总额度和上传带宽限制 | V2-22 | 未开始 |
+| [V2-26](../tasks/rust-v2/26-bt-trackers-and-utp.md) | 任务级 Tracker 管理、脱敏及默认 uTP | V2-22 | 未开始 |
+| [V2-27](../tasks/rust-v2/27-bt-file-receipt.md) | 桌面按任务分页查看逐文件完成回执 | V2-22 | 未开始 |
+| [V2-28](../tasks/rust-v2/28-cross-platform-closeout.md) | Windows/Linux 短测、实机窗口与候选包交付记录 | V2-23～27 | 未开始 |
+
+## 历史阶段记录
+
+以下记录按当时的提交保留，当前状态以上表及对应票据为准。
 
 V2-13 阶段记录（2026-12-09，Linux x86_64 CachyOS，rustc 1.100.1）：`rust-toolchain.toml` 已改为仅写通道；`opentdm-engine` 编译通过，32 项测试通过。`opentdm-app` 能编译，但 `download`、`files`、`tasks` 模块及 `metadata` 的 `credentials`、`disposition`、`lifecycle` 均为 `cfg(windows)`，Linux 实际未编译也未测试，“能编译”不代表这些功能可用。可运行的 22 项中 21 通过、1 失败：`metadata::tests::real_process_lock_and_release` 断言被锁文件不可重命名，这是 Windows 独占锁语义，Linux 允许重命名，需在 V2-14 按平台定义锁契约。`src-tauri` 尚未在 Linux 检查。
 

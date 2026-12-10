@@ -59,3 +59,7 @@ V2-11 已完成真实桌面集成与窗口短时验证。V2-12 已交付本地 Z
 ## 扩展阶段 P7～P9
 
 依据 [ADR 0009](../adr/0009-multi-protocol-scope-and-stability-gates.md) 与 [ADR 0010](../adr/0010-windows-and-linux-platform-support.md)：P7 平台（V2-13～15），P8 来源抽象与高速调度（V2-16～17），P9 协议（V2-18～21，顺序 FTP→HLS→BT→ed2k）。详见 [ticket 总表](rust-v2-tickets.md)。上文 P0～P6 的范围与“仅 Windows、仅 HTTP/HF”描述是首发口径，不随扩展改写。
+
+## 本次收尾
+
+先固定 schema 4 修复提交（V2-22），再实现跨协议任务容量（V2-23）、协议配额与 BT 网络配置（V2-24～26）、逐文件回执界面（V2-27）。最后以同一候选提交完成 Windows 与 Linux 短测及打包（V2-28）。执行入口见 [ticket 总表](rust-v2-tickets.md) 与[多协议收尾方案](../design/multi-protocol-closeout.md)。
