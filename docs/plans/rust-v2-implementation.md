@@ -63,3 +63,5 @@ V2-11 已完成真实桌面集成与窗口短时验证。V2-12 已交付本地 Z
 ## 本次收尾
 
 先固定 schema 4 修复提交（V2-22），再实现跨协议任务容量（V2-23）、协议配额与 BT 网络配置（V2-24～26）、逐文件回执界面（V2-27）。最后以同一候选提交完成 Windows 与 Linux 短测及打包（V2-28）。执行入口见 [ticket 总表](rust-v2-tickets.md) 与[多协议收尾方案](../design/multi-protocol-closeout.md)。
+
+V2-22～27 已实现，候选 `51e4771` 已完成 Linux 短测和打包，下一项为 Windows x64 同提交验收。[候选验收报告](../reports/rust-v2/28-platform-closeout.md)

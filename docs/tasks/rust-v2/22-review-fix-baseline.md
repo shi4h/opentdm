@@ -8,4 +8,4 @@
 
 从该提交的独立工作目录使用锁定依赖构建成功。在支持的 Linux 本地文件系统指定临时 `TMPDIR` 和隔离的 `OPENTDM_V2_DATA_DIR`，核对 schema 3→4、BT 文件替换拒绝、删除重试和 HLS 转换。记录提交 SHA、测试命令与结果。上一轮工作区已有 Rust 172 项通过、4 项忽略，Node 46 项通过及窗口检查记录，可按差异复用。[BT 升级说明](../../design/bt.md) · [HLS 修订说明](19-hls-vod-and-transmux.md)
 
-2026-12-10 从 `479a65974f09982aaae16fd590fffecc5f3c9d54` 单独检出，在 Linux x86_64、本地 btrfs 临时目录和独立数据根运行 `cargo test --workspace --locked --offline -- --test-threads=1`。启用 `OPENTDM_HLS_FIXTURE` 后，应用 119 项、桌面 2 项、引擎 51 项通过，4 个由父测试启动的辅助入口忽略。`node --test tests/*.test.mjs` 通过 46 项，`cargo build --bin OpenTDM-V2 --locked --offline` 构建成功。后续规划单列于 `eb32763`。
+2026-12-10 从 `479a65974f09982aaae16fd590fffecc5f3c9d54` 单独检出，在 Linux x86_64、本地 btrfs 临时目录和独立数据根运行 `cargo test --workspace --locked --offline -- --test-threads=1`。启用 `OPENTDM_HLS_FIXTURE` 后，应用 119 项、桌面 2 项、引擎 51 项通过，3 个进程辅助入口及 1 个吞吐基准默认忽略。`node --test tests/*.test.mjs` 通过 46 项，`cargo build --bin OpenTDM-V2 --locked --offline` 构建成功。后续规划单列于 `eb32763`。
