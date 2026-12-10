@@ -156,15 +156,19 @@ async fn same_host_sessions_share_ftp_quota_and_leave_http_independent() {
     assert_eq!(ftp.snapshot().active, 0);
 }
 
+/// 使用完整的 FTP 登录拒绝响应验证错误分类和探测名额的归还。
 #[tokio::test]
 async fn refused_login_releases_probe_quota() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ftp://{}/file", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let (mut conn, _) = listener.accept().await.unwrap();
         conn.write_all(b"220 ready\r\n").await.unwrap();
-        conn.read_exact(&mut [0; 4]).await.unwrap();
+        // Windows 在关闭带未读数据的套接字时可能复位连接，须先接收完整 USER 命令。
+        let mut command = String::new();
+        BufReader::new(&mut conn).read_line(&mut command).await.unwrap();
+        assert_eq!(command, "USER anonymous\r\n");
         conn.write_all(b"530 denied\r\n").await.unwrap();
     });
     let pool = Default::default();
