@@ -1,7 +1,7 @@
 use super::{folder_name, ownership::Manifest, relative_path, Error, Result};
 use crate::{
     files::TargetDirectory,
-    metadata::{BtAcceptance, BtFile, BtRegistration, BtRow, MetadataClient},
+    metadata::{BtAcceptance, BtFile, BtRegistration, BtRow, BtSummary, MetadataClient},
 };
 use opentdm_engine::bt::{Client, Listing, Source, State, Torrent};
 use sha2::{Digest, Sha256};
@@ -179,8 +179,22 @@ impl BtService {
         Ok(self.0.meta.bt_recover()?.resolve().await?)
     }
 
-    pub async fn rows(&self) -> Result<Vec<BtRow>> {
+    pub async fn rows(&self) -> Result<Vec<BtSummary>> {
         Ok(self.0.meta.bt_list()?.resolve().await?)
+    }
+
+    pub async fn receipt(
+        &self,
+        id: String,
+        generation: i64,
+        start: u32,
+    ) -> Result<Vec<(u32, BtFile)>> {
+        Ok(self
+            .0
+            .meta
+            .bt_receipt(id, generation, start)?
+            .resolve()
+            .await?)
     }
 
     pub async fn row(&self, id: &str) -> Result<BtRow> {

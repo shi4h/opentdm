@@ -5,7 +5,7 @@ use crate::{
 };
 use opentdm_app::{
     bt::{BtAdd, BtSource, Error},
-    metadata::BtRow,
+    metadata::BtSummary,
 };
 use serde_json::{json, Value};
 use std::{io::Read, path::PathBuf};
@@ -51,8 +51,7 @@ pub fn message(error: &Error) -> &'static str {
     }
 }
 
-fn row_json(row: &BtRow) -> Value {
-    let selected = row.files.iter().filter(|file| file.selected).count();
+fn row_json(row: &BtSummary) -> Value {
     let error = if row.state == "failed" {
         "下载失败，可继续重试。"
     } else {
@@ -60,7 +59,7 @@ fn row_json(row: &BtRow) -> Value {
     };
     json!({"id":row.id,"state":row.state,"name":row.folder_name,"infoHash":hex(&row.info_hash),
         "total":row.total,"saved":row.saved,"seed":row.seed,"error":error,
-        "files":row.files.len(),"selectedFiles":selected})
+        "generation":row.generation,"files":row.files,"selectedFiles":row.selected_files})
 }
 
 /// 读取用户选择的种子，限制大小，避免异常大文件占满内存。
@@ -228,4 +227,26 @@ pub async fn bt_control(
         }
         Err(error) => json!({"error":message(&error),"kept":0}),
     })
+}
+
+#[derive(serde::Deserialize)]
+pub struct ReceiptRequest {
+    id: String,
+    generation: i64,
+    start: u32,
+}
+
+#[tauri::command]
+pub async fn bt_receipt(
+    request: ReceiptRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let files = state
+        .bt
+        .receipt(request.id, request.generation, request.start)
+        .await
+        .map_err(|_| DesktopError::window())?;
+    Ok(
+        json!({"files":files.into_iter().map(|(index, file)| json!({"index":index,"path":file.path,"size":file.size,"selected":file.selected})).collect::<Vec<_>>()}),
+    )
 }

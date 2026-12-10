@@ -14,7 +14,7 @@ export const serviceCommands = Object.freeze({
 // BT 命令与常规下载服务分开登记，避免把 BT 状态并入严格校验的 read_task_list。
 export const btCommands = Object.freeze({
   btChooseTorrent: 'bt_choose_torrent', btPreview: 'bt_preview', btAdd: 'bt_add',
-  btList: 'bt_list', btControl: 'bt_control',
+  btList: 'bt_list', btControl: 'bt_control', btReceipt: 'bt_receipt',
 });
 
 /** 只认可宿主固定错误码；任意字符串错误可能含敏感参数，统一保留结果未知。 */
@@ -75,6 +75,7 @@ export function createDesktopBridge(adapter) {
     btAdd: request => invoke(btCommands.btAdd, request, contracts.btAddResult),
     btList: () => invoke(btCommands.btList, undefined, contracts.btListResult, false),
     btControl: request => invoke(btCommands.btControl, request, contracts.btControlResult),
+    btReceipt: request => invoke(btCommands.btReceipt, request, contracts.btReceiptResult),
     // 事件只能订阅本窗口；页面没有发送任意应用事件的门面。
     onListSnapshot: (callback, onError) => listen('downloads:snapshot', contracts.listSnapshot, callback, onError),
     onListInvalidated: (callback, onError) => listen('downloads:changed', contracts.voidResult, callback, onError),

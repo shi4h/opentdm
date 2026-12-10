@@ -34,6 +34,19 @@ pub enum BtAcceptance {
     Existing(String),
 }
 
+pub struct BtSummary {
+    pub id: String,
+    pub state: String,
+    pub generation: i64,
+    pub info_hash: [u8; 20],
+    pub folder_name: String,
+    pub total: u64,
+    pub saved: u64,
+    pub seed: bool,
+    pub files: u32,
+    pub selected_files: u32,
+}
+
 #[derive(Clone)]
 pub struct BtRow {
     pub id: String,
@@ -234,13 +247,29 @@ impl MetadataClient {
         self.enqueue(move |connection, _| read(connection, &id))
     }
 
-    pub fn bt_list(&self) -> Result<Pending<Vec<BtRow>>> {
-        self.enqueue(|connection, _| {
-            let ids = connection
-                .prepare("SELECT id FROM bt_tasks ORDER BY id LIMIT 10000")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.iter().map(|id| read(connection, id)).collect()
+    pub fn bt_list(&self) -> Result<Pending<Vec<BtSummary>>> {
+        self.enqueue(|db, _| {
+            let mut query = db.prepare("SELECT t.id,state,generation,info_hash,folder_name,coalesce(total_bytes,0),saved_bytes,seed,count(f.ordinal),coalesce(sum(f.selected),0) FROM bt_tasks t LEFT JOIN bt_files f ON f.task_id=t.id GROUP BY t.id ORDER BY t.id")?;
+            let rows = query.query_map([], |r| Ok(BtSummary {
+                id:r.get(0)?, state:r.get(1)?, generation:r.get(2)?, info_hash:r.get(3)?, folder_name:r.get(4)?, total:r.get::<_, i64>(5)? as u64, saved:r.get::<_, i64>(6)? as u64, seed:r.get(7)?, files:r.get(8)?, selected_files:r.get(9)?,
+            }))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn bt_receipt(
+        &self,
+        id: String,
+        generation: i64,
+        start: u32,
+    ) -> Result<Pending<Vec<(u32, BtFile)>>> {
+        bad(!super::types::valid_id(&id) || start >= 100_000)?;
+        self.enqueue(move |db, _| {
+            let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM bt_tasks WHERE id=?1 AND generation=?2 AND state='completed')",params![id,generation], |r| r.get(0))?;
+            if !ready { return Err(Error::InvalidState); }
+            let mut query = db.prepare("SELECT ordinal,path,size,selected FROM bt_files WHERE task_id=?1 AND ordinal>=?2 ORDER BY ordinal LIMIT 100")?;
+            let page = query.query_map(params![id,start], |r| Ok((r.get(0)?, BtFile { path:r.get(1)?,size:r.get::<_, i64>(2)? as u64,selected:r.get(3)? })))?;
+            Ok(page.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -513,6 +542,55 @@ mod tests {
             client.bt_register(changed).unwrap().blocking_wait().err(),
             Some(Error::IdentityConflict)
         );
+    }
+
+    #[test]
+    fn completed_receipt_pages_survive_reopen_and_reject_removing_generation() {
+        let (temp, store) = open();
+        let client = store.client();
+        let mut input = registration("receipt", "receipt", 5, 'a');
+        input.files = (0..101)
+            .map(|i| BtFile {
+                path: format!("dir/part-{i}"),
+                size: i,
+                selected: i % 2 == 0,
+            })
+            .collect();
+        client.bt_register(input).unwrap().blocking_wait().unwrap();
+        let row = client
+            .bt_transition("receipt".into(), 0, "completed", None)
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        store.close().unwrap();
+        let reopened = MetadataStore::open(temp.path().join("data-v2")).unwrap();
+        let client = reopened.client();
+        let page = |start| {
+            client
+                .bt_receipt("receipt".into(), row.generation, start)
+                .unwrap()
+                .blocking_wait()
+        };
+        let first = page(0).unwrap();
+        assert_eq!(first.len(), 100);
+        assert_eq!(first[0].1.size, 0);
+        assert!(!first[99].1.selected);
+        let last = page(100).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!((last[0].0, last[0].1.path.as_str()), (100, "dir/part-100"));
+        assert!(page(101).unwrap().is_empty());
+        let generation = client
+            .bt_begin_delete("receipt".into())
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        assert_eq!(page(0).err(), Some(Error::InvalidState));
+        client
+            .bt_finish_delete("receipt".into(), generation)
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        assert_eq!(page(0).err(), Some(Error::InvalidState));
     }
 
     #[test]

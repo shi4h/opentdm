@@ -54,6 +54,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             bt::bt_add,
             bt::bt_list,
             bt::bt_control,
+            bt::bt_receipt,
         ])
         .setup(|app| {
             desktop::create_main(app)?;

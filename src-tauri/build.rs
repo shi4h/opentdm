@@ -27,6 +27,7 @@ fn main() {
         "bt_add",
         "bt_list",
         "bt_control",
+        "bt_receipt",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("生成桌面资源及权限失败");

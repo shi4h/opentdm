@@ -190,6 +190,7 @@ function btRow(value) {
     ...row,
     total: safeInteger(row.total),
     saved: safeInteger(row.saved),
+    generation: safeInteger(row.generation),
     files: safeInteger(row.files),
     selectedFiles: safeInteger(row.selectedFiles),
   };
@@ -210,4 +211,15 @@ export function btControlResult(value) {
   text(result.error);
   const kept = result.kept === undefined ? 0 : safeInteger(result.kept);
   return { error: result.error, kept };
+}
+
+export function btReceiptResult(value) {
+  const { files } = record(value);
+  if (!Array.isArray(files) || files.length > 100) throw new BridgeError();
+  const page = files.map(file => {
+    record(file);
+    return { index: safeInteger(file.index, 0, 99999), path: text(file.path), size: safeInteger(file.size), selected: boolean(file.selected) };
+  });
+  if (page.some((item, i) => !item.path || (i && page[i - 1].index + 1 !== item.index))) throw new BridgeError();
+  return { files: page };
 }

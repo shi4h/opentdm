@@ -28,6 +28,7 @@ function sampleRow(overrides = {}) {
   return {
     id: 'bt-1',
     state: 'downloading',
+    generation: 1,
     name: 'album',
     infoHash: '0123456789abcdef0123456789abcdef01234567',
     total: 65536,
@@ -40,11 +41,12 @@ function sampleRow(overrides = {}) {
   };
 }
 
-test('5 个 BT 命令与宿主登记、权限配置和契约一致', async () => {
+test('BT 命令与宿主登记、权限配置和契约一致', async () => {
   const cases = {
     btChooseTorrent: [undefined, { cancelled: false, error: '', preview: samplePreview() }],
     btPreview: [{ magnet: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', useFile: false }, { error: '', preview: samplePreview() }],
     btAdd: [{ key: 'k-1', magnet: '', useFile: true, directory: 'C:\\downloads', selected: [0] }, { id: 'bt-1', error: '', started: true }],
+    btReceipt: [{ id: 'bt-1', generation: 1, start: 0 }, { files: [{ index: 0, path: 'sub/empty', size: 0, selected: true }] }],
     btList: [undefined, { rows: [sampleRow()] }],
     btControl: [{ id: 'bt-1', action: 'delete' }, { error: '', kept: 2 }],
   };
@@ -52,7 +54,7 @@ test('5 个 BT 命令与宿主登记、权限配置和契约一致', async () =>
   const host = await readFile(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf8');
   const cap = await readFile(new URL('../src-tauri/capabilities/main.json', import.meta.url), 'utf8');
 
-  assert.equal(Object.keys(btCommands).length, 5);
+  assert.equal(Object.keys(btCommands).length, Object.keys(cases).length);
   for (const [method, [request, response]] of Object.entries(cases)) {
     const calls = [];
     const bridge = createDesktopBridge({ invoke: async (...args) => { calls.push(args); return structuredClone(response); } });
@@ -163,4 +165,10 @@ test('BT 轮询仅在活动任务期间计时，空闲和隐藏停止，重入�
   assert.equal(reads, 2);
   assert.equal(scheduled.length, 1); // 全部完成后不再续约定时器
   poller.dispose();
+});
+
+test('逐文件回执拒绝乱序和缺失的选择状态', () => {
+  const file = { index: 0, path: 'sub/a', selected: false, size: 0 };
+  assert.throws(() => contracts.btReceiptResult({ files: [file, file] }), contracts.BridgeError);
+  assert.throws(() => contracts.btReceiptResult({ files: [{ ...file, selected: null }] }), contracts.BridgeError);
 });

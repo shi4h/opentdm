@@ -15,6 +15,7 @@ export function installBtPanel({
   btAdd,
   btList,
   btControl,
+  btReceipt,
   onBtChanged,
   chooseDirectory: selectDirectory,
   defaultDirectory,
@@ -27,6 +28,9 @@ export function installBtPanel({
   const feedback = document.querySelector('#bt-feedback');
   const openButtons = [document.querySelector('#bt-add-open'), document.querySelector('#toolbar-bt-add')].filter(Boolean);
 
+  let receiptRow;
+  let receiptStart = 0;
+  let receiptRequest = 0;
   let rows = [];
   let disposed = false;
   const pendingControls = new Set();
@@ -57,6 +61,7 @@ export function installBtPanel({
     read: btList,
     render: nextRows => {
       rows = nextRows;
+      if (receiptRow && !rows.some(row => row.id === receiptRow.id && row.generation === receiptRow.generation && row.state === 'completed')) element('bt-receipt').close();
       renderList();
     },
     onError: error => {
@@ -64,6 +69,39 @@ export function installBtPanel({
     },
     isHidden: () => document.hidden,
   });
+
+  async function showReceipt(row, start) {
+    const modal = element('bt-receipt');
+    if (!modal.open) modal.showModal();
+    receiptRow = row;
+    receiptStart = start;
+    const request = ++receiptRequest;
+    element('bt-receipt-title').textContent = `${row.name} · 文件回执`;
+    const status = element('bt-receipt-status');
+    const list = element('bt-receipt-list');
+    list.replaceChildren();
+    status.textContent = '正在读取…';
+    element('bt-receipt-prev').disabled = start === 0;
+    element('bt-receipt-next').disabled = start + 100 >= row.files;
+    try {
+      const { files } = await btReceipt({ id: row.id, generation: row.generation, start });
+      if (disposed || !modal.open || request !== receiptRequest) return;
+      if (files.length !== Math.min(100, row.files - start) || files[0]?.index !== start) throw new Error();
+      list.start = start + 1;
+      for (const file of files) {
+        const item = document.createElement('li');
+        item.textContent = `${file.path} · ${file.size} B · ${file.selected ? '已完成' : '已跳过'}`;
+        list.append(item);
+      }
+      status.textContent = `第 ${start + 1}–${start + files.length} 项，共 ${row.files} 项`;
+    } catch {
+      if (!disposed && modal.open && request === receiptRequest) status.textContent = '文件回执已不可用。';
+    }
+  }
+  element('bt-receipt-close').onclick = () => element('bt-receipt').close();
+  element('bt-receipt').onclose = () => { if (!element('bt-receipt').open) { receiptRow = null; receiptRequest++; } };
+  element('bt-receipt-prev').onclick = () => showReceipt(receiptRow, receiptStart - 100);
+  element('bt-receipt-next').onclick = () => showReceipt(receiptRow, receiptStart + 100);
 
   const subscription = onBtChanged(
     () => poller.refresh(),
@@ -132,6 +170,13 @@ export function installBtPanel({
         startBtn.disabled = busy;
         startBtn.addEventListener('click', () => runControl(row, 'start'));
         actionCell.append(startBtn);
+      }
+      if (row.state === 'completed') {
+        const receipt = document.createElement('button');
+        receipt.textContent = '文件回执';
+        receipt.disabled = busy;
+        receipt.onclick = () => showReceipt(row, 0);
+        actionCell.append(receipt);
       }
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
