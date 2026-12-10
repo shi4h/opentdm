@@ -1,0 +1,99 @@
+//! Tracker payload and task facts commit together. The Unix wrapping key lives in Secret Service.
+use super::{space, Error, Result};
+use rusqlite::Connection;
+
+#[cfg(unix)]
+fn key(db: &Connection, create: bool) -> Result<ring::aead::LessSafeKey> {
+    use ring::{
+        aead,
+        rand::{SecureRandom, SystemRandom},
+    };
+    let user: String = space(db)?.iter().map(|b| format!("{b:02x}")).collect();
+    let entry = keyring::Entry::new("opentdm-v2-bt-trackers", &user)
+        .map_err(|_| Error::CredentialUnavailable)?;
+    let key = match entry.get_password() {
+        Ok(hex) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => (0..32)
+            .map(|i| {
+                u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                    .map_err(|_| Error::CredentialUnavailable)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Err(keyring::Error::NoEntry)
+            if create
+                && !db.query_row("SELECT EXISTS(SELECT 1 FROM bt_trackers)", [], |r| {
+                    r.get::<_, bool>(0)
+                })? =>
+        {
+            let mut key = vec![0; 32];
+            SystemRandom::new()
+                .fill(&mut key)
+                .map_err(|_| Error::CredentialUnavailable)?;
+            let encoded: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            entry
+                .set_password(&encoded)
+                .map_err(|_| Error::CredentialUnavailable)?;
+            key
+        }
+        _ => return Err(Error::CredentialUnavailable),
+    };
+    Ok(aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, &key)
+            .map_err(|_| Error::CredentialUnavailable)?,
+    ))
+}
+
+pub(in crate::metadata) fn seal(db: &Connection, id: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use ring::{
+            aead,
+            rand::{SecureRandom, SystemRandom},
+        };
+        let mut nonce = [0; 12];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Error::CredentialUnavailable)?;
+        let mut data = plain.to_vec();
+        key(db, true)?
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(id.as_bytes()),
+                &mut data,
+            )
+            .map_err(|_| Error::CredentialUnavailable)?;
+        Ok([&nonce[..], &data].concat())
+    }
+    #[cfg(windows)]
+    {
+        super::protect(
+            plain,
+            &[space(db)?.as_slice(), id.as_bytes()].concat(),
+            true,
+        )
+    }
+}
+
+pub(in crate::metadata) fn open(db: &Connection, id: &str, cipher: Vec<u8>) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use ring::aead;
+        let (prefix, rest) = cipher
+            .split_at_checked(12)
+            .ok_or(Error::CredentialUnavailable)?;
+        let mut data = rest.to_vec();
+        let nonce = aead::Nonce::try_assume_unique_for_key(prefix)
+            .map_err(|_| Error::CredentialUnavailable)?;
+        let plain = key(db, false)?
+            .open_in_place(nonce, aead::Aad::from(id.as_bytes()), &mut data)
+            .map_err(|_| Error::CredentialUnavailable)?;
+        Ok(plain.to_vec())
+    }
+    #[cfg(windows)]
+    {
+        super::protect(
+            &cipher,
+            &[space(db)?.as_slice(), id.as_bytes()].concat(),
+            false,
+        )
+    }
+}

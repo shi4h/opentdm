@@ -11,6 +11,7 @@ use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
 const NAME: &str = "hf-token-v2.dpapi";
 pub(super) mod ftp;
+pub(super) mod trackers;
 const MAX_CIPHER: u64 = 16 * 1024;
 /// 校验头值前拒绝空白、控制字符和异常长度，错误不引用输入。
 fn valid(token: &str) -> bool {
@@ -28,7 +29,7 @@ fn space(conn: &Connection) -> Result<[u8; 16]> {
 }
 /// DPAPI 在当前用户上下文运行，输入和熵在同步调用期间有效，系统返回的内存用 LocalFree 释放。
 #[cfg(windows)]
-fn protect(input: &[u8], space: &[u8; 16], encrypt: bool) -> Result<Vec<u8>> {
+fn protect(input: &[u8], space: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     use std::ptr;
     let blob = |bytes: &[u8]| CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,

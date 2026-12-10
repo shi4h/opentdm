@@ -436,3 +436,102 @@ async fn downloads_seeding_and_magnet_resolution_contend_for_one_budget() {
         .reserve_peers(opentdm_engine::bt::TORRENT_PEERS)
         .unwrap();
 }
+
+// An HTTP tracker returns a compact loopback seeder address for magnet metadata and announces.
+async fn tracker(peer: std::net::SocketAddr) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut data = [0; 4096];
+            if conn.read(&mut data).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let body = [
+                b"d8:intervali3600e5:peers6:".as_slice(),
+                &[127, 0, 0, 1],
+                &peer.port().to_be_bytes(),
+                b"e",
+            ]
+            .concat();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(response.as_bytes()).await;
+            let _ = conn.write_all(&body).await;
+            let _ = tx.send(());
+        }
+    });
+    (format!("http://{address}/announce/synthetic-passkey"), rx)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_trackers_survive_edit_and_restart_without_reannouncing_removed_url() {
+    let f = fixture().await;
+    let (first, mut first_hits) = tracker(f._seeder.address()).await;
+    let (second, mut second_hits) = tracker(f._seeder.address()).await;
+    let hash = f
+        .service
+        .preview(&BtSource::Torrent(f.torrent.clone()))
+        .await
+        .unwrap()
+        .info_hash;
+    let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let magnet = format!("magnet:?xt=urn:btih:{hash}&tr={first}");
+    let (_, row) = f
+        .service
+        .add(BtAdd {
+            source: BtSource::Magnet(magnet),
+            ..request(&f, "tracker-first", None)
+        })
+        .await
+        .unwrap();
+    assert!(first_hits.try_recv().is_ok());
+    let stored = row.torrent.clone().unwrap();
+    assert!(!stored.windows(17).any(|w| w == b"synthetic-passkey"));
+    assert!(row.magnet.is_none());
+    let labels = f
+        .service
+        .tracker_labels(&row.id, row.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        labels,
+        vec![opentdm_engine::bt::trackers::label(&first).unwrap()]
+    );
+    f.service
+        .edit_trackers(&row.id, row.generation, vec![], vec![second.clone()])
+        .await
+        .unwrap();
+    assert!(f
+        .service
+        .edit_trackers(&row.id, row.generation, vec![], vec![])
+        .await
+        .is_err());
+    f.service.stop().await.unwrap();
+    let root = f._temp.path().join("data-v2");
+    f._store.close().unwrap();
+    let store = MetadataStore::open(root).unwrap();
+    let client = loopback_client(&f._temp.path().join("reopened")).await;
+    let resumed = BtService::with_client(store.client(), f.downloads.clone(), client, vec![]);
+    while first_hits.try_recv().is_ok() {}
+    resumed.start(&row.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), second_hits.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished(&resumed, &row.id).await.state, "completed");
+    assert!(first_hits.try_recv().is_err());
+    resumed.delete(&row.id).await.unwrap();
+    assert!(store
+        .client()
+        .bt_tracker_urls(row.id)
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap()
+        .is_none());
+}

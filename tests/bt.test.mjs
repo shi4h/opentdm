@@ -46,6 +46,7 @@ test('BT 命令与宿主登记、权限配置和契约一致', async () => {
     btChooseTorrent: [undefined, { cancelled: false, error: '', preview: samplePreview() }],
     btPreview: [{ magnet: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', useFile: false }, { error: '', preview: samplePreview() }],
     btAdd: [{ key: 'k-1', magnet: '', useFile: true, directory: 'C:\\downloads', selected: [0] }, { id: 'bt-1', error: '', started: true }],
+    btTrackers: [{ id: 'bt-1', generation: 1 }, { labels: ['https://tracker.invalid'], error: '' }],
     btReceipt: [{ id: 'bt-1', generation: 1, start: 0 }, { files: [{ index: 0, path: 'sub/empty', size: 0, selected: true }] }],
     btList: [undefined, { rows: [sampleRow()] }],
     btControl: [{ id: 'bt-1', action: 'delete' }, { error: '', kept: 2 }],

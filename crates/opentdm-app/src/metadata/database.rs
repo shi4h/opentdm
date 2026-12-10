@@ -7,8 +7,9 @@ pub(super) const SCHEMA: &str = include_str!("schema.sql");
 pub(super) const UPGRADE_V2: &str = include_str!("schema-v2.sql");
 pub(super) const UPGRADE_V3: &str = include_str!("schema-v3.sql");
 const UPGRADE_V4: &str = include_str!("schema-v4.sql");
+const UPGRADE_V5: &str = include_str!("schema-v5.sql");
 const APPLICATION_ID: i64 = 1_330_922_546;
-pub(super) const SCHEMA_VERSION: i64 = 4;
+pub(super) const SCHEMA_VERSION: i64 = 5;
 
 /// 已有库先以只读方式识别和核验，再开启写连接；任何未知文件都不得初始化成空库。
 pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
@@ -67,8 +68,9 @@ pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
         transaction.execute_batch(UPGRADE_V2)?;
         transaction.execute_batch(UPGRADE_V3)?;
         transaction.execute_batch(UPGRADE_V4)?;
+        transaction.execute_batch(UPGRADE_V5)?;
         transaction.commit()?;
-    } else if let version @ 1..=3 =
+    } else if let version @ 1..=4 =
         connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?
     {
         // 已确认保留 V2 自身数据：先取得包含 WAL 的一致快照，成功后才开始版本专属事务。
@@ -112,7 +114,10 @@ pub(super) fn upgrade(connection: &mut Connection, root: &Path, version: i64) ->
     if version < 3 {
         transaction.execute_batch(UPGRADE_V3)?;
     }
-    transaction.execute_batch(UPGRADE_V4)?;
+    if version < 4 {
+        transaction.execute_batch(UPGRADE_V4)?;
+    }
+    transaction.execute_batch(UPGRADE_V5)?;
     transaction.commit()?;
     Ok(())
 }
@@ -139,6 +144,9 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
     }
     if version >= 4 {
         reference.execute_batch(UPGRADE_V4)?;
+    }
+    if version >= 5 {
+        reference.execute_batch(UPGRADE_V5)?;
     }
     if schema_rows(connection)? != schema_rows(&reference)? {
         return Err(Error::CorruptDatabase);

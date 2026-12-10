@@ -13,6 +13,7 @@ pub struct BtFile {
 
 #[derive(Clone)]
 pub struct BtRegistration {
+    pub trackers: Vec<String>,
     pub key: String,
     pub fingerprint: [u8; 32],
     pub id: String,
@@ -183,9 +184,19 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
         "INSERT INTO bt_submissions(key,fingerprint,task_id) VALUES(?1,?2,?3)",
         params![input.key, input.fingerprint.as_slice(), input.id],
     )?;
+    if !input.trackers.is_empty() {
+        write_trackers(&transaction, &input.id, &input.trackers)?;
+    }
     let row = read(&transaction, &input.id)?;
     transaction.commit()?;
     Ok((BtAcceptance::Accepted(input.id), row))
+}
+
+fn write_trackers(db: &Connection, id: &str, urls: &[String]) -> Result<()> {
+    let plain = serde_json::to_vec(urls).map_err(|_| Error::InvalidInput)?;
+    let cipher = super::credentials::trackers::seal(db, id, &plain)?;
+    db.execute("INSERT INTO bt_trackers(task_id,cipher) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET cipher=excluded.cipher", params![id,cipher])?;
+    Ok(())
 }
 
 fn transition(
@@ -220,6 +231,41 @@ impl MetadataClient {
         bad(input.folder_name.is_empty() || input.folder_name.contains(['/', '\\']))?;
         bad(input.target_key.len() != 64 || input.files.is_empty() || input.files.len() > 100_000)?;
         self.enqueue(move |connection, _| register(connection, input))
+    }
+
+    pub(crate) fn bt_tracker_urls(&self, id: String) -> Result<Pending<Option<Vec<String>>>> {
+        self.enqueue(move |db, _| {
+            let cipher = db
+                .query_row(
+                    "SELECT cipher FROM bt_trackers WHERE task_id=?1",
+                    [&id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            cipher
+                .map(|c| {
+                    let plain = super::credentials::trackers::open(db, &id, c)?;
+                    serde_json::from_slice(&plain).map_err(|_| Error::CorruptDatabase)
+                })
+                .transpose()
+        })
+    }
+
+    pub(crate) fn bt_save_trackers(
+        &self,
+        id: String,
+        generation: i64,
+        urls: Vec<String>,
+        stripped: Vec<u8>,
+    ) -> Result<Pending<()>> {
+        self.enqueue(move |db, _| {
+            let tx = db.transaction()?;
+            if tx.execute("UPDATE bt_tasks SET generation=generation+1,torrent=?3,magnet=NULL WHERE id=?1 AND state='paused' AND generation=?2", params![id,generation,stripped])? != 1 { return Err(Error::StaleGeneration); }
+            if urls.is_empty() { tx.execute("DELETE FROM bt_trackers WHERE task_id=?1", [&id])?; }
+            else { write_trackers(&tx, &id, &urls)?; }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub(crate) fn bt_bind_objects(&self, id: String, manifest: String) -> Result<Pending<()>> {
@@ -373,6 +419,7 @@ mod tests {
 
     fn registration(key: &str, id: &str, hash: u8, target: char) -> BtRegistration {
         BtRegistration {
+            trackers: vec![],
             key: key.into(),
             fingerprint: [1; 32],
             id: id.into(),

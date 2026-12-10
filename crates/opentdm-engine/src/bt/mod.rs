@@ -1,5 +1,6 @@
 //! BT 引擎窄封装：会话、添加种子或磁力、进度与暂停。存储与续传交给 librqbit，不进入单工作文件账本。
 mod storage;
+pub mod trackers;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, ManagedTorrent, Session,
     SessionOptions, TorrentStatsState,
@@ -27,7 +28,7 @@ fn session_options() -> SessionOptions {
             ..Default::default()
         },
         disable_local_service_discovery: true,
-        listen: Some(ListenerOptions::default()),
+        listen: Some(ListenerOptions { mode: librqbit::ListenerMode::TcpAndUtp, ..Default::default() }),
         ..SessionOptions::default()
     }
 }

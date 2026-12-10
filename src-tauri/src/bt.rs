@@ -250,3 +250,43 @@ pub async fn bt_receipt(
         json!({"files":files.into_iter().map(|(index, file)| json!({"index":index,"path":file.path,"size":file.size,"selected":file.selected})).collect::<Vec<_>>()}),
     )
 }
+
+#[derive(serde::Deserialize)]
+pub struct TrackerRequest {
+    id: String,
+    generation: i64,
+    edit: Option<TrackerEdit>,
+}
+#[derive(serde::Deserialize)]
+struct TrackerEdit {
+    keep: Vec<usize>,
+    add: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn bt_trackers(
+    request: TrackerRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    match request.edit {
+        None => match state
+            .bt
+            .tracker_labels(&request.id, request.generation)
+            .await
+        {
+            Ok(labels) => Ok(json!({"error":"", "labels":labels})),
+            Err(_) => Ok(json!({"error":"无法读取 Tracker，请刷新任务状态。", "labels":[]})),
+        },
+        Some(edit) => {
+            let result = state
+                .bt
+                .edit_trackers(&request.id, request.generation, edit.keep, edit.add)
+                .await;
+            let _ = app.emit_to("main", "bt:changed", ());
+            Ok(
+                json!({"error": if result.is_ok() { "" } else { "Tracker 保存失败，请检查地址、凭据服务和任务状态。" }, "labels":[]}),
+            )
+        }
+    }
+}

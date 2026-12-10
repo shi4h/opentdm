@@ -896,7 +896,7 @@ fn schema_one_upgrade_preserves_existing_v2_data_and_backup() {
         .unwrap();
     drop(old);
     let store = MetadataStore::open(root.clone()).unwrap();
-    assert_eq!(store.info().schema_version, 4);
+    assert_eq!(store.info().schema_version, database::SCHEMA_VERSION);
     assert_eq!(
         store
             .client()
@@ -990,7 +990,7 @@ fn schema_upgrade_write_failure_rolls_back_without_reset() {
     old.execute_batch("PRAGMA query_only=OFF").unwrap();
     drop(old);
     let store = MetadataStore::open(root).unwrap();
-    assert_eq!(store.info().schema_version, 4);
+    assert_eq!(store.info().schema_version, database::SCHEMA_VERSION);
     assert_eq!(
         store
             .client()
@@ -1016,7 +1016,7 @@ fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
     legacy_submission(&old, "kept");
     drop(old);
     let store = MetadataStore::open(root.clone()).unwrap();
-    assert_eq!(store.info().schema_version, 4);
+    assert_eq!(store.info().schema_version, database::SCHEMA_VERSION);
     drop(store);
     let backups = fs::read_dir(&root)
         .unwrap()
@@ -1040,5 +1040,5 @@ fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
     for table in ["bt_tasks", "bt_files", "bt_submissions"] {
         assert_eq!(count(&format!("SELECT count(*) FROM {table}")), 0);
     }
-    assert_eq!(count("PRAGMA user_version"), 4);
+    assert_eq!(count("PRAGMA user_version"), database::SCHEMA_VERSION);
 }

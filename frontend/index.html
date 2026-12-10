@@ -83,6 +83,13 @@
     <p id="remove-targets" class="section-note removal-targets"></p>
     <div class="form-actions"><button id="remove-cancel">取消</button><button id="remove-confirm">删除任务，保留文件</button></div>
   </dialog>
+  <dialog id="bt-trackers" aria-labelledby="bt-trackers-title">
+    <h2 id="bt-trackers-title">Tracker 管理</h2>
+    <fieldset id="bt-trackers-field"><legend>保留的 Tracker</legend><div id="bt-trackers-list"></div></fieldset>
+    <label>新增地址（每行一个）<textarea id="bt-trackers-add" autocomplete="off" spellcheck="false"></textarea></label>
+    <p id="bt-trackers-status" role="status"></p>
+    <div class="form-actions"><button id="bt-trackers-close">取消</button><button id="bt-trackers-save">保存</button></div>
+  </dialog>
   <dialog id="bt-receipt" aria-labelledby="bt-receipt-title">
     <h2 id="bt-receipt-title">文件回执</h2>
     <p id="bt-receipt-status" role="status"></p>

@@ -16,6 +16,21 @@ fn local_options() -> SessionOptions {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn loopback_peer_downloads_a_single_file_torrent() {
+    single_file(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn utp_only_peer_downloads_exact_bytes() { single_file(true).await; }
+
+async fn single_file(utp: bool) {
+    let options = || {
+        let mut options = local_options();
+        if utp {
+            options.listen.as_mut().unwrap().mode = librqbit::ListenerMode::UtpOnly;
+            options.connect = Some(librqbit::ConnectionOptions { enable_tcp: false, ..Default::default() });
+        }
+        options
+    };
     let temp = tempfile::tempdir().unwrap();
     let seed_dir = temp.path().join("seed");
     let out_dir = temp.path().join("out");
@@ -33,7 +48,7 @@ async fn loopback_peer_downloads_a_single_file_torrent() {
     .unwrap();
     let torrent_bytes = created.as_bytes().unwrap();
 
-    let seeder = Session::new_with_opts(temp.path().join("unused"), local_options()).await.unwrap();
+    let seeder = Session::new_with_opts(temp.path().join("unused"), options()).await.unwrap();
     let handle = seeder
         .add_torrent(
             AddTorrent::TorrentFileBytes(torrent_bytes.clone()),
@@ -56,7 +71,7 @@ async fn loopback_peer_downloads_a_single_file_torrent() {
     .expect("seeder never became complete");
     let address = seeder.listen_addr().expect("seeder listen address");
 
-    let session = Session::new_with_opts(temp.path().join("unused2"), local_options()).await.unwrap();
+    let session = Session::new_with_opts(temp.path().join("unused2"), options()).await.unwrap();
     let client = Client(session);
     let torrent = client
         .add(Source::File(torrent_bytes.to_vec()), out_dir.clone(), None, vec![address])

@@ -16,6 +16,7 @@ export function installBtPanel({
   btList,
   btControl,
   btReceipt,
+  btTrackers,
   onBtChanged,
   chooseDirectory: selectDirectory,
   defaultDirectory,
@@ -103,6 +104,53 @@ export function installBtPanel({
   element('bt-receipt-prev').onclick = () => showReceipt(receiptRow, receiptStart - 100);
   element('bt-receipt-next').onclick = () => showReceipt(receiptRow, receiptStart + 100);
 
+  const trackerDialog = element('bt-trackers');
+  const trackerInput = element('bt-trackers-add');
+  const trackerSave = element('bt-trackers-save');
+  const trackerList = element('bt-trackers-list');
+  const trackerStatus = element('bt-trackers-status');
+  let trackerTarget = null;
+  async function openTrackers(row) {
+    trackerTarget = row;
+    trackerInput.value = '';
+    trackerList.replaceChildren();
+    trackerStatus.textContent = '正在读取…';
+    trackerSave.disabled = true;
+    trackerDialog.showModal();
+    try {
+      const { labels, error } = await btTrackers({ id: row.id, generation: row.generation });
+      if (disposed || !trackerDialog.open || trackerTarget !== row) return;
+      trackerStatus.textContent = error;
+      if (error) return;
+      for (const [index, label] of labels.entries()) {
+        const box = document.createElement('input');
+        box.type = 'checkbox'; box.checked = true; box.value = String(index);
+        const item = document.createElement('label');
+        item.append(box, document.createTextNode(label));
+        trackerList.append(item);
+      }
+      trackerSave.disabled = false;
+    } catch { if (trackerTarget === row) trackerStatus.textContent = '读取失败，请重新打开。'; }
+  }
+  trackerSave.onclick = async () => {
+    const row = trackerTarget;
+    if (!row || trackerSave.disabled) return;
+    const keep = [...trackerList.querySelectorAll('input:checked')].map(box => Number(box.value));
+    const add = trackerInput.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    trackerSave.disabled = true;
+    trackerInput.value = '';
+    try {
+      const { error } = await btTrackers({ id: row.id, generation: row.generation, edit: { keep, add } });
+      if (disposed || !trackerDialog.open || trackerTarget !== row) return;
+      if (error) { trackerStatus.textContent = error; trackerSave.disabled = false; return; }
+      trackerDialog.close();
+      showFeedback('Tracker 已保存，下次启动任务时生效。');
+      poller.refresh();
+    } catch { if (trackerTarget === row) trackerStatus.textContent = '保存结果未确认，请关闭后重新查看。'; }
+  };
+  trackerDialog.onclose = () => { if (!trackerDialog.open) { trackerTarget = null; trackerInput.value = ''; } };
+  element('bt-trackers-close').onclick = () => trackerDialog.close();
+
   const subscription = onBtChanged(
     () => poller.refresh(),
     () => showFeedback('BT 事件订阅异常，可手动重新操作以同步状态。', true),
@@ -170,6 +218,12 @@ export function installBtPanel({
         startBtn.disabled = busy;
         startBtn.addEventListener('click', () => runControl(row, 'start'));
         actionCell.append(startBtn);
+      }
+      if (row.state === 'paused') {
+        const edit = document.createElement('button');
+        edit.textContent = 'Tracker 管理'; edit.disabled = busy;
+        edit.onclick = () => openTrackers(row);
+        actionCell.append(edit);
       }
       if (row.state === 'completed') {
         const receipt = document.createElement('button');

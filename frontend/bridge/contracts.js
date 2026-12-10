@@ -223,3 +223,12 @@ export function btReceiptResult(value) {
   if (page.some((item, i) => !item.path || (i && page[i - 1].index + 1 !== item.index))) throw new BridgeError();
   return { files: page };
 }
+
+export function btTrackersResult(value) {
+  const { labels, error } = record(value);
+  if (!Array.isArray(labels) || labels.length > 128) throw new BridgeError();
+  for (const label of labels) {
+    if (!/^(?:https?|udp):\/\/[^/@?#\s]+$/.test(text(label))) throw new BridgeError();
+  }
+  return { labels, error: text(error) };
+}

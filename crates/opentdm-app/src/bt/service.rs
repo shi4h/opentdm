@@ -283,18 +283,19 @@ impl BtService {
         for index in &selected {
             fingerprint.update((*index as u64).to_le_bytes());
         }
-        let magnet = match &request.source {
-            BtSource::Magnet(link) => Some(link.clone()),
-            BtSource::Torrent(_) => None,
-        };
+        let trackers =
+            opentdm_engine::bt::trackers::extract(&listing.torrent).ok_or(Error::Source)?;
+        let torrent =
+            opentdm_engine::bt::trackers::replace(&listing.torrent, &[]).ok_or(Error::Source)?;
         let registration = BtRegistration {
+            trackers,
             key: request.key,
             fingerprint: fingerprint.finalize().into(),
             id: uuid::Uuid::new_v4().simple().to_string(),
             source_identity: Sha256::digest(listing.info_hash).into(),
             info_hash: listing.info_hash,
-            magnet,
-            torrent: Some(listing.torrent.clone()),
+            magnet: None,
+            torrent: Some(torrent),
             directory: directory_path.to_string_lossy().into_owned(),
             directory_record: record,
             folder_name: name.clone(),
@@ -362,6 +363,74 @@ impl BtService {
             .map(|text| serde_json::from_str(&text).map_err(|_| Error::Directory))
             .transpose()
     }
+    async fn tracker_urls(&self, row: &BtRow) -> Result<Vec<String>> {
+        if let Some(urls) = self
+            .0
+            .meta
+            .bt_tracker_urls(row.id.clone())?
+            .resolve()
+            .await?
+        {
+            return Ok(urls);
+        }
+        opentdm_engine::bt::trackers::extract(row.torrent.as_deref().ok_or(Error::Source)?)
+            .ok_or(Error::Source)
+    }
+
+    pub async fn tracker_labels(&self, id: &str, generation: i64) -> Result<Vec<String>> {
+        let _guard = self.operation().await?;
+        let row = self.row(id).await?;
+        if row.generation != generation || row.state != "paused" {
+            return Err(Error::Metadata(crate::metadata::Error::InvalidState));
+        }
+        self.tracker_urls(&row)
+            .await?
+            .iter()
+            .map(|u| opentdm_engine::bt::trackers::label(u).ok_or(Error::Source))
+            .collect()
+    }
+
+    pub async fn edit_trackers(
+        &self,
+        id: &str,
+        generation: i64,
+        keep: Vec<usize>,
+        add: Vec<String>,
+    ) -> Result<()> {
+        let _guard = self.operation().await?;
+        let row = self.row(id).await?;
+        if row.generation != generation || row.state != "paused" || keep.len() + add.len() > 128 {
+            return Err(Error::Metadata(crate::metadata::Error::InvalidState));
+        }
+        let old = self.tracker_urls(&row).await?;
+        let mut urls = Vec::new();
+        for index in keep {
+            let url = old.get(index).ok_or(Error::Source)?;
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        for value in add {
+            let url = opentdm_engine::bt::trackers::address(&value)
+                .ok_or(Error::Source)?
+                .to_string();
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        let stripped = opentdm_engine::bt::trackers::replace(
+            row.torrent.as_deref().ok_or(Error::Source)?,
+            &[],
+        )
+        .ok_or(Error::Source)?;
+        self.0
+            .meta
+            .bt_save_trackers(id.into(), generation, urls, stripped)?
+            .resolve()
+            .await?;
+        Ok(())
+    }
+
     async fn attach(&self, row: &BtRow) -> Result<Torrent> {
         let objects = self.objects(&row.id).await?.ok_or(Error::Directory)?;
         let opening = row.clone();
@@ -375,7 +444,20 @@ impl BtService {
             .filter(|(_, f)| f.selected)
             .map(|(i, _)| i)
             .collect();
-        let bytes = row.torrent.clone().ok_or(Error::Source)?;
+        let bytes = match self
+            .0
+            .meta
+            .bt_tracker_urls(row.id.clone())?
+            .resolve()
+            .await?
+        {
+            Some(urls) => opentdm_engine::bt::trackers::replace(
+                row.torrent.as_deref().ok_or(Error::Source)?,
+                &urls,
+            )
+            .ok_or(Error::Source)?,
+            None => row.torrent.clone().ok_or(Error::Source)?,
+        };
         self.client()
             .await?
             .add_owned(

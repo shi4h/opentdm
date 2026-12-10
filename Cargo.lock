@@ -4068,6 +4068,7 @@ dependencies = [
  "libc",
  "libunftp",
  "opentdm-engine",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

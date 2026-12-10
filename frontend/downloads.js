@@ -290,6 +290,7 @@ const btPanel = installBtPanel({
   btList: desktop.btList,
   btControl: desktop.btControl,
   btReceipt: desktop.btReceipt,
+  btTrackers: desktop.btTrackers,
   onBtChanged: desktop.onBtChanged,
   chooseDirectory: desktop.chooseDownloadDirectory,
   defaultDirectory: () => snapshot.defaultDirectory,
