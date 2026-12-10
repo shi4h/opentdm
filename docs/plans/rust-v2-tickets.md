@@ -76,7 +76,7 @@ V2-01～V2-12 保持已完成。下表记录多协议与 Linux 支持的阶段�
 | [V2-25](../tasks/rust-v2/25-bt-peer-upload-limits.md) | BT peer 总额度和上传带宽限制 | V2-22 | 已实现，Linux 短测通过 |
 | [V2-26](../tasks/rust-v2/26-bt-trackers-and-utp.md) | 任务级 Tracker 管理、脱敏及默认 uTP | V2-22 | 已实现，Linux 短测通过 |
 | [V2-27](../tasks/rust-v2/27-bt-file-receipt.md) | 桌面按任务分页查看逐文件完成回执 | V2-22 | 已实现，Linux 短测通过 |
-| [V2-28](../tasks/rust-v2/28-cross-platform-closeout.md) | Windows/Linux 短测、实机窗口与候选包交付记录 | V2-23～27 | Linux 已完成，待 Windows x64 验收 |
+| [V2-28](../tasks/rust-v2/28-cross-platform-closeout.md) | Windows/Linux 短测、实机窗口与候选包交付记录 | V2-23～27 | Windows 已通过，待 Linux 复验 `9877c40` |
 
 ## 历史阶段记录
 
