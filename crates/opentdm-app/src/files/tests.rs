@@ -438,7 +438,10 @@ fn paths_and_names_reject_aliasing_and_escape() {
         r"C:\a\.\b",
         r"C:\a\b:stream",
     ] {
-        assert!(platform::directory_components(Path::new(path)).is_err(), "{path}");
+        assert!(
+            platform::directory_components(Path::new(path)).is_err(),
+            "{path}"
+        );
     }
     let (temp, directory) = target();
     let work = directory.create_work(request("result.bin", 0)).unwrap();
@@ -589,4 +592,18 @@ mod unix_specific {
         assert_eq!(work.actual_length().unwrap(), 1 << 20);
         work.remove().unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_refuses_a_replaced_source_before_rename() {
+    let (temp, dir) = target();
+    let mut work = dir.create_work(request("result", 0)).unwrap();
+    work.sync_all().unwrap();
+    let path = temp.path().join(&work.record().work_name);
+    fs::rename(&path, temp.path().join("original")).unwrap();
+    fs::write(&path, b"neighbor").unwrap();
+    assert_eq!(work.publish(), Err(Error::IdentityMismatch));
+    assert_eq!(fs::read(path).unwrap(), b"neighbor");
+    assert!(!temp.path().join("result").exists());
 }

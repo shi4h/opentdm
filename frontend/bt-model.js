@@ -4,7 +4,7 @@ export const btStateNames = Object.freeze({
   downloading: '下载中',
   completed: '已完成',
   failed: '失败',
-  removing: '删除中',
+  removing: '待完成删除',
 });
 
 /** 返回 BT 任务状态的展示文案，未知值回退原始状态避免静默隐藏。 */
@@ -19,9 +19,9 @@ export function btPercent(row) {
   return row.state === 'completed' ? 100 : 0;
 }
 
-/** 只有下载中或删除中需要持续刷新进度，空闲任务停止轮询以节省资源。 */
+/** 下载中刷新进度。待用户重试的删除通过操作回执和事件刷新。 */
 export function hasActiveBtTasks(rows) {
-  return Array.isArray(rows) && rows.some(row => row.state === 'downloading' || row.state === 'removing');
+  return Array.isArray(rows) && rows.some(row => row.state === 'downloading');
 }
 
 /** 汇总当前预览清单中勾选的文件序号、数量与总字节数。 */
@@ -49,7 +49,7 @@ export function summarizePreviewSelection(preview, selectedSet) {
 /** 根据后端返回的未知文件保留数生成明确的删除反馈文案。 */
 export function btDeleteMessage(kept) {
   return kept > 0
-    ? `BT 任务已删除；子目录中保留了 ${kept} 个未登记文件。`
+    ? `BT 任务已删除；保留了 ${kept} 项文件或目录。`
     : 'BT 任务已删除。';
 }
 

@@ -135,8 +135,8 @@ export function installBtPanel({
       }
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
-      deleteBtn.textContent = '删除';
-      deleteBtn.disabled = busy;
+      deleteBtn.textContent = row.state === 'removing' ? '重试删除' : '删除';
+      deleteBtn.disabled = pendingControls.has(row.id) || closing;
       deleteBtn.addEventListener('click', () => openDeleteDialog(row));
       actionCell.append(deleteBtn);
 

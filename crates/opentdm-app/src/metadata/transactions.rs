@@ -215,6 +215,10 @@ pub(super) fn finish_delete(connection: &mut Connection, proof: CleanupCompleted
     if inserted != 1 {
         return Err(Error::CorruptDatabase);
     }
+    transaction.execute(
+        "DELETE FROM ftp_logins WHERE task_id=?1",
+        [&version.task_id],
+    )?;
     transaction.execute("DELETE FROM tasks WHERE id=?1", [&version.task_id])?;
     transaction.commit()?;
     Ok(())

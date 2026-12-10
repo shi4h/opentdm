@@ -99,6 +99,8 @@ impl Actor {
         dropped: CancellationToken,
     ) -> Result<Self> {
         resources.metadata.recover_task_states()?.resolve().await?;
+        // An unavailable wallet keeps orphan markers until the next attempt; unrelated tasks can start.
+        let _ = resources.metadata.reap_unused_ftp_logins()?.resolve().await;
         let mut entries = BTreeMap::new();
         let mut after = String::new();
         loop {
@@ -556,18 +558,24 @@ impl Actor {
                 Ok(prepared) => {
                     let input = prepared.input;
                     let task_id = format!("t{}", uuid::Uuid::new_v4().simple());
-                    let saved = match prepared.source.login() {
+                    let login = prepared.source.login();
+                    let has_login = login.is_some();
+                    let saved = match login {
                         None => Ok(()),
-                        Some((user, secret)) => match self
-                            .resources
-                            .metadata
-                            .save_ftp_login(task_id.clone(), user, secret)
-                        {
+                        Some((user, secret)) => match self.resources.metadata.save_ftp_login(
+                            task_id.clone(),
+                            user,
+                            secret,
+                        ) {
                             Ok(pending) => pending.resolve().await,
                             Err(error) => Err(error),
                         },
                     };
                     let registration = metadata::Registration {
+                        hls_segments: match &prepared.source {
+                            super::prepare::Origin::Hls(source) => Some(source.segment_lengths()),
+                            _ => None,
+                        },
                         submission: metadata::Submission {
                             key: input.key,
                             fingerprint: input.fingerprint,
@@ -587,7 +595,9 @@ impl Actor {
                         directory_identity: prepared.target.identity().clone(),
                         total: prepared.source.size(),
                     };
-                    match saved.and_then(|_| self.resources.metadata.register_task(registration)) {
+                    let received = match saved
+                        .and_then(|_| self.resources.metadata.register_task(registration))
+                    {
                         Ok(pending) => match pending.resolve().await {
                             Ok((accepted, task)) => {
                                 // 接收事务直接返回已提交投影，不能在提交后的第二次读取失败时丢失调度登记。
@@ -615,7 +625,13 @@ impl Actor {
                             Err(error) => Err(error.into()),
                         },
                         Err(error) => Err(error.into()),
+                    };
+                    if has_login && received.is_err() {
+                        if let Ok(pending) = self.resources.metadata.reap_unused_ftp_logins() {
+                            let _ = pending.resolve().await;
+                        }
                     }
+                    received
                 }
             }
         };

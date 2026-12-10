@@ -83,7 +83,7 @@ pub(super) fn publish(meta: &MetadataClient, row: &TaskRow) -> Result<Option<Con
         Err(error) => return Err(file_error(error)),
     }
     boundary("completed");
-    Ok(convert::after_publish(row))
+    Ok(convert::after_publish(row, &dir, meta))
 }
 #[cfg(test)]
 type RenameGate = (

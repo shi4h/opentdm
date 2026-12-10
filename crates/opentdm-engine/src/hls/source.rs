@@ -1,7 +1,7 @@
 //! HLS 可信来源：清单、密钥与每段真实探测出的大小；密钥只在内存，入库只有清单地址。
 use super::{
-    playlist::{self, KeyRef, Parsed, Piece},
     plan::HlsPlan,
+    playlist::{self, KeyRef, Parsed, Piece},
     Segment,
 };
 use crate::http::{
@@ -71,11 +71,7 @@ async fn media(
     Err(invalid())
 }
 
-async fn fetch_key(
-    engine: &HttpEngine,
-    url: &str,
-    cancel: &CancellationToken,
-) -> Result<[u8; 16]> {
+async fn fetch_key(engine: &HttpEngine, url: &str, cancel: &CancellationToken) -> Result<[u8; 16]> {
     let (bytes, _) = engine.fetch_bytes(url, 64, cancel).await?;
     bytes.try_into().map_err(|_| invalid())
 }
@@ -87,11 +83,18 @@ async fn plain_length(
     key: &KeyRef,
     secret: &[u8; 16],
     cipher_len: u64,
+    version: Option<[u8; 32]>,
     cancel: &CancellationToken,
 ) -> Result<u64> {
     let tail = cipher_len.min(32);
-    let range = ByteRange { start: cipher_len - tail, end: cipher_len };
+    let range = ByteRange {
+        start: cipher_len - tail,
+        end: cipher_len,
+    };
     let mut body = engine.open_fetch(&piece.url, Some(range), cancel).await?;
+    if version.is_some() && body.version() != version {
+        return Err(Error::new(Stage::Headers, Failure::SourceChanged));
+    }
     let mut data = Vec::with_capacity(tail as usize);
     let mut chunk = [0u8; 64];
     loop {
@@ -135,13 +138,13 @@ impl Source {
             }
         }
         let keys = Arc::new(keys);
-        let measured: Vec<Result<(u64, u64)>> = stream::iter(pieces.iter().cloned())
+        let measured: Vec<Result<_>> = stream::iter(pieces.iter().cloned())
             .map(|piece| {
                 let keys = keys.clone();
                 async move {
-                    let (size, ranged) = engine.probe_size(&piece.url, cancel).await?;
+                    let (size, ranged, version) = engine.probe_size(&piece.url, cancel).await?;
                     let Some(key) = &piece.key else {
-                        return Ok((size, size));
+                        return Ok((size, size, version));
                     };
                     if size == 0 || size % 16 != 0 {
                         return Err(invalid());
@@ -150,8 +153,9 @@ impl Source {
                         return Err(Error::new(Stage::Headers, Failure::Unsupported));
                     }
                     let secret = keys.get(&key.url).ok_or_else(invalid)?;
-                    let plain = plain_length(engine, &piece, key, secret, size, cancel).await?;
-                    Ok((size, plain))
+                    let plain =
+                        plain_length(engine, &piece, key, secret, size, version, cancel).await?;
+                    Ok((size, plain, version))
                 }
             })
             .buffered(PROBE_CONCURRENCY)
@@ -160,12 +164,22 @@ impl Source {
         let mut segments = Vec::with_capacity(pieces.len());
         let mut start = 0u64;
         for (piece, found) in pieces.into_iter().zip(measured) {
-            let (cipher_len, plain_len) = found?;
+            let (cipher_len, plain_len, version) = found?;
             if plain_len == 0 {
                 return Err(invalid());
             }
-            segments.push(Segment { url: piece.url, key: piece.key, cipher_len, plain_len, start });
-            start = start.checked_add(plain_len).filter(|total| *total <= MAX_BYTES).ok_or_else(invalid)?;
+            segments.push(Segment {
+                url: piece.url,
+                key: piece.key,
+                version,
+                cipher_len,
+                plain_len,
+                start,
+            });
+            start = start
+                .checked_add(plain_len)
+                .filter(|total| *total <= MAX_BYTES)
+                .ok_or_else(invalid)?;
         }
         let filename = filename(&final_url, fragmented);
         Ok(Self {
@@ -189,8 +203,43 @@ impl Source {
     pub fn segment_count(&self) -> usize {
         self.segments.len()
     }
-    /// 身份只绑定清单地址、形态、每段大小与加密参数，不含可能带签名的分段地址。
+    pub fn can_resume(&self) -> bool {
+        self.segments
+            .iter()
+            .all(|segment| segment.version.is_some())
+    }
+    pub fn segment_lengths(&self) -> Vec<u64> {
+        self.segments.iter().map(|s| s.plain_len).collect()
+    }
+    /// 顺序、实际资源版本及解密参数均参与比较。数据库仅保存摘要。
     pub fn identity_digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update((self.locator.len() as u64).to_le_bytes());
+        hash.update(self.locator.as_bytes());
+        hash.update([u8::from(self.fragmented)]);
+        for segment in self.segments.iter() {
+            hash.update((segment.url.len() as u64).to_le_bytes());
+            hash.update(segment.url.as_bytes());
+            hash.update([u8::from(segment.version.is_some())]);
+            if let Some(version) = segment.version {
+                hash.update(version);
+            }
+            hash.update(segment.cipher_len.to_le_bytes());
+            hash.update(segment.plain_len.to_le_bytes());
+            match &segment.key {
+                None => hash.update([0]),
+                Some(key) => {
+                    hash.update([1]);
+                    hash.update(key.iv);
+                    hash.update(self.keys[&key.url]);
+                }
+            }
+        }
+        hash.finalize().into()
+    }
+    /// Schema 3 did not record segment validators. This digest can recognize the
+    /// previous layout only to discard all old prefixes and start a new generation.
+    pub fn legacy_layout_digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update((self.locator.len() as u64).to_le_bytes());
         hash.update(self.locator.as_bytes());
@@ -199,22 +248,30 @@ impl Source {
             hash.update(segment.cipher_len.to_le_bytes());
             hash.update(segment.plain_len.to_le_bytes());
             match &segment.key {
-                None => hash.update([0]),
                 Some(key) => {
                     hash.update([1]);
                     hash.update(key.iv);
                 }
+                None => hash.update([0]),
             }
         }
         hash.finalize().into()
     }
     /// 在分段边界上切出至多 16 个区间，与并发数无关。
     pub fn ranges(&self) -> Vec<ByteRange> {
+        if !self.can_resume() {
+            return vec![ByteRange {
+                start: 0,
+                end: self.size,
+            }];
+        }
         let count = (self.segments.len() as u64).min(INITIAL_RANGES);
         let mut starts = vec![0u64];
         for index in 1..count {
             let target = self.size / count * index;
-            let at = self.segments.partition_point(|segment| segment.start < target);
+            let at = self
+                .segments
+                .partition_point(|segment| segment.start < target);
             if let Some(segment) = self.segments.get(at) {
                 if segment.start > *starts.last().unwrap() {
                     starts.push(segment.start);
@@ -224,7 +281,10 @@ impl Source {
         starts
             .iter()
             .zip(starts.iter().skip(1).chain(std::iter::once(&self.size)))
-            .map(|(start, end)| ByteRange { start: *start, end: *end })
+            .map(|(start, end)| ByteRange {
+                start: *start,
+                end: *end,
+            })
             .collect()
     }
     pub fn plan(
@@ -254,7 +314,10 @@ fn filename(final_url: &str, fragmented: bool) -> String {
             url.path_segments()
                 .and_then(|mut parts| parts.next_back().map(str::to_owned))
         })
-        .map(|name| name.rsplit_once('.').map_or(name.clone(), |(stem, _)| stem.to_owned()))
+        .map(|name| {
+            name.rsplit_once('.')
+                .map_or(name.clone(), |(stem, _)| stem.to_owned())
+        })
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| "video".to_owned());
     format!("{stem}.{}", if fragmented { "mp4" } else { "ts" })

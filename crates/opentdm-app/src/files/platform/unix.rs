@@ -341,6 +341,7 @@ pub(in crate::files) fn classify_volume(info: &VolumeInfo) -> Result<()> {
 
 /// renameat2(RENAME_NOREPLACE) 由内核原子拒绝目标抢占；改名后核验最终名字并同步父目录。
 pub(in crate::files) fn publish(file: &File, parent: &File, from: &str, name: &str) -> Result<()> {
+    check_name_identity(file, parent, from, Operation::Publish)?;
     fs::renameat_with(parent, from, parent, name, RenameFlags::NOREPLACE).map_err(|errno| {
         if errno == rustix::io::Errno::EXIST {
             Error::TargetExists
@@ -348,23 +349,25 @@ pub(in crate::files) fn publish(file: &File, parent: &File, from: &str, name: &s
             os_error(Operation::Publish, errno)
         }
     })?;
-    let published = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|errno| os_error(Operation::Publish, errno))?;
-    let owned = fs::fstat(file).map_err(|errno| os_error(Operation::Publish, errno))?;
-    if published.st_ino != owned.st_ino || published.st_dev != owned.st_dev {
-        return Err(Error::IdentityMismatch);
-    }
+    Ok(())
+}
+pub(in crate::files) fn confirm_rename(file: &File, parent: &File, name: &str) -> Result<()> {
+    check_name_identity(file, parent, name, Operation::Publish)?;
     sync_directory(parent)
 }
 
-/// 仅当名字仍指向已核验的对象时取消链接，之后同步父目录。
-pub(in crate::files) fn remove(file: &File, parent: &File, name: &str) -> Result<()> {
-    let current = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|errno| os_error(Operation::Remove, errno))?;
-    let owned = fs::fstat(file).map_err(|errno| os_error(Operation::Remove, errno))?;
+fn check_name_identity(file: &File, parent: &File, name: &str, op: Operation) -> Result<()> {
+    let current =
+        fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| os_error(op, e))?;
+    let owned = fs::fstat(file).map_err(|e| os_error(op, e))?;
     if current.st_ino != owned.st_ino || current.st_dev != owned.st_dev {
         return Err(Error::IdentityMismatch);
     }
+    Ok(())
+}
+
+pub(in crate::files) fn remove(file: &File, parent: &File, name: &str) -> Result<()> {
+    check_name_identity(file, parent, name, Operation::Remove)?;
     fs::unlinkat(parent, name, AtFlags::empty())
         .map_err(|errno| os_error(Operation::Remove, errno))?;
     sync_directory(parent)
@@ -448,4 +451,24 @@ pub(in crate::files) fn directory_components(path: &Path) -> Result<Vec<String>>
 /// 目录选择时解析一次符号链接并保存规范路径；此后打开一律不跟随链接。
 pub(in crate::files) fn canonical_directory(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(|error| io_error(Operation::OpenDirectory, error))
+}
+
+pub(in crate::files) fn new_directory(parent: &File, name: &OsStr) -> Result<File> {
+    create_directory(parent, name)?;
+    open_child(parent, name, OpenKind::Directory)
+}
+pub(in crate::files) fn remove_directory(
+    parent: &File,
+    name: &str,
+    expected: &DirectoryIdentity,
+) -> Result<()> {
+    let file = open_child(parent, OsStr::new(name), OpenKind::Directory)?;
+    if facts(&file, true)?.identity != expected.object
+        || volume(&file)?.guid != expected.volume_guid
+    {
+        return Err(Error::IdentityMismatch);
+    }
+    check_name_identity(&file, parent, name, Operation::Remove)?;
+    fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(|e| os_error(Operation::Remove, e))?;
+    sync_directory(parent)
 }

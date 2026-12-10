@@ -1,4 +1,5 @@
 //! 本地文件系统工作对象封装（Windows NTFS、Linux ext4/btrfs/xfs/ntfs3）；物理文件事实与数据库意图分离，由应用层串行安排发布／删除。
+mod objects;
 mod platform;
 mod types;
 pub use types::*;
@@ -24,7 +25,7 @@ pub struct TargetDirectory(Arc<DirectoryHandles>);
 
 impl TargetDirectory {
     /// 在原目录中只读固定已发布对象，供恢复方核对摘要并在事务提交前保持句柄。
-    pub(crate) fn published_reader(&self, record: &WorkRecord) -> Result<impl io::Read> {
+    pub(crate) fn published_reader(&self, record: &WorkRecord) -> Result<File> {
         validate_record(record)?;
         self.verify()?;
         if self.identity() != &record.directory {
@@ -338,7 +339,8 @@ impl WorkFile {
         )?;
         // 改名成功已经越过发布边界，必须在任何后续处理前撤销写入和清理能力。
         self.state = WorkState::Published;
-        drop(self.file.take());
+        let file = self.file.take().ok_or(Error::InvalidState)?;
+        platform::confirm_rename(&file, self.directory.handle(), &self.record.final_name)?;
         Ok(PublishedFile {
             directory: self.record.directory.clone(),
             file: self.record.file.clone(),

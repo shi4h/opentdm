@@ -32,6 +32,7 @@ pub(in crate::files) enum OpenKind {
     Directory,
     NewWork,
     NewDirectory,
+    RemoveDirectory,
     ExistingWork,
 }
 
@@ -78,6 +79,13 @@ pub(in crate::files) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) 
             nt::FILE_OPEN,
             nt::FILE_DIRECTORY_FILE,
             Operation::OpenDirectory,
+        ),
+        OpenKind::RemoveDirectory => (
+            win::DELETE | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE,
+            win::FILE_SHARE_READ | win::FILE_SHARE_WRITE,
+            nt::FILE_OPEN,
+            nt::FILE_DIRECTORY_FILE,
+            Operation::Remove,
         ),
         OpenKind::NewWork => (
             win::FILE_GENERIC_READ | win::FILE_GENERIC_WRITE | win::DELETE,
@@ -135,7 +143,10 @@ pub(in crate::files) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) 
 pub(in crate::files) fn create_directory(parent: &File, name: &OsStr) -> Result<()> {
     match open_child(parent, name, OpenKind::NewDirectory) {
         Ok(_) => Ok(()),
-        Err(Error::Io { kind: io::ErrorKind::AlreadyExists, .. }) => Err(Error::TargetExists),
+        Err(Error::Io {
+            kind: io::ErrorKind::AlreadyExists,
+            ..
+        }) => Err(Error::TargetExists),
         Err(error) => Err(error),
     }
 }
@@ -365,4 +376,25 @@ pub(in crate::files) fn directory_components(path: &std::path::Path) -> Result<V
 /// Windows 路径在选择时无需额外规范化。
 pub(in crate::files) fn canonical_directory(path: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(path.to_path_buf())
+}
+
+pub(in crate::files) fn new_directory(parent: &File, name: &OsStr) -> Result<File> {
+    open_child(parent, name, OpenKind::NewDirectory)
+}
+pub(in crate::files) fn remove_directory(
+    parent: &File,
+    name: &str,
+    expected: &DirectoryIdentity,
+) -> Result<()> {
+    let file = open_child(parent, OsStr::new(name), OpenKind::RemoveDirectory)?;
+    if facts(&file, true)?.identity != expected.object
+        || volume(&file)?.guid != expected.volume_guid
+    {
+        return Err(Error::IdentityMismatch);
+    }
+    remove(&file, parent, name)
+}
+
+pub(in crate::files) fn confirm_rename(_: &File, _: &File, _: &str) -> Result<()> {
+    Ok(())
 }

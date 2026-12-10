@@ -725,6 +725,7 @@ async fn interrupted_creation_keeps_unknown_work_file() {
     store
         .client()
         .register_task(crate::metadata::Registration {
+            hls_segments: None,
             submission: Submission {
                 key: "crash".into(),
                 fingerprint: [1; 32],
@@ -746,7 +747,7 @@ async fn interrupted_creation_keeps_unknown_work_file() {
         .unwrap();
     store
         .client()
-        .begin_execution("creation-task".into(), 0, 8)
+        .begin_execution("creation-task".into(), 0, 8, None)
         .unwrap()
         .resolve()
         .await

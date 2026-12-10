@@ -1,14 +1,19 @@
 //! BT 引擎窄封装：会话、添加种子或磁力、进度与暂停。存储与续传交给 librqbit，不进入单工作文件账本。
+mod storage;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, ManagedTorrent, Session,
     SessionOptions, TorrentStatsState,
 };
-use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-#[cfg(test)]
-mod tests;
 #[cfg(any(test, feature = "loopback-test"))]
 pub mod testing;
+#[cfg(test)]
+mod tests;
 
 /// BT 任务的粗粒度状态，不暴露底层库类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +84,33 @@ impl Client {
         only_files: Option<Vec<usize>>,
         peers: Vec<SocketAddr>,
     ) -> Result<Torrent, String> {
+        self.add_impl(source, folder, only_files, peers, None).await
+    }
+    pub async fn add_owned(
+        &self,
+        source: Source,
+        folder: PathBuf,
+        only_files: Vec<usize>,
+        peers: Vec<SocketAddr>,
+        files: Vec<(String, std::fs::File)>,
+    ) -> Result<Torrent, String> {
+        self.add_impl(
+            source,
+            folder,
+            Some(only_files),
+            peers,
+            Some(storage::Factory::from_handles(files)),
+        )
+        .await
+    }
+    async fn add_impl(
+        &self,
+        source: Source,
+        folder: PathBuf,
+        only_files: Option<Vec<usize>>,
+        peers: Vec<SocketAddr>,
+        storage_factory: Option<librqbit::storage::BoxStorageFactory>,
+    ) -> Result<Torrent, String> {
         let add = match source {
             Source::Magnet(link) => AddTorrent::Url(link.into()),
             Source::File(bytes) => AddTorrent::TorrentFileBytes(bytes.into()),
@@ -86,25 +118,35 @@ impl Client {
         let options = AddTorrentOptions {
             output_folder: Some(folder.to_string_lossy().into_owned()),
             only_files,
-            overwrite: true,
+            storage_factory,
+            overwrite: false,
             initial_peers: (!peers.is_empty()).then_some(peers),
             ..AddTorrentOptions::default()
         };
         match self.0.add_torrent(add, Some(options)).await {
-            Ok(AddTorrentResponse::Added(_, handle) | AddTorrentResponse::AlreadyManaged(_, handle)) => {
-                Ok(Torrent(handle))
-            }
+            Ok(AddTorrentResponse::Added(_, handle)) => Ok(Torrent(handle)),
+            Ok(AddTorrentResponse::AlreadyManaged(_, _)) => Err("torrent already attached".into()),
             Ok(AddTorrentResponse::ListOnly(_)) => Err("unexpected list-only response".into()),
             Err(error) => Err(format!("{error:#}")),
         }
     }
 
     pub async fn pause(&self, torrent: &Torrent) -> Result<(), String> {
-        self.0.pause(&torrent.0).await.map_err(|error| format!("{error:#}"))
+        if !torrent.0.is_paused() {
+            self.0.pause(&torrent.0).await.map_err(|e| e.to_string())?;
+        }
+        torrent
+            .0
+            .wait_until_initialized()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn resume(&self, torrent: &Torrent) -> Result<(), String> {
-        self.0.unpause(&torrent.0).await.map_err(|error| format!("{error:#}"))
+        self.0
+            .unpause(&torrent.0)
+            .await
+            .map_err(|error| format!("{error:#}"))
     }
 
     /// 移出会话并停止上传，保留磁盘文件；用于完成后默认不做种和删除任务前。
@@ -121,7 +163,10 @@ impl Client {
             Source::Magnet(link) => AddTorrent::Url(link.into()),
             Source::File(bytes) => AddTorrent::TorrentFileBytes(bytes.into()),
         };
-        let options = AddTorrentOptions { list_only: true, ..AddTorrentOptions::default() };
+        let options = AddTorrentOptions {
+            list_only: true,
+            ..AddTorrentOptions::default()
+        };
         let response = tokio::time::timeout(wait, self.0.add_torrent(add, Some(options)))
             .await
             .map_err(|_| "timed out waiting for torrent metadata".to_string())?
@@ -132,7 +177,10 @@ impl Client {
         let files = listed
             .info
             .iter_file_details()
-            .map(|detail| ListedFile { path: detail.filename.to_vec(), size: detail.len })
+            .map(|detail| ListedFile {
+                path: detail.filename.to_vec(),
+                size: detail.len,
+            })
             .collect();
         Ok(Listing {
             info_hash: listed.info_hash.0,

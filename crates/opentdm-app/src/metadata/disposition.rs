@@ -36,12 +36,7 @@ impl MetadataClient {
         if !types::valid_id(&version.task_id) {
             return Err(Error::InvalidInput);
         }
-        let id = version.task_id.clone();
-        let proof = CleanupCompleted { version };
-        self.enqueue(move |connection, root| {
-            transactions::finish_delete(connection, proof)?;
-            credentials::ftp::erase(connection, root, &id)
-        })
+        self.finish_delete(CleanupCompleted { version })
     }
 }
 

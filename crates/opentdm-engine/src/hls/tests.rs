@@ -17,6 +17,12 @@ fn bytes(length: usize, seed: usize) -> Vec<u8> {
 
 /// 回环服务按路径返回固定内容并支持单段 Range；只在本测试内存中提供数据。
 async fn serve(files: HashMap<String, Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+    serve_with_version(files, Arc::new(std::sync::atomic::AtomicU8::new(1))).await
+}
+async fn serve_with_version(
+    files: HashMap<String, Vec<u8>>,
+    version: Arc<std::sync::atomic::AtomicU8>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let files = Arc::new(files);
@@ -24,6 +30,12 @@ async fn serve(files: HashMap<String, Vec<u8>>) -> (String, tokio::task::JoinHan
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let files = files.clone();
+            let version = version.load(std::sync::atomic::Ordering::Acquire);
+            let etag = if version == 0 {
+                String::new()
+            } else {
+                format!("ETag: \"{version}\"\r\n")
+            };
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut part = [0u8; 1024];
@@ -53,7 +65,7 @@ async fn serve(files: HashMap<String, Vec<u8>>) -> (String, tokio::task::JoinHan
                         let start = start.parse::<usize>().unwrap();
                         let end = end.trim().parse::<usize>().unwrap().min(body.len() - 1);
                         let head = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 206 Partial Content\r\n{etag}Content-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len(),
                             end + 1 - start
                         );
@@ -61,7 +73,7 @@ async fn serve(files: HashMap<String, Vec<u8>>) -> (String, tokio::task::JoinHan
                     }
                     None => (
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         ),
                         &body[..],
@@ -77,7 +89,9 @@ async fn serve(files: HashMap<String, Vec<u8>>) -> (String, tokio::task::JoinHan
 }
 
 fn playlist(count: usize, encrypted: bool) -> String {
-    let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n");
+    let mut text = String::from(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n",
+    );
     if encrypted {
         text += "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n";
     }
@@ -105,7 +119,10 @@ fn fixture(encrypted: bool) -> (HashMap<String, Vec<u8>>, Vec<u8>) {
         };
         files.insert(format!("/seg{index}.ts"), body);
     }
-    files.insert("/index.m3u8".into(), playlist(sizes.len(), encrypted).into_bytes());
+    files.insert(
+        "/index.m3u8".into(),
+        playlist(sizes.len(), encrypted).into_bytes(),
+    );
     if encrypted {
         files.insert("/key.bin".into(), KEY.to_vec());
     }
@@ -139,9 +156,13 @@ fn engine() -> HttpEngine {
 
 async fn probe(files: HashMap<String, Vec<u8>>) -> (Source, tokio::task::JoinHandle<()>) {
     let (base, worker) = serve(files).await;
-    let source = Source::probe(&engine(), &format!("{base}/index.m3u8"), &CancellationToken::new())
-        .await
-        .unwrap();
+    let source = Source::probe(
+        &engine(),
+        &format!("{base}/index.m3u8"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     (source, worker)
 }
 
@@ -261,6 +282,61 @@ async fn ts_work_file_converts_as_one_span() {
     let media = dir.join("joined.ts");
     let length = std::fs::metadata(&media).unwrap().len();
     let output = dir.join("single.mp4");
-    convert::ts_to_mp4(&media, &output, &[(0, length)]).await.unwrap();
+    convert::ts_to_mp4(&media, &output, &[(0, length)])
+        .await
+        .unwrap();
     assert_eq!(&std::fs::read(&output).unwrap()[4..8], b"ftyp");
+}
+
+#[tokio::test]
+async fn hundreds_of_successful_segments_do_not_consume_retry_budget() {
+    let mut files = HashMap::new();
+    for index in 0..260 {
+        files.insert(format!("/seg{index}.ts"), vec![index as u8]);
+    }
+    files.insert("/index.m3u8".into(), playlist(260, false).into_bytes());
+    let (source, worker) = probe(files).await;
+    let plan = source
+        .plan(
+            &engine(),
+            1,
+            vec![crate::http::ByteRange { start: 0, end: 260 }],
+        )
+        .unwrap();
+    assert_eq!(
+        fetch_all(&plan, 260).await,
+        (0..260).map(|i| i as u8).collect::<Vec<_>>()
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn changed_segment_validator_refuses_old_prefix_and_unversioned_playlist_restarts() {
+    let (files, _) = fixture(false);
+    let version = Arc::new(std::sync::atomic::AtomicU8::new(1));
+    let (base, server) = serve_with_version(files, version.clone()).await;
+    let url = format!("{base}/index.m3u8");
+    let http = engine();
+    let cancel = CancellationToken::new();
+    let old = Source::probe(&http, &url, &cancel).await.unwrap();
+    let plan = old.plan(&http, 2, old.ranges()).unwrap();
+    version.store(2, std::sync::atomic::Ordering::Release);
+    let mut stream = plan.open_range(0, 1, cancel.clone()).await.unwrap();
+    assert_eq!(
+        stream.next(&mut [0; 42]).await.unwrap_err().failure,
+        crate::http::Failure::SourceChanged
+    );
+    let changed = Source::probe(&http, &url, &cancel).await.unwrap();
+    assert_ne!(changed.identity_digest(), old.identity_digest());
+    version.store(0, std::sync::atomic::Ordering::Release);
+    let unversioned = Source::probe(&http, &url, &cancel).await.unwrap();
+    let plan = unversioned.plan(&http, 2, unversioned.ranges()).unwrap();
+    assert!(!plan.resumable());
+    assert!(plan.open_range(0, 1, cancel.clone()).await.is_err());
+    let mut stream = plan.open_range(0, 0, cancel).await.unwrap();
+    assert!(matches!(
+        stream.next(&mut [0; 42]).await.unwrap(),
+        StreamEvent::Restart { .. }
+    ));
+    server.abort();
 }

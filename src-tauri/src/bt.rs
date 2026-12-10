@@ -72,11 +72,7 @@ fn read_torrent(path: PathBuf) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_TORRENT_BYTES && !bytes.is_empty()).then_some(bytes)
 }
 
-fn source(
-    magnet: &str,
-    use_file: bool,
-    state: &DesktopState,
-) -> Result<BtSource, &'static str> {
+fn source(magnet: &str, use_file: bool, state: &DesktopState) -> Result<BtSource, &'static str> {
     if use_file {
         let held = state.torrent.lock().map_err(|_| "应用服务暂时不可用。")?;
         return held
@@ -169,12 +165,17 @@ pub async fn bt_add(
         })
         .await;
     let result = match added {
-        Ok((acceptance, _)) => {
-            let id = match acceptance {
-                opentdm_app::metadata::BtAcceptance::Accepted(id)
-                | opentdm_app::metadata::BtAcceptance::Existing(id) => id,
+        Ok((acceptance, row)) => {
+            let (id, started) = match acceptance {
+                opentdm_app::metadata::BtAcceptance::Accepted(id) => {
+                    let started = state.bt.start(&id).await.is_ok();
+                    (id, started)
+                }
+                opentdm_app::metadata::BtAcceptance::Existing(id) => (
+                    id,
+                    matches!(row.state.as_str(), "downloading" | "completed"),
+                ),
             };
-            let started = state.bt.start(&id).await.is_ok();
             json!({"id":id,"error":"","started":started})
         }
         Err(error) => json!({"id":"","error":message(&error)}),
@@ -200,8 +201,16 @@ pub async fn bt_control(
     let outcome: Result<Value, Error> = match request.action.as_str() {
         "start" => state.bt.start(&id).await.map(|_| json!({"kept":0})),
         "pause" => state.bt.pause(&id).await.map(|_| json!({"kept":0})),
-        "seed" => state.bt.set_seed(&id, true).await.map(|_| json!({"kept":0})),
-        "unseed" => state.bt.set_seed(&id, false).await.map(|_| json!({"kept":0})),
+        "seed" => state
+            .bt
+            .set_seed(&id, true)
+            .await
+            .map(|_| json!({"kept":0})),
+        "unseed" => state
+            .bt
+            .set_seed(&id, false)
+            .await
+            .map(|_| json!({"kept":0})),
         "delete" => state
             .bt
             .delete(&id)

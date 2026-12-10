@@ -97,7 +97,9 @@ impl RangedPlan for HlsPlan {
         self.digest
     }
     fn resumable(&self) -> bool {
-        true
+        self.segments
+            .iter()
+            .all(|segment| segment.version.is_some())
     }
     fn ranges(&self) -> Vec<ByteRange> {
         self.slots().iter().map(|slot| slot.range).collect()
@@ -111,7 +113,10 @@ impl RangedPlan for HlsPlan {
         victim.limit.fetch_min(split.boundary, Ordering::AcqRel);
         victim.range.end = split.boundary;
         slots.push(Slot {
-            range: ByteRange { start: split.boundary, end: split.end },
+            range: ByteRange {
+                start: split.boundary,
+                end: split.end,
+            },
             limit: Arc::new(AtomicU64::new(split.end)),
             reserved: Default::default(),
         });
@@ -155,6 +160,11 @@ impl RangedPlan for HlsPlan {
                 permit = self.slots.clone().acquire_owned() => permit
                     .map_err(|_| Error::new(Stage::Quota, Failure::Cancelled))?,
             };
+            if !self.resumable()
+                && (received_prefix != 0 || range.start != 0 || range.end != self.size)
+            {
+                return Err(Error::new(Stage::Input, Failure::InvalidInput));
+            }
             if received_prefix > range.end - range.start {
                 return Err(Error::new(Stage::Input, Failure::InvalidInput));
             }

@@ -6,8 +6,8 @@ mod disposition;
 mod lifecycle;
 mod transactions;
 mod types;
-pub(crate) use lifecycle::*;
 pub use bt::*;
+pub(crate) use lifecycle::*;
 pub use types::*;
 
 use rusqlite::Connection;
@@ -289,7 +289,12 @@ impl MetadataClient {
         if !types::valid_id(&proof.version.task_id) {
             return Err(Error::InvalidInput);
         }
-        self.enqueue(move |connection, _| transactions::finish_delete(connection, proof))
+        self.enqueue(move |connection, root| {
+            let v = &proof.version;
+            let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM ftp_logins f JOIN intents i ON i.task_id=f.task_id JOIN tasks t ON t.id=i.task_id WHERE f.task_id=?1 AND i.kind='delete' AND i.generation=?2 AND t.generation=?2 AND t.state='removing')", rusqlite::params![v.task_id,v.generation], |r| r.get(0))?;
+            if pending { credentials::ftp::erase(connection, root, &v.task_id)?; }
+            transactions::finish_delete(connection, proof)
+        })
     }
 
     /// 使用任务 ID 游标分页；空游标表示第一页，单页最多 PAGE_SIZE 条。

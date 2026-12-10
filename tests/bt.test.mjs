@@ -117,7 +117,7 @@ test('BT 预览勾选统计、进度与删除反馈文案正确', () => {
   assert.equal(btPercent(sampleRow({ saved: 16384, total: 65536 })), 25);
   assert.equal(btPercent(sampleRow({ saved: 0, total: 0, state: 'completed' })), 100);
   assert.equal(btDeleteMessage(0), 'BT 任务已删除。');
-  assert.equal(btDeleteMessage(3), 'BT 任务已删除；子目录中保留了 3 个未登记文件。');
+  assert.equal(btDeleteMessage(3), 'BT 任务已删除；保留了 3 项文件或目录。');
 });
 
 test('BT 轮询仅在活动任务期间计时，空闲和隐藏停止，重入合并一次', async () => {
@@ -149,6 +149,7 @@ test('BT 轮询仅在活动任务期间计时，空闲和隐藏停止，重入�
   assert.equal(rendered.length, 1);
   assert.equal(scheduled.length, 1);
   assert.equal(hasActiveBtTasks(rows), true);
+  assert.equal(hasActiveBtTasks([sampleRow({ state: 'removing' })]), false);
 
   hidden = true;
   poller.onVisibilityChange();

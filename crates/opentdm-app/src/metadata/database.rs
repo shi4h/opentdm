@@ -6,8 +6,9 @@ use std::{fs::OpenOptions, path::Path, time::Duration};
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
 pub(super) const UPGRADE_V2: &str = include_str!("schema-v2.sql");
 pub(super) const UPGRADE_V3: &str = include_str!("schema-v3.sql");
+const UPGRADE_V4: &str = include_str!("schema-v4.sql");
 const APPLICATION_ID: i64 = 1_330_922_546;
-pub(super) const SCHEMA_VERSION: i64 = 3;
+pub(super) const SCHEMA_VERSION: i64 = 4;
 
 /// 已有库先以只读方式识别和核验，再开启写连接；任何未知文件都不得初始化成空库。
 pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
@@ -65,8 +66,9 @@ pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
         transaction.execute_batch(SCHEMA)?;
         transaction.execute_batch(UPGRADE_V2)?;
         transaction.execute_batch(UPGRADE_V3)?;
+        transaction.execute_batch(UPGRADE_V4)?;
         transaction.commit()?;
-    } else if let version @ (1 | 2) =
+    } else if let version @ 1..=3 =
         connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?
     {
         // 已确认保留 V2 自身数据：先取得包含 WAL 的一致快照，成功后才开始版本专属事务。
@@ -96,20 +98,26 @@ pub(super) fn upgrade_v1(connection: &mut Connection, root: &Path) -> Result<()>
     upgrade(connection, root, 1)
 }
 
-/// 从 schema 1 或 2 逐级升到当前版本；升级只增表，旧表与既有记录保持不变。
+/// 从 schema 1～3 逐级升到当前版本；升级只增表，旧表与既有记录保持不变。
 pub(super) fn upgrade(connection: &mut Connection, root: &Path, version: i64) -> Result<()> {
-    let backup_name = format!("backup-schema-{version}-{}.sqlite3", uuid::Uuid::new_v4().simple());
+    let backup_name = format!(
+        "backup-schema-{version}-{}.sqlite3",
+        uuid::Uuid::new_v4().simple()
+    );
     backup(connection, &root.join(backup_name))?;
     let transaction = connection.transaction()?;
     if version == 1 {
         transaction.execute_batch(UPGRADE_V2)?;
     }
-    transaction.execute_batch(UPGRADE_V3)?;
+    if version < 3 {
+        transaction.execute_batch(UPGRADE_V3)?;
+    }
+    transaction.execute_batch(UPGRADE_V4)?;
     transaction.commit()?;
     Ok(())
 }
 
-/// 仅识别已知 schema 1／2，先完整核对结构与数据，再决定是否执行已定义的升级。
+/// 仅识别已知 schema 版本，先完整核对结构与数据，再决定是否执行已定义的升级。
 pub(super) fn validate(connection: &Connection) -> Result<()> {
     connection.execute_batch("PRAGMA trusted_schema=OFF;")?;
     let identity: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
@@ -128,6 +136,9 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
     }
     if version >= 3 {
         reference.execute_batch(UPGRADE_V3)?;
+    }
+    if version >= 4 {
+        reference.execute_batch(UPGRADE_V4)?;
     }
     if schema_rows(connection)? != schema_rows(&reference)? {
         return Err(Error::CorruptDatabase);
@@ -156,7 +167,7 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
 
 /// schema 对象数量固定且很小，超出上界直接拒绝，不接受恶意无限结构枚举。
 fn schema_rows(connection: &Connection) -> Result<Vec<(String, String, String)>> {
-    let mut statement = connection.prepare("SELECT type,name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 32")?;
+    let mut statement = connection.prepare("SELECT type,name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 64")?;
     let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }

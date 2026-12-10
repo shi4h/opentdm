@@ -38,12 +38,19 @@ pub(crate) struct RuntimeRecord {
     pub running_connections: Option<u8>,
 }
 pub(crate) struct Registration {
+    pub hls_segments: Option<Vec<u64>>,
     pub submission: Submission,
     pub directory: String,
     pub filename: String,
     pub target_key: String,
     pub directory_identity: DirectoryIdentity,
     pub total: u64,
+}
+pub(crate) struct HlsUpgrade {
+    pub old: [u8; 32],
+    pub new: [u8; 32],
+    pub layout: Vec<opentdm_engine::http::ByteRange>,
+    pub lengths: Vec<u64>,
 }
 pub(crate) struct BindWork {
     pub id: String,
@@ -128,6 +135,20 @@ impl MetadataClient {
     ) -> Result<Pending<(Acceptance, Option<TaskRow>)>> {
         self.enqueue(move |connection, _| register(connection, input))
     }
+    pub(crate) fn hls_segments(&self, id: String) -> Result<Pending<Option<Vec<u64>>>> {
+        self.enqueue(move |db, _| {
+            let lengths: Option<String> = db
+                .query_row(
+                    "SELECT lengths FROM hls_segments WHERE task_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            lengths
+                .map(|value| serde_json::from_str(&value).map_err(|_| Error::CorruptDatabase))
+                .transpose()
+        })
+    }
     /// 读取单任务内部上下文，原始来源只供准备使用，不进入列表／详情投影。
     pub(crate) fn task_row(&self, id: String) -> Result<Pending<TaskRow>> {
         self.enqueue(move |connection, _| row(connection, &id))
@@ -149,8 +170,9 @@ impl MetadataClient {
         id: String,
         generation: i64,
         connections: u8,
+        upgrade: Option<HlsUpgrade>,
     ) -> Result<Pending<TaskRow>> {
-        self.enqueue(move |connection, _| begin(connection, &id, generation, connections))
+        self.enqueue(move |connection, _| begin(connection, &id, generation, connections, upgrade))
     }
     /// 创建之后立即登记完整对象身份和区间账本，后续准备失败也不丢失清理责任。
     pub(crate) fn bind_work(&self, input: BindWork) -> Result<Pending<()>> {
@@ -221,6 +243,13 @@ fn register(
     let directory =
         serde_json::to_string(&input.directory_identity).map_err(|_| Error::InvalidInput)?;
     transaction.execute("INSERT INTO task_runtime(task_id,directory_path,final_name,target_key,directory_record,phase) VALUES(?1,?2,?3,?4,?5,'registered')",params![id,input.directory,input.filename,input.target_key,directory])?;
+    if let Some(lengths) = input.hls_segments {
+        let lengths = serde_json::to_string(&lengths).map_err(|_| Error::InvalidInput)?;
+        transaction.execute(
+            "INSERT INTO hls_segments(task_id,lengths) VALUES(?1,?2)",
+            params![id, lengths],
+        )?;
+    }
     let task = row(&transaction, &id)?;
     transaction.commit()?;
     Ok((result, Some(task)))
@@ -280,6 +309,7 @@ fn begin(
     id: &str,
     generation: i64,
     connections: u8,
+    upgrade: Option<HlsUpgrade>,
 ) -> Result<TaskRow> {
     if !(1..=32).contains(&connections) {
         return Err(Error::InvalidInput);
@@ -305,6 +335,39 @@ fn begin(
         params![id, next],
     )?;
     transaction.execute("UPDATE task_runtime SET phase=CASE WHEN phase='registered' THEN 'creating' ELSE phase END,creation_generation=coalesce(creation_generation,?2),running_connections=?3,last_error=NULL WHERE task_id=?1",params![id,next,connections])?;
+    if let Some(upgrade) = upgrade {
+        let has_intent: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM intents WHERE task_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if has_intent
+            || task.source_identity != upgrade.old
+            || !opentdm_engine::hls::is_hls(&task.source_locator)
+        {
+            return Err(Error::InvalidState);
+        }
+        transaction.execute(
+            "INSERT INTO hls_segments(task_id,lengths) VALUES(?1,?2)",
+            params![
+                id,
+                serde_json::to_string(&upgrade.lengths).map_err(|_| Error::InvalidInput)?
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE tasks SET source_identity=?2 WHERE id=?1",
+            params![id, upgrade.new],
+        )?;
+        transaction.execute("DELETE FROM ranges WHERE task_id=?1", [id])?;
+        if task.runtime.as_ref().is_some_and(|r| r.work.is_some()) {
+            for (index, range) in upgrade.layout.iter().enumerate() {
+                transaction.execute(
+                    "INSERT INTO ranges VALUES(?1,?2,?3,?4,?5,0)",
+                    params![id, index as i64, next, range.start as i64, range.end as i64],
+                )?;
+            }
+        }
+    }
     let task = row(&transaction, id)?;
     transaction.commit()?;
     Ok(task)

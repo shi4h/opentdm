@@ -56,6 +56,7 @@ pub struct DesktopState {
     pub default_directory: String,
     pub bt: opentdm_app::bt::BtService,
     pub torrent: Mutex<Option<Vec<u8>>>,
+    bt_stop: tokio::sync::Mutex<Option<tokio::task::JoinHandle<opentdm_app::bt::Result<()>>>>,
     pub prompting: AtomicBool,
     pub selection: Mutex<DetailSelection>,
     pub window_operation: tauri::async_runtime::Mutex<()>,
@@ -78,6 +79,7 @@ impl DesktopState {
             default_directory: crate::native::download_directory(),
             bt,
             torrent: Mutex::new(None),
+            bt_stop: Default::default(),
             prompting: AtomicBool::new(false),
             selection: Mutex::new(DetailSelection::default()),
             window_operation: tauri::async_runtime::Mutex::new(()),
@@ -186,8 +188,26 @@ async fn save_and_close(app: AppHandle, owner: isize) {
     }
     state.closing.store(true, Ordering::Release);
     let _ = app.emit_to("main", "downloads:shutdown", ());
-    // 先暂停 BT 并持久化进度；失败的任务在下次启动恢复为暂停，不阻塞退出。
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), state.bt.stop()).await;
+    // Timeout leaves the same in-flight stop owned by the desktop; a retry joins it.
+    let bt_saved = {
+        let mut pending = state.bt_stop.lock().await;
+        let handle = pending.get_or_insert_with(|| {
+            let bt = state.bt.clone();
+            tokio::spawn(async move { bt.stop().await })
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
+            Ok(done) => {
+                pending.take();
+                matches!(done, Ok(Ok(())))
+            }
+            Err(_) => false,
+        }
+    };
+    if !bt_saved {
+        state.prompting.store(false, Ordering::Release);
+        let _ = app.emit_to("main", "downloads:shutdown", "saveFailed");
+        return;
+    }
     let result = state
         .service
         .lock()

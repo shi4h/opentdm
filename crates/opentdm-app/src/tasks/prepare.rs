@@ -5,8 +5,7 @@ use crate::{
     metadata::{self, MetadataClient},
 };
 use opentdm_engine::{
-    ftp,
-    hls,
+    ftp, hls,
     http::{self, CancellationToken, HttpEngine, Source},
     transfer::RangedPlan,
     writer::BufferBudget,
@@ -63,7 +62,7 @@ impl Origin {
         match self {
             Self::Http(source) => source.can_resume(),
             Self::Ftp(source) => source.can_resume(),
-            Self::Hls(_) => true,
+            Self::Hls(source) => source.can_resume(),
         }
     }
     pub fn suggested_filename(&self) -> &str {
@@ -103,9 +102,13 @@ impl Origin {
         layout: Vec<http::ByteRange>,
     ) -> http::Result<std::sync::Arc<dyn RangedPlan>> {
         Ok(match self {
-            Self::Http(source) => std::sync::Arc::new(engine.plan_with_layout(source, connections, layout)?)
-                as std::sync::Arc<dyn RangedPlan>,
-            Self::Ftp(source) => std::sync::Arc::new(source.plan(engine.limiter(), connections, layout)?),
+            Self::Http(source) => {
+                std::sync::Arc::new(engine.plan_with_layout(source, connections, layout)?)
+                    as std::sync::Arc<dyn RangedPlan>
+            }
+            Self::Ftp(source) => {
+                std::sync::Arc::new(source.plan(engine.limiter(), connections, layout)?)
+            }
             Self::Hls(source) => std::sync::Arc::new(source.plan(engine, connections, layout)?),
         })
     }
@@ -261,9 +264,20 @@ pub(crate) async fn start_task(
     let task = resources.metadata.task_row(id.clone())?.resolve().await?;
     let (source, target) = source_and_target(&task, &resources, &cancel).await?;
     cancelled(&cancel)?;
+    let upgrade = match &source {
+        Origin::Hls(hls) if hls.identity_digest() != task.source_identity => {
+            Some(metadata::HlsUpgrade {
+                old: task.source_identity,
+                new: hls.identity_digest(),
+                layout: hls.ranges(),
+                lengths: hls.segment_lengths(),
+            })
+        }
+        _ => None,
+    };
     let task = resources
         .metadata
-        .begin_execution(id.clone(), generation, connections)?
+        .begin_execution(id.clone(), generation, connections, upgrade)?
         .resolve()
         .await?;
     let runtime = task
@@ -374,7 +388,11 @@ async fn source_and_target(
                 .map_err(http_error)?,
         )
     };
-    if source.identity_digest() != task.source_identity || source.size() != task.total {
+    let legacy_layout =
+        matches!(&source, Origin::Hls(hls) if hls.legacy_layout_digest() == task.source_identity);
+    if (!legacy_layout && source.identity_digest() != task.source_identity)
+        || source.size() != task.total
+    {
         return Err(ServiceError::new(ErrorCode::SourceChanged));
     }
     let directory = runtime.directory.clone();

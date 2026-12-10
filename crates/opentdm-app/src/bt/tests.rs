@@ -1,8 +1,8 @@
 use super::*;
 use crate::metadata::BtRow;
-use std::path::PathBuf;
 use crate::metadata::{BtAcceptance, MetadataStore};
 use opentdm_engine::bt::testing::{loopback_client, make_torrent, seed, Seeder};
+use std::path::PathBuf;
 use std::{path::Path, time::Duration};
 
 struct Fixture {
@@ -33,8 +33,22 @@ async fn fixture() -> Fixture {
     let downloads = temp.path().join("downloads");
     std::fs::create_dir(&downloads).unwrap();
     let client = loopback_client(&temp.path().join("unused")).await;
-    let service = BtService::with_client(store.client(), downloads.clone(), client, vec![seeder.address()]);
-    Fixture { _temp: temp, _store: store, _seeder: seeder, service, downloads, torrent, first, second }
+    let service = BtService::with_client(
+        store.client(),
+        downloads.clone(),
+        client,
+        vec![seeder.address()],
+    );
+    Fixture {
+        _temp: temp,
+        _store: store,
+        _seeder: seeder,
+        service,
+        downloads,
+        torrent,
+        first,
+        second,
+    }
 }
 
 fn request(fixture: &Fixture, key: &str, selected: Option<Vec<usize>>) -> BtAdd {
@@ -87,19 +101,38 @@ fn files_in(base: &Path) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn preview_lists_files_without_touching_disk() {
     let fixture = fixture().await;
-    let preview = fixture.service.preview(&BtSource::Torrent(fixture.torrent.clone())).await.unwrap();
+    let preview = fixture
+        .service
+        .preview(&BtSource::Torrent(fixture.torrent.clone()))
+        .await
+        .unwrap();
     assert_eq!(preview.name, "album");
     assert_eq!(preview.total, 65_536);
     assert_eq!(preview.files.len(), 2);
-    assert!(std::fs::read_dir(&fixture.downloads).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&fixture.downloads)
+        .unwrap()
+        .next()
+        .is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn selected_file_downloads_and_completed_task_leaves_the_session() {
     let fixture = fixture().await;
-    let preview = fixture.service.preview(&BtSource::Torrent(fixture.torrent.clone())).await.unwrap();
-    let index = preview.files.iter().position(|file| file.path == "a.bin").unwrap();
-    let (acceptance, row) = fixture.service.add(request(&fixture, "key-one", Some(vec![index]))).await.unwrap();
+    let preview = fixture
+        .service
+        .preview(&BtSource::Torrent(fixture.torrent.clone()))
+        .await
+        .unwrap();
+    let index = preview
+        .files
+        .iter()
+        .position(|file| file.path == "a.bin")
+        .unwrap();
+    let (acceptance, row) = fixture
+        .service
+        .add(request(&fixture, "key-one", Some(vec![index])))
+        .await
+        .unwrap();
     assert!(matches!(acceptance, BtAcceptance::Accepted(_)));
     assert_eq!(row.state, "paused");
     assert_eq!(row.total, 32_768);
@@ -109,15 +142,26 @@ async fn selected_file_downloads_and_completed_task_leaves_the_session() {
     assert_eq!(done.saved, 32_768);
     let folder = fixture.downloads.join("album");
     assert_eq!(std::fs::read(folder.join("a.bin")).unwrap(), fixture.first);
-    assert_ne!(std::fs::read(folder.join("sub").join("b.bin")).unwrap(), fixture.second);
+    assert_ne!(
+        std::fs::read(folder.join("sub").join("b.bin")).unwrap(),
+        fixture.second
+    );
     assert!(fixture.service.live_count() == 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retrying_the_same_key_returns_the_same_task() {
     let fixture = fixture().await;
-    let (_, first) = fixture.service.add(request(&fixture, "key-two", None)).await.unwrap();
-    let (acceptance, again) = fixture.service.add(request(&fixture, "key-two", None)).await.unwrap();
+    let (_, first) = fixture
+        .service
+        .add(request(&fixture, "key-two", None))
+        .await
+        .unwrap();
+    let (acceptance, again) = fixture
+        .service
+        .add(request(&fixture, "key-two", None))
+        .await
+        .unwrap();
     assert_eq!(acceptance, BtAcceptance::Existing(first.id.clone()));
     assert_eq!(again.id, first.id);
     assert_eq!(fixture.service.rows().await.unwrap().len(), 1);
@@ -128,7 +172,10 @@ async fn existing_folder_is_never_adopted() {
     let fixture = fixture().await;
     std::fs::create_dir(fixture.downloads.join("album")).unwrap();
     std::fs::write(fixture.downloads.join("album").join("mine.txt"), b"keep").unwrap();
-    let result = fixture.service.add(request(&fixture, "key-three", None)).await;
+    let result = fixture
+        .service
+        .add(request(&fixture, "key-three", None))
+        .await;
     assert_eq!(result.err(), Some(Error::Directory));
     assert!(fixture.service.rows().await.unwrap().is_empty());
 }
@@ -136,11 +183,18 @@ async fn existing_folder_is_never_adopted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_removes_registered_files_and_keeps_unknown_ones() {
     let fixture = fixture().await;
-    let (_, row) = fixture.service.add(request(&fixture, "key-four", None)).await.unwrap();
+    let (_, row) = fixture
+        .service
+        .add(request(&fixture, "key-four", None))
+        .await
+        .unwrap();
     fixture.service.start(&row.id).await.unwrap();
     assert_eq!(finished(&fixture.service, &row.id).await.state, "completed");
     let folder = fixture.downloads.join("album");
-    assert_eq!(std::fs::read(folder.join("sub").join("b.bin")).unwrap(), fixture.second);
+    assert_eq!(
+        std::fs::read(folder.join("sub").join("b.bin")).unwrap(),
+        fixture.second
+    );
     std::fs::write(folder.join("sub").join("notes.txt"), b"mine").unwrap();
 
     let report = fixture.service.delete(&row.id).await.unwrap();
@@ -152,7 +206,11 @@ async fn delete_removes_registered_files_and_keeps_unknown_ones() {
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_of_untouched_task_removes_its_empty_folder() {
     let fixture = fixture().await;
-    let (_, row) = fixture.service.add(request(&fixture, "key-five", None)).await.unwrap();
+    let (_, row) = fixture
+        .service
+        .add(request(&fixture, "key-five", None))
+        .await
+        .unwrap();
     assert!(fixture.downloads.join("album").is_dir());
     let report = fixture.service.delete(&row.id).await.unwrap();
     assert!(report.kept.is_empty());
@@ -170,14 +228,17 @@ async fn pause_resume_and_stop_manage_live_session_state() {
         idle_client,
         Vec::new(),
     );
-    let (_, added) = service.add(request(&fixture, "key-pause", None)).await.unwrap();
+    let (_, added) = service
+        .add(request(&fixture, "key-pause", None))
+        .await
+        .unwrap();
     let started = service.start(&added.id).await.unwrap();
     assert_eq!(started.state, "downloading");
     assert_eq!(service.live_count(), 1);
 
     let paused = service.pause(&added.id).await.unwrap();
     assert_eq!(paused.state, "paused");
-    assert_eq!(service.live_count(), 1);
+    assert_eq!(service.live_count(), 0);
 
     let resumed = service.start(&added.id).await.unwrap();
     assert_eq!(resumed.state, "downloading");
@@ -221,13 +282,28 @@ async fn restart_recovers_to_paused_and_resumes_existing_pieces() {
         std::fs::write(downloads.join("album").join("a.bin"), &first).unwrap();
         let running = service.start(&added.id).await.unwrap();
         assert_eq!(running.state, "downloading");
+        service.stop().await.unwrap();
+        // Durable interrupted state, after releasing the previous process's OS handles.
+        let paused = service.row(&added.id).await.unwrap();
+        store
+            .client()
+            .bt_transition(added.id.clone(), paused.generation, "downloading", None)
+            .unwrap()
+            .resolve()
+            .await
+            .unwrap();
         added.id
     };
 
     // 第二阶段：重开数据库与全新 BT 会话，recover() 将运行中任务置为暂停，start() 校验已有分片并续传完成。
     let store = MetadataStore::open(root).unwrap();
     let client = loopback_client(&temp.path().join("second-unused")).await;
-    let service = BtService::with_client(store.client(), downloads.clone(), client, vec![seeder.address()]);
+    let service = BtService::with_client(
+        store.client(),
+        downloads.clone(),
+        client,
+        vec![seeder.address()],
+    );
     service.recover().await.unwrap();
     assert_eq!(service.row(&task_id).await.unwrap().state, "paused");
 
@@ -235,6 +311,74 @@ async fn restart_recovers_to_paused_and_resumes_existing_pieces() {
     let done = finished(&service, &task_id).await;
     assert_eq!(done.state, "completed");
     assert_eq!(done.saved, 65_536);
-    assert_eq!(std::fs::read(downloads.join("album").join("a.bin")).unwrap(), first);
-    assert_eq!(std::fs::read(downloads.join("album").join("sub").join("b.bin")).unwrap(), second);
+    assert_eq!(
+        std::fs::read(downloads.join("album").join("a.bin")).unwrap(),
+        first
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("album").join("sub").join("b.bin")).unwrap(),
+        second
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn substituted_file_is_neither_opened_for_download_nor_removed() {
+    let f = fixture().await;
+    let (_, row) = f.service.add(request(&f, "swap", None)).await.unwrap();
+    let path = f.downloads.join("album/a.bin");
+    let original = f.downloads.join("original");
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::write(&path, b"my file").unwrap();
+    assert_eq!(f.service.start(&row.id).await.err(), Some(Error::Directory));
+    assert_eq!(
+        f.service.delete(&row.id).await.err(),
+        Some(Error::Directory)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"my file");
+    assert_eq!(f.service.row(&row.id).await.unwrap().state, "removing");
+    std::fs::rename(&path, f.downloads.join("kept")).unwrap();
+    std::fs::rename(original, path).unwrap();
+    f.service.delete(&row.id).await.unwrap();
+    assert!(f.service.add(request(&f, "swap", None)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_parent_keeps_deletion_pending_until_retry() {
+    let f = fixture().await;
+    let (_, row) = f.service.add(request(&f, "offline", None)).await.unwrap();
+    let offline = f._temp.path().join("offline");
+    std::fs::rename(&f.downloads, &offline).unwrap();
+    assert_eq!(
+        f.service.delete(&row.id).await.err(),
+        Some(Error::Directory)
+    );
+    assert_eq!(f.service.row(&row.id).await.unwrap().state, "removing");
+    std::fs::rename(offline, &f.downloads).unwrap();
+    assert!(f.service.delete(&row.id).await.unwrap().kept.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_seed_toggle_attaches_and_detaches_the_session() {
+    let f = fixture().await;
+    let (_, row) = f.service.add(request(&f, "seed", None)).await.unwrap();
+    f.service.set_seed(&row.id, true).await.unwrap();
+    f.service.start(&row.id).await.unwrap();
+    assert_eq!(finished(&f.service, &row.id).await.state, "completed");
+    assert_eq!(f.service.live_count(), 1);
+    f.service.set_seed(&row.id, false).await.unwrap();
+    assert_eq!(f.service.live_count(), 0);
+    f.service.set_seed(&row.id, true).await.unwrap();
+    assert_eq!(f.service.live_count(), 1);
+    f.service.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_start_and_delete_leave_no_engine_handle() {
+    let f = fixture().await;
+    let (_, row) = f.service.add(request(&f, "race", None)).await.unwrap();
+    let (_, deleted) = tokio::join!(f.service.start(&row.id), f.service.delete(&row.id));
+    deleted.unwrap();
+    assert_eq!(f.service.live_count(), 0);
+    assert!(!f.downloads.join("album").exists());
+    assert!(f.service.rows().await.unwrap().is_empty());
 }

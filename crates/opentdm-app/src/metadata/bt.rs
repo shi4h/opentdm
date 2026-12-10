@@ -116,6 +116,20 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
         }
         return Ok((BtAcceptance::Existing(id.clone()), read(&transaction, &id)?));
     }
+    if let Some(fingerprint) = transaction
+        .query_row(
+            "SELECT fingerprint FROM bt_deletion_receipts WHERE key=?1",
+            [&input.key],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+    {
+        return Err(if fingerprint == input.fingerprint {
+            Error::InvalidState
+        } else {
+            Error::IdentityConflict
+        });
+    }
     let conflict: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM bt_tasks WHERE target_key=?1 OR info_hash=?2)",
         params![input.target_key, input.info_hash.as_slice()],
@@ -124,7 +138,8 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
     if conflict {
         return Err(Error::TargetConflict);
     }
-    let count: i64 = transaction.query_row("SELECT count(*) FROM bt_tasks", [], |row| row.get(0))?;
+    let count: i64 =
+        transaction.query_row("SELECT count(*) FROM bt_tasks", [], |row| row.get(0))?;
     if count >= 10_000 {
         return Err(Error::Capacity);
     }
@@ -146,7 +161,13 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
     for (ordinal, file) in input.files.iter().enumerate() {
         transaction.execute(
             "INSERT INTO bt_files(task_id,ordinal,path,size,selected) VALUES(?1,?2,?3,?4,?5)",
-            params![input.id, ordinal as i64, file.path, file.size as i64, file.selected as i64],
+            params![
+                input.id,
+                ordinal as i64,
+                file.path,
+                file.size as i64,
+                file.selected as i64
+            ],
         )?;
     }
     transaction.execute(
@@ -192,6 +213,27 @@ impl MetadataClient {
         self.enqueue(move |connection, _| register(connection, input))
     }
 
+    pub(crate) fn bt_bind_objects(&self, id: String, manifest: String) -> Result<Pending<()>> {
+        self.enqueue(move |db, _| {
+            db.execute(
+                "INSERT INTO bt_ownership(task_id,manifest) VALUES(?1,?2)",
+                params![id, manifest],
+            )?;
+            Ok(())
+        })
+    }
+    pub(crate) fn bt_objects(&self, id: String) -> Result<Pending<Option<String>>> {
+        self.enqueue(move |db, _| {
+            Ok(db
+                .query_row(
+                    "SELECT manifest FROM bt_ownership WHERE task_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     pub fn bt_row(&self, id: String) -> Result<Pending<BtRow>> {
         self.enqueue(move |connection, _| read(connection, &id))
     }
@@ -214,7 +256,10 @@ impl MetadataClient {
         state: &'static str,
         error: Option<String>,
     ) -> Result<Pending<BtRow>> {
-        bad(!matches!(state, "paused" | "downloading" | "completed" | "failed"))?;
+        bad(!matches!(
+            state,
+            "paused" | "downloading" | "completed" | "failed"
+        ))?;
         bad(error.as_ref().is_some_and(|text| text.len() > 64))?;
         self.enqueue(move |connection, _| transition(connection, &id, generation, state, error))
     }
@@ -288,6 +333,7 @@ impl MetadataClient {
             if row.state != "removing" || row.generation != generation {
                 return Err(Error::InvalidState);
             }
+            if transaction.execute("INSERT INTO bt_deletion_receipts SELECT key,fingerprint,task_id FROM bt_submissions WHERE task_id=?1", [&id])? != 1 { return Err(Error::CorruptDatabase); }
             transaction.execute("DELETE FROM bt_tasks WHERE id=?1", [&id])?;
             transaction.commit()?;
             Ok(())
@@ -315,8 +361,16 @@ mod tests {
             target_key: target.to_string().repeat(64),
             total: 300,
             files: vec![
-                BtFile { path: "a/one.bin".into(), size: 100, selected: true },
-                BtFile { path: "a/two.bin".into(), size: 200, selected: false },
+                BtFile {
+                    path: "a/one.bin".into(),
+                    size: 100,
+                    selected: true,
+                },
+                BtFile {
+                    path: "a/two.bin".into(),
+                    size: 200,
+                    selected: false,
+                },
             ],
         }
     }
@@ -333,26 +387,47 @@ mod tests {
     fn register_is_idempotent_and_keeps_the_file_receipt() {
         let (_temp, store) = open();
         let client = store.client();
-        let (first, row) = client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
+        let (first, row) = client
+            .bt_register(registration("k1", "t1", 7, 'a'))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
         assert_eq!(first, BtAcceptance::Accepted("t1".into()));
         assert_eq!(row.state, "paused");
         assert_eq!(row.files.len(), 2);
         assert!(row.files[0].selected && !row.files[1].selected);
-        let (again, _) = client.bt_register(registration("k1", "t9", 9, 'b')).unwrap().blocking_wait().unwrap();
+        let (again, _) = client
+            .bt_register(registration("k1", "t9", 9, 'b'))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
         assert_eq!(again, BtAcceptance::Existing("t1".into()));
         let mut changed = registration("k1", "t9", 9, 'b');
         changed.fingerprint = [5; 32];
-        assert_eq!(client.bt_register(changed).unwrap().blocking_wait().err(), Some(Error::IdentityConflict));
+        assert_eq!(
+            client.bt_register(changed).unwrap().blocking_wait().err(),
+            Some(Error::IdentityConflict)
+        );
     }
 
     #[test]
     fn duplicate_info_hash_or_target_is_rejected() {
         let (_temp, store) = open();
         let client = store.client();
-        client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
-        let same_hash = client.bt_register(registration("k2", "t2", 7, 'b')).unwrap().blocking_wait();
+        client
+            .bt_register(registration("k1", "t1", 7, 'a'))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        let same_hash = client
+            .bt_register(registration("k2", "t2", 7, 'b'))
+            .unwrap()
+            .blocking_wait();
         assert_eq!(same_hash.err(), Some(Error::TargetConflict));
-        let same_target = client.bt_register(registration("k3", "t3", 8, 'a')).unwrap().blocking_wait();
+        let same_target = client
+            .bt_register(registration("k3", "t3", 8, 'a'))
+            .unwrap()
+            .blocking_wait();
         assert_eq!(same_target.err(), Some(Error::TargetConflict));
     }
 
@@ -360,16 +435,40 @@ mod tests {
     fn stale_generation_cannot_override_and_recovery_pauses_running_tasks() {
         let (_temp, store) = open();
         let client = store.client();
-        client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
-        let running = client.bt_transition("t1".into(), 0, "downloading", None).unwrap().blocking_wait().unwrap();
-        assert_eq!((running.state.as_str(), running.generation), ("downloading", 1));
-        let stale = client.bt_transition("t1".into(), 0, "failed", None).unwrap().blocking_wait();
+        client
+            .bt_register(registration("k1", "t1", 7, 'a'))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        let running = client
+            .bt_transition("t1".into(), 0, "downloading", None)
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        assert_eq!(
+            (running.state.as_str(), running.generation),
+            ("downloading", 1)
+        );
+        let stale = client
+            .bt_transition("t1".into(), 0, "failed", None)
+            .unwrap()
+            .blocking_wait();
         assert_eq!(stale.err(), Some(Error::StaleGeneration));
-        client.bt_save_progress("t1".into(), 1, 150).unwrap().blocking_wait().unwrap();
+        client
+            .bt_save_progress("t1".into(), 1, 150)
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
         client.bt_recover().unwrap().blocking_wait().unwrap();
         let row = client.bt_row("t1".into()).unwrap().blocking_wait().unwrap();
-        assert_eq!((row.state.as_str(), row.generation, row.saved), ("paused", 2, 150));
-        let late = client.bt_save_progress("t1".into(), 1, 200).unwrap().blocking_wait();
+        assert_eq!(
+            (row.state.as_str(), row.generation, row.saved),
+            ("paused", 2, 150)
+        );
+        let late = client
+            .bt_save_progress("t1".into(), 1, 200)
+            .unwrap()
+            .blocking_wait();
         assert_eq!(late.err(), Some(Error::StaleGeneration));
     }
 
@@ -377,15 +476,57 @@ mod tests {
     fn delete_is_two_phase_and_idempotent() {
         let (_temp, store) = open();
         let client = store.client();
-        client.bt_register(registration("k1", "t1", 7, 'a')).unwrap().blocking_wait().unwrap();
-        let generation = client.bt_begin_delete("t1".into()).unwrap().blocking_wait().unwrap();
-        let again = client.bt_begin_delete("t1".into()).unwrap().blocking_wait().unwrap();
+        client
+            .bt_register(registration("k1", "t1", 7, 'a'))
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        let generation = client
+            .bt_begin_delete("t1".into())
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        let again = client
+            .bt_begin_delete("t1".into())
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
         assert_eq!(generation, again);
-        let late = client.bt_transition("t1".into(), generation, "paused", None).unwrap().blocking_wait();
+        let late = client
+            .bt_transition("t1".into(), generation, "paused", None)
+            .unwrap()
+            .blocking_wait();
         assert_eq!(late.err(), Some(Error::StaleGeneration));
-        assert_eq!(client.bt_finish_delete("t1".into(), generation - 1).unwrap().blocking_wait().err(), Some(Error::InvalidState));
-        client.bt_finish_delete("t1".into(), generation).unwrap().blocking_wait().unwrap();
-        assert_eq!(client.bt_row("t1".into()).unwrap().blocking_wait().err(), Some(Error::NotFound));
-        assert!(client.bt_list().unwrap().blocking_wait().unwrap().is_empty());
+        assert_eq!(
+            client
+                .bt_finish_delete("t1".into(), generation - 1)
+                .unwrap()
+                .blocking_wait()
+                .err(),
+            Some(Error::InvalidState)
+        );
+        client
+            .bt_finish_delete("t1".into(), generation)
+            .unwrap()
+            .blocking_wait()
+            .unwrap();
+        assert_eq!(
+            client.bt_row("t1".into()).unwrap().blocking_wait().err(),
+            Some(Error::NotFound)
+        );
+        assert!(client
+            .bt_list()
+            .unwrap()
+            .blocking_wait()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            client
+                .bt_register(registration("k1", "t2", 7, 'a'))
+                .unwrap()
+                .blocking_wait()
+                .err(),
+            Some(Error::InvalidState)
+        );
     }
 }

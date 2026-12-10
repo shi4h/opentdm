@@ -16,8 +16,24 @@ pub struct Fetched {
     length: Option<u64>,
     total: Option<u64>,
     url: String,
+    version: Option<[u8; 32]>,
+}
+// A strong validator is scoped to the final resource URL. Store only its digest.
+fn resource_version(response: &reqwest::Response) -> Result<Option<[u8; 32]>> {
+    use sha2::{Digest, Sha256};
+    Ok(protocol::validator(response.headers())?.map(|validator| {
+        let mut hash = Sha256::new();
+        hash.update(response.url().as_str());
+        hash.update([0]);
+        hash.update(validator.value());
+        hash.finalize().into()
+    }))
 }
 impl Fetched {
+    pub(crate) fn version(&self) -> Option<[u8; 32]> {
+        self.version
+    }
+
     /// 响应声明的正文长度。
     pub fn length(&self) -> Option<u64> {
         self.length
@@ -38,7 +54,11 @@ impl Fetched {
 
 impl HttpEngine {
     /// 探测对象大小与是否支持区间：206 取 Content-Range 总长，200 取 Content-Length；有界重试。
-    pub async fn probe_size(&self, raw: &str, cancel: &CancellationToken) -> Result<(u64, bool)> {
+    pub(crate) async fn probe_size(
+        &self,
+        raw: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(u64, bool, Option<[u8; 32]>)> {
         let mut retry = RetryState::new(0);
         loop {
             retry.attempts += 1;
@@ -48,7 +68,12 @@ impl HttpEngine {
                     if !retry::retryable(failure.error.failure) {
                         return Err(retry.error(failure.error.stage, failure.error.failure));
                     }
-                    retry.failed(failure.error.failure, 0, failure.retry_after, self.retry_base)?;
+                    retry.failed(
+                        failure.error.failure,
+                        0,
+                        failure.retry_after,
+                        self.retry_base,
+                    )?;
                     retry.wait(cancel).await?;
                 }
             }
@@ -59,7 +84,7 @@ impl HttpEngine {
         &self,
         raw: &str,
         cancel: &CancellationToken,
-    ) -> std::result::Result<(u64, bool), RequestFailure> {
+    ) -> std::result::Result<(u64, bool, Option<[u8; 32]>), RequestFailure> {
         let spec = RequestSpec {
             quota_wait: None,
             authorization: None,
@@ -77,12 +102,12 @@ impl HttpEngine {
                 if range != (ByteRange { start: 0, end: 1 }) {
                     return Err(Error::new(Stage::Headers, Failure::InvalidRange).into());
                 }
-                Ok((total, true))
+                Ok((total, true, resource_version(&opened.response)?))
             }
             200 => {
                 let length = protocol::length(headers)?
                     .ok_or_else(|| Error::new(Stage::Headers, Failure::SizeUnknown))?;
-                Ok((length, false))
+                Ok((length, false, resource_version(&opened.response)?))
             }
             status => Err(Error::new(Stage::Headers, Failure::HttpStatus(status)).into()),
         }
@@ -121,7 +146,9 @@ impl HttpEngine {
             _ => return Err(Error::new(Stage::Headers, Failure::InvalidRange).into()),
         };
         let url = opened.response.url().to_string();
+        let version = resource_version(&opened.response)?;
         Ok(Fetched {
+            version,
             body: opened.into_body(),
             timeout: self.transport.timeout,
             length,
@@ -158,7 +185,12 @@ impl HttpEngine {
                     if !retry::retryable(failure.error.failure) {
                         return Err(retry.error(failure.error.stage, failure.error.failure));
                     }
-                    retry.failed(failure.error.failure, 0, failure.retry_after, self.retry_base)?;
+                    retry.failed(
+                        failure.error.failure,
+                        0,
+                        failure.retry_after,
+                        self.retry_base,
+                    )?;
                     retry.wait(cancel).await?;
                 }
             }
@@ -189,7 +221,10 @@ impl HttpEngine {
             }
             data.extend_from_slice(&chunk[..count]);
         }
-        if opened.length().is_some_and(|value| value != data.len() as u64) {
+        if opened
+            .length()
+            .is_some_and(|value| value != data.len() as u64)
+        {
             return Err(Error::new(Stage::Body, Failure::ShortRead).into());
         }
         Ok((data, opened.url))

@@ -16,6 +16,7 @@ use playlist::KeyRef;
 pub struct Segment {
     pub url: String,
     pub key: Option<KeyRef>,
+    pub(crate) version: Option<[u8; 32]>,
     pub cipher_len: u64,
     pub plain_len: u64,
     pub start: u64,

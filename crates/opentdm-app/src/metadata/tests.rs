@@ -884,7 +884,7 @@ fn schema_one_upgrade_preserves_existing_v2_data_and_backup() {
         .unwrap();
     drop(old);
     let store = MetadataStore::open(root.clone()).unwrap();
-    assert_eq!(store.info().schema_version, 3);
+    assert_eq!(store.info().schema_version, 4);
     assert_eq!(
         store
             .client()
@@ -978,7 +978,7 @@ fn schema_upgrade_write_failure_rolls_back_without_reset() {
     old.execute_batch("PRAGMA query_only=OFF").unwrap();
     drop(old);
     let store = MetadataStore::open(root).unwrap();
-    assert_eq!(store.info().schema_version, 3);
+    assert_eq!(store.info().schema_version, 4);
     assert_eq!(
         store
             .client()
@@ -1004,7 +1004,7 @@ fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
     transactions::accept(&mut old, submission("kept")).unwrap();
     drop(old);
     let store = MetadataStore::open(root.clone()).unwrap();
-    assert_eq!(store.info().schema_version, 3);
+    assert_eq!(store.info().schema_version, 4);
     drop(store);
     let backups = fs::read_dir(&root)
         .unwrap()
@@ -1019,10 +1019,14 @@ fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
         .count();
     assert_eq!(backups, 1);
     let current = Connection::open(&path).unwrap();
-    let count = |sql: &str| current.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let count = |sql: &str| {
+        current
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
     assert_eq!(count("SELECT count(*) FROM tasks"), 1);
     for table in ["bt_tasks", "bt_files", "bt_submissions"] {
         assert_eq!(count(&format!("SELECT count(*) FROM {table}")), 0);
     }
-    assert_eq!(count("PRAGMA user_version"), 3);
+    assert_eq!(count("PRAGMA user_version"), 4);
 }

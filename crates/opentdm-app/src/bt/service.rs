@@ -1,4 +1,4 @@
-use super::{folder_name, relative_path, Error, Result};
+use super::{folder_name, ownership::Manifest, relative_path, Error, Result};
 use crate::{
     files::TargetDirectory,
     metadata::{BtAcceptance, BtFile, BtRegistration, BtRow, MetadataClient},
@@ -16,7 +16,6 @@ use tokio::{sync::OnceCell, task::JoinHandle};
 
 const METADATA_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(1);
-const KEPT_LIMIT: usize = 100;
 
 #[derive(Clone)]
 pub enum BtSource {
@@ -66,6 +65,8 @@ struct Inner {
     peers: Vec<SocketAddr>,
     metadata_wait: Duration,
     poll: Duration,
+    operations: tokio::sync::Mutex<()>,
+    stopping: std::sync::atomic::AtomicBool,
     live: Mutex<HashMap<String, Live>>,
 }
 
@@ -77,7 +78,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn open_directory(path: &str, record: &str) -> Result<TargetDirectory> {
+pub(super) fn open_directory(path: &str, record: &str) -> Result<TargetDirectory> {
     let directory = TargetDirectory::open(Path::new(path)).map_err(|_| Error::Directory)?;
     let identity = serde_json::to_string(directory.identity()).map_err(|_| Error::Directory)?;
     if identity != record {
@@ -100,7 +101,11 @@ fn describe(listing: &Listing) -> Result<(String, Vec<BtFile>, u64)> {
             return Err(Error::UnsafeName);
         }
         total = total.checked_add(file.size).ok_or(Error::UnsafeName)?;
-        files.push(BtFile { path, size: file.size, selected: true });
+        files.push(BtFile {
+            path,
+            size: file.size,
+            selected: true,
+        });
     }
     if files.is_empty() {
         return Err(Error::Source);
@@ -110,12 +115,31 @@ fn describe(listing: &Listing) -> Result<(String, Vec<BtFile>, u64)> {
 
 impl BtService {
     pub fn new(meta: MetadataClient, output: PathBuf) -> Self {
-        Self::build(meta, output, OnceCell::new(), Vec::new(), METADATA_WAIT, POLL)
+        Self::build(
+            meta,
+            output,
+            OnceCell::new(),
+            Vec::new(),
+            METADATA_WAIT,
+            POLL,
+        )
     }
 
     #[cfg(test)]
-    pub fn with_client(meta: MetadataClient, output: PathBuf, client: Client, peers: Vec<SocketAddr>) -> Self {
-        Self::build(meta, output, OnceCell::from(client), peers, Duration::from_secs(5), Duration::from_millis(100))
+    pub fn with_client(
+        meta: MetadataClient,
+        output: PathBuf,
+        client: Client,
+        peers: Vec<SocketAddr>,
+    ) -> Self {
+        Self::build(
+            meta,
+            output,
+            OnceCell::from(client),
+            peers,
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+        )
     }
 
     fn build(
@@ -133,6 +157,8 @@ impl BtService {
             peers,
             metadata_wait,
             poll,
+            operations: Default::default(),
+            stopping: Default::default(),
             live: Mutex::new(HashMap::new()),
         }))
     }
@@ -170,7 +196,12 @@ impl BtService {
     pub async fn preview(&self, source: &BtSource) -> Result<BtPreview> {
         let listing = self.list(source).await?;
         let (name, files, total) = describe(&listing)?;
-        Ok(BtPreview { info_hash: listing.info_hash, name, files, total })
+        Ok(BtPreview {
+            info_hash: listing.info_hash,
+            name,
+            files,
+            total,
+        })
     }
 
     /// 登记并独占创建任务子目录；同一 key 重试返回同一任务，不重复创建。
@@ -191,21 +222,31 @@ impl BtService {
         for (index, file) in files.iter_mut().enumerate() {
             file.selected = selected.binary_search(&index).is_ok();
         }
-        let selected_total: u64 = files.iter().filter(|file| file.selected).map(|file| file.size).sum();
+        let selected_total: u64 = files
+            .iter()
+            .filter(|file| file.selected)
+            .map(|file| file.size)
+            .sum();
 
         let path = request.directory.clone();
         let folder = name.clone();
         let (directory, directory_path, record) = tokio::task::spawn_blocking(move || {
             let canonical = TargetDirectory::canonical(&path).map_err(|_| Error::Directory)?;
             let directory = TargetDirectory::open(&canonical).map_err(|_| Error::Directory)?;
-            directory.check_name(&folder).map_err(|_| Error::Directory)?;
-            let record = serde_json::to_string(directory.identity()).map_err(|_| Error::Directory)?;
+            directory
+                .check_name(&folder)
+                .map_err(|_| Error::Directory)?;
+            let record =
+                serde_json::to_string(directory.identity()).map_err(|_| Error::Directory)?;
             Ok::<_, Error>((directory, canonical, record))
         })
         .await
         .map_err(|_| Error::Directory)??;
 
-        let target_key = format!("{:x}", Sha256::digest(format!("{record}\0{}", name.to_uppercase())));
+        let target_key = format!(
+            "{:x}",
+            Sha256::digest(format!("{record}\0{}", name.to_uppercase()))
+        );
         let mut fingerprint = Sha256::new();
         fingerprint.update(listing.info_hash);
         fingerprint.update(record.as_bytes());
@@ -232,77 +273,136 @@ impl BtService {
             total: selected_total,
             files,
         };
+        let _guard = self.operation().await?;
         let (acceptance, row) = self.0.meta.bt_register(registration)?.resolve().await?;
         if let BtAcceptance::Accepted(_) = acceptance {
-            let created = tokio::task::spawn_blocking(move || directory.create_subdirectory(&name))
-                .await
-                .map_err(|_| Error::Directory)?;
-            if created.is_err() {
-                let generation = self.0.meta.bt_begin_delete(row.id.clone())?.resolve().await?;
-                self.0.meta.bt_finish_delete(row.id.clone(), generation)?.resolve().await?;
-                return Err(Error::Directory);
+            let creating = row.clone();
+            let (objects, created) = tokio::task::spawn_blocking(move || {
+                let mut objects = Manifest::default();
+                let created = objects.create(&creating, directory);
+                (objects, created)
+            })
+            .await
+            .map_err(|_| Error::Directory)?;
+            if objects.owns_root() {
+                let encoded = serde_json::to_string(&objects).map_err(|_| Error::Directory)?;
+                self.0
+                    .meta
+                    .bt_bind_objects(row.id.clone(), encoded)?
+                    .resolve()
+                    .await?;
+            }
+            if let Err(error) = created {
+                let generation = self
+                    .0
+                    .meta
+                    .bt_begin_delete(row.id.clone())?
+                    .resolve()
+                    .await?;
+                if objects.owns_root() {
+                    let deleting = row.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Manifest::cleanup(&deleting, Some(objects))
+                    })
+                    .await
+                    .map_err(|_| Error::Directory)??;
+                }
+                self.0
+                    .meta
+                    .bt_finish_delete(row.id.clone(), generation)?
+                    .resolve()
+                    .await?;
+                return Err(error);
             }
         }
         Ok((acceptance, row))
     }
-
+    async fn operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.0.operations.lock().await;
+        if self.0.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Engine);
+        }
+        Ok(guard)
+    }
+    async fn objects(&self, id: &str) -> Result<Option<Manifest>> {
+        self.0
+            .meta
+            .bt_objects(id.to_owned())?
+            .resolve()
+            .await?
+            .map(|text| serde_json::from_str(&text).map_err(|_| Error::Directory))
+            .transpose()
+    }
+    async fn attach(&self, row: &BtRow) -> Result<Torrent> {
+        let objects = self.objects(&row.id).await?.ok_or(Error::Directory)?;
+        let opening = row.clone();
+        let files = tokio::task::spawn_blocking(move || objects.open_files(&opening))
+            .await
+            .map_err(|_| Error::Directory)??;
+        let only = row
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.selected)
+            .map(|(i, _)| i)
+            .collect();
+        let bytes = row.torrent.clone().ok_or(Error::Source)?;
+        self.client()
+            .await?
+            .add_owned(
+                Source::File(bytes),
+                Self::folder_of(row),
+                only,
+                self.0.peers.clone(),
+                files,
+            )
+            .await
+            .map_err(|_| Error::Engine)
+    }
     fn folder_of(row: &BtRow) -> PathBuf {
         Path::new(&row.directory).join(&row.folder_name)
     }
 
     async fn fail(&self, id: &str, generation: i64, reason: &'static str) -> Result<()> {
-        let _ = self.0.meta.bt_transition(id.to_owned(), generation, "failed", Some(reason.into()))?.resolve().await?;
+        let _ = self
+            .0
+            .meta
+            .bt_transition(id.to_owned(), generation, "failed", Some(reason.into()))?
+            .resolve()
+            .await?;
         Ok(())
     }
 
     /// 开始或继续；重启后会话中没有该种子，按保存的种子字节重新加入并由引擎校验已有数据。
     pub async fn start(&self, id: &str) -> Result<BtRow> {
+        let _guard = self.operation().await?;
         let row = self.row(id).await?;
         match row.state.as_str() {
             "paused" | "failed" => {}
             "downloading" if self.monitored(id) => return Ok(row),
             _ => return Err(Error::Metadata(crate::metadata::Error::InvalidState)),
         }
-        let (path, record) = (row.directory.clone(), row.directory_record.clone());
-        let folder = Self::folder_of(&row);
-        tokio::task::spawn_blocking(move || {
-            open_directory(&path, &record)?;
-            match std::fs::symlink_metadata(&folder) {
-                Ok(meta) if meta.is_dir() => Ok(()),
-                _ => Err(Error::Directory),
-            }
-        })
-        .await
-        .map_err(|_| Error::Directory)??;
-
-        let running = self.0.meta.bt_transition(id.to_owned(), row.generation, "downloading", None)?.resolve().await?;
-        let client = self.client().await?;
-        let existing = self.0.live.lock().unwrap().get(id).map(|live| live.torrent.clone());
-        let torrent = match existing {
-            Some(torrent) => client.resume(&torrent).await.map(|()| torrent),
-            None => {
-                let only: Vec<usize> = running
-                    .files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, file)| file.selected)
-                    .map(|(index, _)| index)
-                    .collect();
-                let bytes = running.torrent.clone().ok_or(Error::Source)?;
-                client
-                    .add(Source::File(bytes), Self::folder_of(&running), Some(only), self.0.peers.clone())
-                    .await
-            }
-        };
-        let torrent = match torrent {
+        let running = self
+            .0
+            .meta
+            .bt_transition(id.to_owned(), row.generation, "downloading", None)?
+            .resolve()
+            .await?;
+        let torrent = match self.attach(&running).await {
             Ok(torrent) => torrent,
-            Err(_) => {
+            Err(error) => {
                 self.fail(id, running.generation, "engine-start").await?;
-                return Err(Error::Engine);
+                return Err(error);
             }
         };
         let monitor = self.spawn_monitor(id.to_owned(), running.generation, torrent.clone());
-        self.0.live.lock().unwrap().insert(id.to_owned(), Live { torrent, monitor: Some(monitor) });
+        self.0.live.lock().unwrap().insert(
+            id.to_owned(),
+            Live {
+                torrent,
+                monitor: Some(monitor),
+            },
+        );
         self.row(id).await
     }
 
@@ -312,24 +412,38 @@ impl BtService {
     }
 
     fn monitored(&self, id: &str) -> bool {
-        self.0.live.lock().unwrap().get(id).is_some_and(|live| live.monitor.is_some())
+        self.0
+            .live
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|live| live.monitor.is_some())
     }
 
     fn spawn_monitor(&self, id: String, generation: i64, torrent: Torrent) -> JoinHandle<()> {
-        let service = self.clone();
+        let weak = Arc::downgrade(&self.0);
+        let poll = self.0.poll;
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(service.0.poll).await;
-                let progress = torrent.progress();
-                let saved = match service.0.meta.bt_save_progress(id.clone(), generation, progress.saved) {
-                    Ok(pending) => pending.resolve().await,
-                    Err(error) => Err(error),
+                tokio::time::sleep(poll).await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
                 };
-                if saved.is_err() {
-                    return;
-                }
-                if service.persist(&id, generation, &progress).await.is_err() {
-                    return;
+                let service = BtService(inner);
+                let _guard = service.0.operations.lock().await;
+                let progress = torrent.progress();
+                let saved =
+                    match service
+                        .0
+                        .meta
+                        .bt_save_progress(id.clone(), generation, progress.saved)
+                    {
+                        Ok(pending) => pending.resolve().await,
+                        Err(error) => Err(error),
+                    };
+                if saved.is_err() || service.persist(&id, generation, &progress).await.is_err() {
+                    // Retain responsibility for a transiently failed monitor transaction.
+                    continue;
                 }
                 if progress.finished || progress.state == State::Failed {
                     return;
@@ -338,9 +452,14 @@ impl BtService {
         })
     }
 
-    async fn persist(&self, id: &str, generation: i64, progress: &opentdm_engine::bt::Progress) -> Result<()> {
+    async fn persist(
+        &self,
+        id: &str,
+        generation: i64,
+        progress: &opentdm_engine::bt::Progress,
+    ) -> Result<()> {
         if progress.state == State::Failed {
-            self.0.live.lock().unwrap().remove(id);
+            self.detach(id).await?;
             return self.fail(id, generation, "engine-failed").await;
         }
         if !progress.finished {
@@ -348,126 +467,140 @@ impl BtService {
         }
         let row = self.row(id).await?;
         if !row.seed {
-            let torrent = self.0.live.lock().unwrap().remove(id).map(|live| live.torrent);
-            if let (Some(torrent), Ok(client)) = (torrent, self.client().await) {
-                let _ = client.forget(&torrent).await;
-            }
+            self.detach(id).await?;
         }
-        self.0.meta.bt_transition(id.to_owned(), generation, "completed", None)?.resolve().await?;
+        self.0
+            .meta
+            .bt_transition(id.to_owned(), generation, "completed", None)?
+            .resolve()
+            .await?;
         Ok(())
     }
-
-    pub async fn pause(&self, id: &str) -> Result<BtRow> {
-        let torrent = {
-            let mut live = self.0.live.lock().unwrap();
-            live.get_mut(id).map(|entry| {
-                if let Some(monitor) = entry.monitor.take() {
-                    monitor.abort();
-                }
-                entry.torrent.clone()
-            })
-        };
+    // Caller holds operations, including while waiting for the engine and metadata.
+    async fn detach(&self, id: &str) -> Result<()> {
+        let torrent = self
+            .0
+            .live
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|l| l.torrent.clone());
         if let Some(torrent) = torrent {
-            self.client().await?.pause(&torrent).await.map_err(|_| Error::Engine)?;
-        }
-        let row = self.row(id).await?;
-        if row.state == "downloading" {
-            self.0.meta.bt_transition(id.to_owned(), row.generation, "paused", None)?.resolve().await?;
-        }
-        self.row(id).await
-    }
-
-    /// 退出前暂停全部运行中的任务，持久化进度后再关闭数据库。
-    pub async fn stop(&self) -> Result<()> {
-        let ids: Vec<String> = self.0.live.lock().unwrap().keys().cloned().collect();
-        let mut failed = false;
-        for id in ids {
-            failed |= self.pause(&id).await.is_err();
-        }
-        if failed {
-            return Err(Error::Engine);
+            let client = self.client().await?;
+            if torrent.progress().state != State::Failed {
+                client.pause(&torrent).await.map_err(|_| Error::Engine)?;
+            }
+            client.forget(&torrent).await.map_err(|_| Error::Engine)?;
+            self.0.live.lock().unwrap().remove(id);
         }
         Ok(())
     }
-
-    pub async fn set_seed(&self, id: &str, seed: bool) -> Result<()> {
-        Ok(self.0.meta.bt_set_seed(id.to_owned(), seed)?.resolve().await?)
-    }
-
-    /// 先持久化删除责任，再停止会话中的种子，只清理登记过的文件；未知内容保留并报告。
-    pub async fn delete(&self, id: &str) -> Result<BtDeleteReport> {
-        let generation = self.0.meta.bt_begin_delete(id.to_owned())?.resolve().await?;
-        let live = self.0.live.lock().unwrap().remove(id);
-        if let Some(live) = live {
-            if let Some(monitor) = live.monitor {
-                monitor.abort();
-            }
-            self.client().await?.forget(&live.torrent).await.map_err(|_| Error::Engine)?;
+    fn cancel_monitor(&self, id: &str) {
+        if let Some(monitor) = self
+            .0
+            .live
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .and_then(|l| l.monitor.take())
+        {
+            monitor.abort();
         }
+    }
+    async fn pause_locked(&self, id: &str) -> Result<BtRow> {
         let row = self.row(id).await?;
-        let report = tokio::task::spawn_blocking(move || cleanup(&row))
+        self.cancel_monitor(id);
+        let torrent = self
+            .0
+            .live
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|l| l.torrent.clone());
+        if let Some(t) = torrent {
+            self.client()
+                .await?
+                .pause(&t)
+                .await
+                .map_err(|_| Error::Engine)?;
+            if row.state == "downloading" {
+                self.0
+                    .meta
+                    .bt_save_progress(id.into(), row.generation, t.progress().saved)?
+                    .resolve()
+                    .await?;
+            }
+            self.detach(id).await?;
+        }
+        if row.state == "downloading" {
+            return Ok(self
+                .0
+                .meta
+                .bt_transition(id.into(), row.generation, "paused", None)?
+                .resolve()
+                .await?);
+        }
+        Ok(row)
+    }
+    pub async fn pause(&self, id: &str) -> Result<BtRow> {
+        let _guard = self.operation().await?;
+        self.pause_locked(id).await
+    }
+    pub async fn stop(&self) -> Result<()> {
+        self.0
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _guard = self.0.operations.lock().await;
+        let mut ids: std::collections::BTreeSet<_> =
+            self.0.live.lock().unwrap().keys().cloned().collect();
+        for row in self.rows().await? {
+            if row.state == "downloading" {
+                ids.insert(row.id);
+            }
+        }
+        for id in ids {
+            self.pause_locked(&id).await?;
+        }
+        Ok(())
+    }
+    pub async fn set_seed(&self, id: &str, seed: bool) -> Result<()> {
+        let _guard = self.operation().await?;
+        let row = self.row(id).await?;
+        if row.state == "completed" {
+            if !seed {
+                self.detach(id).await?;
+            } else if !self.0.live.lock().unwrap().contains_key(id) {
+                let t = self.attach(&row).await?;
+                self.0.live.lock().unwrap().insert(
+                    id.into(),
+                    Live {
+                        torrent: t,
+                        monitor: None,
+                    },
+                );
+            }
+        }
+        let saved = self.0.meta.bt_set_seed(id.into(), seed)?.resolve().await;
+        if saved.is_err() && seed && row.state == "completed" {
+            self.detach(id).await?;
+        }
+        Ok(saved?)
+    }
+    pub async fn delete(&self, id: &str) -> Result<BtDeleteReport> {
+        let _guard = self.operation().await?;
+        let generation = self.0.meta.bt_begin_delete(id.into())?.resolve().await?;
+        self.cancel_monitor(id);
+        self.detach(id).await?;
+        let row = self.row(id).await?;
+        let objects = self.objects(id).await?;
+        let report = tokio::task::spawn_blocking(move || Manifest::cleanup(&row, objects))
             .await
             .map_err(|_| Error::Directory)??;
-        self.0.meta.bt_finish_delete(id.to_owned(), generation)?.resolve().await?;
+        self.0
+            .meta
+            .bt_finish_delete(id.into(), generation)?
+            .resolve()
+            .await?;
         Ok(report)
     }
-}
-
-fn cleanup(row: &BtRow) -> Result<BtDeleteReport> {
-    let folder = Path::new(&row.directory).join(&row.folder_name);
-    match std::fs::symlink_metadata(&folder) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BtDeleteReport::default()),
-        Err(_) => return Err(Error::Directory),
-        Ok(meta) if !meta.is_dir() => return Err(Error::Directory),
-        Ok(_) => {}
-    }
-    open_directory(&row.directory, &row.directory_record)?;
-    let mut parents = std::collections::BTreeSet::new();
-    for file in &row.files {
-        let path = folder.join(&file.path);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.is_file() {
-                std::fs::remove_file(&path).map_err(|_| Error::Directory)?;
-            }
-        }
-        let mut parent = path.parent();
-        while let Some(dir) = parent {
-            if dir == folder {
-                break;
-            }
-            parents.insert(std::cmp::Reverse((dir.components().count(), dir.to_path_buf())));
-            parent = dir.parent();
-        }
-    }
-    for std::cmp::Reverse((_, dir)) in parents {
-        let _ = std::fs::remove_dir(&dir);
-    }
-    if std::fs::remove_dir(&folder).is_ok() {
-        return Ok(BtDeleteReport::default());
-    }
-    let mut kept = Vec::new();
-    collect(&folder, &folder, &mut kept);
-    Ok(BtDeleteReport { kept })
-}
-
-fn collect(base: &Path, dir: &Path, kept: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        if kept.len() >= KEPT_LIMIT {
-            return;
-        }
-        let path = entry.path();
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if is_dir {
-            collect(base, &path, kept);
-        } else if let Ok(relative) = path.strip_prefix(base) {
-            let normalized = relative
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            kept.push(normalized);
-        }
-    }
-    kept.sort();
 }

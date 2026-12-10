@@ -24,7 +24,10 @@ fn decode(bytes: Vec<u8>) -> Result<(String, String)> {
 
 #[cfg(unix)]
 fn entry(conn: &Connection, task_id: &str) -> Result<keyring::Entry> {
-    let prefix: String = space(conn)?.iter().map(|byte| format!("{byte:02x}")).collect();
+    let prefix: String = space(conn)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     keyring::Entry::new("opentdm-v2-ftp", &format!("{prefix}-{task_id}"))
         .map_err(|_| Error::CredentialUnavailable)
 }
@@ -44,7 +47,11 @@ fn load(conn: &Connection, _root: &std::path::Path, id: &str) -> Result<Option<V
     }
 }
 #[cfg(unix)]
-pub(in crate::metadata) fn erase(conn: &Connection, _root: &std::path::Path, id: &str) -> Result<()> {
+pub(in crate::metadata) fn erase(
+    conn: &Connection,
+    _root: &std::path::Path,
+    id: &str,
+) -> Result<()> {
     match entry(conn, id)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err(Error::CredentialUnavailable),
@@ -94,7 +101,11 @@ fn load(conn: &Connection, root: &std::path::Path, id: &str) -> Result<Option<Ve
     Ok(Some(super::protect(&data, &space(conn)?, false)?))
 }
 #[cfg(windows)]
-pub(in crate::metadata) fn erase(_conn: &Connection, root: &std::path::Path, id: &str) -> Result<()> {
+pub(in crate::metadata) fn erase(
+    _conn: &Connection,
+    root: &std::path::Path,
+    id: &str,
+) -> Result<()> {
     match std::fs::remove_file(file(root, id)?) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => Ok(other?),
@@ -102,6 +113,18 @@ pub(in crate::metadata) fn erase(_conn: &Connection, root: &std::path::Path, id:
 }
 
 impl MetadataClient {
+    /// 仅处理已经持久登记、且没有被任何任务接收的凭据。钱包离线时保留标记供重试。
+    pub(crate) fn reap_unused_ftp_logins(&self) -> Result<Pending<()>> {
+        self.enqueue(|db,root| {
+            let ids = db.prepare("SELECT f.task_id FROM ftp_logins f LEFT JOIN tasks t ON t.id=f.task_id WHERE t.id IS NULL")?.query_map([],|r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ids {
+                if !valid_id(&id) { return Err(Error::CorruptDatabase); }
+                erase(db,root,&id)?;
+                db.execute("DELETE FROM ftp_logins WHERE task_id=?1",[id])?;
+            }
+            Ok(())
+        })
+    }
     /// 保存或替换某任务的 FTP 账号；失败不落盘明文，也不退回匿名访问。
     pub(crate) fn save_ftp_login(
         &self,
@@ -112,13 +135,26 @@ impl MetadataClient {
         if !valid_id(&task_id) || !valid(&user, &secret) {
             return Err(Error::InvalidInput);
         }
-        self.enqueue(move |conn, root| store(conn, root, &task_id, &encode(&user, &secret)))
+        self.enqueue(move |conn, root| {
+            // 先登记清理责任。若随后进程退出，仍可依 task_id 找回独立凭据。
+            conn.execute("INSERT INTO ftp_logins(task_id) VALUES(?1)", [&task_id])?;
+            store(conn, root, &task_id, &encode(&user, &secret))
+        })
     }
     /// 未保存返回 None（匿名或公开来源）；读取失败是 CredentialUnavailable，绝不当作匿名。
     pub(crate) fn ftp_login(&self, task_id: String) -> Result<Pending<Option<(String, String)>>> {
         if !valid_id(&task_id) {
             return Err(Error::InvalidInput);
         }
-        self.enqueue(move |conn, root| load(conn, root, &task_id)?.map(decode).transpose())
+        self.enqueue(move |conn, root| {
+            if !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ftp_logins WHERE task_id=?1)",
+                [&task_id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(None);
+            }
+            load(conn, root, &task_id)?.map(decode).transpose()
+        })
     }
 }

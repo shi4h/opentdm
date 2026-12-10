@@ -1,5 +1,6 @@
 //! BT 应用服务：独立于单文件流水线，只通过 bt_* 元数据与引擎窄封装工作。
 mod naming;
+mod ownership;
 mod service;
 
 pub use naming::{folder_name, relative_path};

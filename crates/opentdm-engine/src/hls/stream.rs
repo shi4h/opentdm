@@ -6,9 +6,7 @@ use crate::http::{
 };
 use crate::transfer::RangeStream;
 use aes::Aes128;
-use cbc::cipher::{
-    block_padding::Pkcs7, generic_array::GenericArray, BlockDecryptMut, KeyIvInit,
-};
+use cbc::cipher::{block_padding::Pkcs7, generic_array::GenericArray, BlockDecryptMut, KeyIvInit};
 use futures_util::future::BoxFuture;
 use std::{
     sync::{atomic::AtomicU64, atomic::Ordering, Arc},
@@ -65,6 +63,10 @@ pub struct HlsStream {
     pending_at: usize,
     raw: Vec<u8>,
     terminal: bool,
+    resumable: bool,
+    restart: bool,
+    awaiting_reset: bool,
+    last_segment: Option<usize>,
 }
 
 impl HlsStream {
@@ -83,7 +85,12 @@ impl HlsStream {
         let position = range.start + received_prefix;
         let mut retry = RetryState::new(position);
         retry.range = Some(range);
+        let resumable = segments.iter().all(|s| s.version.is_some());
         Self {
+            resumable,
+            restart: !resumable,
+            awaiting_reset: false,
+            last_segment: None,
             engine,
             segments,
             keys,
@@ -117,6 +124,7 @@ impl HlsStream {
     /// 丢弃连接及其未交付的暂存；重连后按已交付位置重新推算要丢弃的前缀。
     fn drop_connection(&mut self) {
         self.current = None;
+        self.restart = !self.resumable;
         self.pending.clear();
         self.pending_at = 0;
     }
@@ -151,18 +159,40 @@ impl HlsStream {
         if !self.retry.next_wait.is_zero() {
             self.retry.wait(&self.cancel).await?;
         }
-        self.retry.attempts += 1;
-        let body = match self.engine.open_fetch(&segment.url, None, &self.cancel).await {
+        if self.last_segment != Some(index) {
+            // Opening the next healthy segment isn't a retry. For a full restart keep
+            // the accumulated failure budget until the original high-water is passed.
+            if self.resumable || self.retry.last_failure.is_none() {
+                self.retry = RetryState::new(self.position);
+                self.retry.range = Some(self.range);
+            }
+            self.last_segment = Some(index);
+        }
+        if self.retry.attempts == 0 {
+            self.retry.attempts = 1;
+        }
+        let body = match self
+            .engine
+            .open_fetch(&segment.url, None, &self.cancel)
+            .await
+        {
             Ok(body) => body,
             Err(error) => {
                 if !retryable(error.failure) {
                     return Err(self.retry.error(error.stage, error.failure));
                 }
-                self.retry.failed(error.failure, self.position, None, RETRY_BASE)?;
+                self.failed(error.failure)?;
+                self.restart = !self.resumable;
                 return Ok(false);
             }
         };
-        if body.length().is_some_and(|length| length != segment.cipher_len) {
+        if segment.version.is_some() && body.version() != segment.version {
+            return Err(self.retry.error(Stage::Headers, Failure::SourceChanged));
+        }
+        if body
+            .length()
+            .is_some_and(|length| length != segment.cipher_len)
+        {
             return Err(self.retry.error(Stage::Headers, Failure::SourceChanged));
         }
         let decryptor = match &segment.key {
@@ -187,6 +217,13 @@ impl HlsStream {
         Ok(true)
     }
 
+    fn failed(&mut self, failure: Failure) -> Result<()> {
+        self.retry
+            .failed(failure, self.position, None, RETRY_BASE)?;
+        self.retry.attempts += 1;
+        Ok(())
+    }
+
     /// 读一块网络数据并解密进暂存；分段结束时核对长度并去除填充。
     async fn pump(&mut self) -> Result<()> {
         let current = self.current.as_mut().expect("分段连接已建立");
@@ -199,7 +236,7 @@ impl HlsStream {
                     return Err(self.retry.error(error.stage, error.failure));
                 }
                 self.drop_connection();
-                return self.retry.failed(error.failure, self.position, None, RETRY_BASE);
+                return self.failed(error.failure);
             }
         };
         if count > 0 {
@@ -226,9 +263,7 @@ impl HlsStream {
         }
         if current.received != segment.cipher_len {
             self.drop_connection();
-            return self
-                .retry
-                .failed(Failure::ShortRead, self.position, None, RETRY_BASE);
+            return self.failed(Failure::ShortRead);
         }
         if let Some(decryptor) = current.decryptor.take() {
             let mut last = std::mem::take(&mut current.held);
@@ -252,6 +287,16 @@ impl HlsStream {
         loop {
             if self.cancel.is_cancelled() {
                 return Err(self.retry.error(Stage::Body, Failure::Cancelled));
+            }
+            if self.awaiting_reset {
+                return Err(self.retry.error(Stage::Consumer, Failure::RestartRequired));
+            }
+            if self.restart {
+                self.restart = false;
+                self.awaiting_reset = true;
+                return Ok(StreamEvent::Restart {
+                    attempt: self.retry.attempts.max(1),
+                });
             }
             let end = self.end();
             if self.position >= end {
@@ -289,6 +334,11 @@ impl RangeStream for HlsStream {
         self.position
     }
     fn acknowledge_restart(&mut self) -> Result<()> {
-        Err(self.retry.error(Stage::Consumer, Failure::RestartRequired))
+        if !self.awaiting_reset || self.terminal {
+            return Err(self.retry.error(Stage::Consumer, Failure::RestartRequired));
+        }
+        self.awaiting_reset = false;
+        self.position = 0;
+        Ok(())
     }
 }
