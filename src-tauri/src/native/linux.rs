@@ -47,6 +47,26 @@ pub fn copy(_owner: isize, text: &str) -> Result<()> {
 }
 /// 主窗口确认期间服务继续工作；只有明确选择“是”才返回 true。
 pub fn confirm(_owner: isize) -> bool {
+    // rfd 的 Linux 消息框使用 Zenity。KDE 发行版通常提供 KDialog。
+    if std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .any(|d| d.eq_ignore_ascii_case("KDE"))
+    {
+        match Command::new("kdialog")
+            .args([
+                "--title",
+                "保存并退出",
+                "--yesno",
+                "保存当前任务进度并退出 OpenTDM？",
+            ])
+            .status()
+        {
+            Ok(status) => return status.success(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
     MessageDialog::new()
         .set_level(MessageLevel::Warning)
         .set_title("保存并退出")
