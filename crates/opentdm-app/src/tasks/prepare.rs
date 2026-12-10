@@ -33,6 +33,7 @@ pub(crate) struct ProbedAdd {
 pub(crate) struct Resources {
     pub metadata: MetadataClient,
     pub http: HttpEngine,
+    pub ftp_pool: http::limit::RequestLimiter,
     pub budget: BufferBudget,
 }
 
@@ -107,7 +108,7 @@ impl Origin {
                     as std::sync::Arc<dyn RangedPlan>
             }
             Self::Ftp(source) => {
-                std::sync::Arc::new(source.plan(engine.limiter(), connections, layout)?)
+                std::sync::Arc::new(source.plan(connections, layout)?)
             }
             Self::Hls(source) => std::sync::Arc::new(source.plan(engine, connections, layout)?),
         })
@@ -194,7 +195,7 @@ pub(crate) async fn probe_add(
         )
     } else if ftp::source::is_ftp(&input.url) {
         Origin::Ftp(
-            ftp::Source::probe(&input.url, &cancel)
+            ftp::Source::probe(&resources.ftp_pool, &input.url, &cancel)
                 .await
                 .map_err(http_error)?,
         )
@@ -375,7 +376,7 @@ async fn source_and_target(
             .resolve()
             .await?;
         Origin::Ftp(
-            ftp::Source::probe_registered(&task.source_locator, login, cancel)
+            ftp::Source::probe_registered(&resources.ftp_pool, &task.source_locator, login, cancel)
                 .await
                 .map_err(http_error)?,
         )

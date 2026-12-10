@@ -13,6 +13,7 @@ pub struct Source {
     location: Location,
     locator: String,
     facts: Facts,
+    pool: RequestLimiter,
 }
 impl std::fmt::Debug for Source {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,22 +35,23 @@ pub fn is_ftp(raw: &str) -> bool {
 
 impl Source {
     /// 新提交：地址可含账号口令，联网探测后只保留脱敏地址。
-    pub async fn probe(raw: &str, cancel: &CancellationToken) -> Result<Self> {
+    pub async fn probe(pool: &RequestLimiter, raw: &str, cancel: &CancellationToken) -> Result<Self> {
         let location = parse(raw)?;
         let locator = redacted_locator(raw)?;
-        let facts = session::probe(&location, cancel).await?;
-        Ok(Self { location, locator, facts })
+        let facts = session::probe(pool, &location, cancel).await?;
+        Ok(Self { location, locator, facts, pool: pool.clone() })
     }
     /// 已登记任务：脱敏地址加任务单独保存的账号口令。
     pub async fn probe_registered(
+        pool: &RequestLimiter,
         locator: &str,
         login: Option<(String, String)>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let mut location = parse(locator)?;
         location.credentials = login.map(|(user, secret)| Credentials { user, secret });
-        let facts = session::probe(&location, cancel).await?;
-        Ok(Self { location, locator: locator.to_owned(), facts })
+        let facts = session::probe(pool, &location, cancel).await?;
+        Ok(Self { location, locator: locator.to_owned(), facts, pool: pool.clone() })
     }
     /// 需要单独入库保存的账号口令；匿名来源为 None。
     pub fn login(&self) -> Option<(String, String)> {
@@ -79,7 +81,6 @@ impl Source {
     }
     pub fn plan(
         &self,
-        limiter: RequestLimiter,
         connections: u8,
         layout: Vec<ByteRange>,
     ) -> Result<FtpPlan> {
@@ -89,7 +90,7 @@ impl Source {
             self.facts.clone(),
             connections,
             layout,
-            limiter,
+            self.pool.clone(),
         )
     }
 }

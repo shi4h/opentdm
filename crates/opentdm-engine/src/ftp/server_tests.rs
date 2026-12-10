@@ -36,7 +36,7 @@ async fn serve(tag: &str, passive: std::ops::RangeInclusive<u16>) -> (u16, Strin
 
 async fn plan_for(raw: &str, connections: u8) -> FtpPlan {
     let location = parse(raw).unwrap();
-    let facts = session::probe(&location, &CancellationToken::new())
+    let facts = session::probe(&Default::default(), &location, &CancellationToken::new())
         .await
         .unwrap();
     let layout = initial_layout(&facts);
@@ -71,7 +71,7 @@ async fn drain(plan: &FtpPlan, index: usize, prefix: u64) -> Vec<(u64, Vec<u8>)>
 async fn probe_reports_size_and_resume_capability() {
     let (_, raw) = serve("probe", 50000..=50099).await;
     let location = parse(&raw).unwrap();
-    let facts = session::probe(&location, &CancellationToken::new())
+    let facts = session::probe(&Default::default(), &location, &CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(facts.size, SIZE as u64);
@@ -112,4 +112,63 @@ async fn open_range_resumes_after_the_confirmed_prefix() {
     for (offset, bytes) in chunks {
         assert_eq!(bytes, expected[offset as usize..offset as usize + bytes.len()]);
     }
+}
+
+#[tokio::test]
+async fn same_host_sessions_share_ftp_quota_and_leave_http_independent() {
+    use crate::http::limit::{RequestClass, RequestLimiter, HOST_LIMIT, CONTROL_RESERVE};
+    use crate::http::Failure;
+    use std::time::Duration;
+    let (_, raw) = serve("quota", 50300..=50399).await;
+    let ftp = RequestLimiter::default();
+    let http = RequestLimiter::default();
+    let host = "127.0.0.1";
+    let cancel = CancellationToken::new();
+    let mut http_busy = Vec::new();
+    for _ in 0..HOST_LIMIT {
+        http_busy.push(http.acquire(host.into(), RequestClass::Control, &cancel).await.unwrap());
+    }
+    let mut active = Vec::new();
+    for _ in 0..HOST_LIMIT - CONTROL_RESERVE {
+        let source = super::Source::probe(&ftp, &raw, &cancel).await.unwrap();
+        let plan = source.plan(1, source.ranges()).unwrap();
+        let mut stream = plan.open_range(0, 0, cancel.clone()).await.unwrap();
+        assert!(matches!(stream.next(&mut [0; 1]).await.unwrap(), StreamEvent::Data { .. }));
+        active.push(stream);
+    }
+    assert_eq!(ftp.snapshot().data, HOST_LIMIT - CONTROL_RESERVE);
+    let mut controls = Vec::new();
+    for _ in 0..CONTROL_RESERVE {
+        controls.push(ftp.acquire(host.into(), RequestClass::Control, &cancel).await.unwrap());
+    }
+    let waiting = CancellationToken::new();
+    let probe = super::Source::probe_registered(&ftp, &raw, None, &waiting);
+    tokio::pin!(probe);
+    assert!(tokio::time::timeout(Duration::from_millis(25), &mut probe).await.is_err());
+    assert_eq!(ftp.snapshot().waiting, 1);
+    drop(http_busy);
+    let _http_request = http.acquire(host.into(), RequestClass::Data, &cancel).await.unwrap();
+    waiting.cancel();
+    assert_eq!(probe.await.unwrap_err().failure, Failure::Cancelled);
+    assert_eq!(ftp.snapshot().waiting, 0);
+    drop(controls);
+    drop(active);
+    assert_eq!(ftp.snapshot().active, 0);
+}
+
+#[tokio::test]
+async fn refused_login_releases_probe_quota() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ftp://{}/file", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        conn.write_all(b"220 ready\r\n").await.unwrap();
+        conn.read_exact(&mut [0; 4]).await.unwrap();
+        conn.write_all(b"530 denied\r\n").await.unwrap();
+    });
+    let pool = Default::default();
+    let result = super::Source::probe(&pool, &url, &CancellationToken::new()).await;
+    assert_eq!(result.unwrap_err().failure, crate::http::Failure::FtpLogin);
+    assert_eq!(pool.snapshot().active, 0);
 }

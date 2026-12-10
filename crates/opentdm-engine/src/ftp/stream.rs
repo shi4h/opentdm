@@ -92,9 +92,7 @@ impl FtpStream {
 
     /// 先关闭数据连接和控制连接，再归还槽位与预约。
     fn finish(&mut self) {
-        self.transfer = None;
-        self.client = None;
-        self.permit = None;
+        self.drop_connection();
         self.slot = None;
         self.reservation = None;
         self.terminal = true;
@@ -131,9 +129,9 @@ impl FtpStream {
     }
 
     fn drop_connection(&mut self) {
-        self.permit = None;
         self.transfer = None;
         self.client = None;
+        self.permit = None;
     }
 
     pub async fn next(&mut self, buffer: &mut [u8]) -> Result<StreamEvent> {
@@ -177,6 +175,7 @@ impl FtpStream {
                 }
                 self.retry.attempts += 1;
                 if let Err(error) = self.open().await {
+                    self.drop_connection();
                     if !retryable(error.failure) {
                         return Err(self.retry.error(error.stage, error.failure));
                     }

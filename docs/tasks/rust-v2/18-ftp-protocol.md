@@ -4,11 +4,11 @@
 
 ## 可演示结果
 
-支持通过 `ftp://`、`ftpes://`、`ftps://`（含内联账号口令）下载文件，支持多区间 `REST+RETR` 续传与工作窃取，接入共享连接配额，凭据按任务加密保存并在日志与界面脱敏。
+支持通过 `ftp://`、`ftpes://`、`ftps://`（含内联账号口令）下载文件，支持多区间 `REST+RETR` 续传与工作窃取，接入 FTP／FTPS 共享的独立会话池，凭据按任务加密保存并在日志与界面脱敏。
 
 ## 实施范围
 
-- 在 `opentdm-engine` 新增 `ftp` 模块（基于 `suppaftp` + `native-tls`），实现 `RangedPlan` 与 `RangeStream`，复用 HTTP 的重试预算、工作窃取与共享 `RequestLimiter` 数据配额。
+- 在 `opentdm-engine` 新增 `ftp` 模块（基于 `suppaftp` + `native-tls`），实现 `RangedPlan` 与 `RangeStream`，复用 HTTP 的重试预算、工作窃取与 `RequestLimiter` 实现。V2-24 起使用独立实例管理 FTP 探测与传输。
 - 账号口令从 URL 剥离，不写入 SQLite 的 `source_locator`；口令按任务单独保存（Windows 为 DPAPI 加密文件，Linux 为 Secret Service），删除任务时同步清除。
 - 应用层以 `Origin` 枚举统一 HTTP 与 FTP 的探测、登记与恢复；前端通过链接输入框提示支持 `ftp://` 写法。
 

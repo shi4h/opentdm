@@ -28,10 +28,6 @@ pub struct HttpEngine {
     retry_base: Duration,
 }
 impl HttpEngine {
-    /// FTP 等其他协议共用同一个限流器，全局与单主机配额不因协议而分裂。
-    pub fn limiter(&self) -> RequestLimiter {
-        self.transport.limiter.clone()
-    }
     /// 本轮并发配置固定为 1～32，逻辑区间与并发独立；三任务调度仍由应用层负责。
     pub fn plan(&self, source: Source, connections: u8) -> Result<DownloadPlan> {
         let layout = source.ranges();

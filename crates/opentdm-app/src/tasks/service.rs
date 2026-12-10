@@ -89,6 +89,7 @@ impl TaskService {
         let resources = Resources {
             metadata,
             http,
+            ftp_pool: Default::default(),
             budget: BufferBudget::standard(),
         };
         let (sender, receiver) = tokio::sync::mpsc::channel(65);

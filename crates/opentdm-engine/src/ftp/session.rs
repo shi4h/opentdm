@@ -1,6 +1,6 @@
 //! 单条 FTP 控制连接的建立、登录与来源探测；所有错误折叠为固定失败类别，不含地址、账号或服务端文本。
 use super::{Location, Security};
-use crate::http::{CancellationToken, Error, Failure, Result, Stage};
+use crate::http::{limit::{RequestClass, RequestLimiter}, CancellationToken, Error, Failure, Result, Stage};
 use std::time::Duration;
 use suppaftp::{
     async_native_tls::TlsConnector,
@@ -58,7 +58,7 @@ pub(super) async fn step<T>(
 }
 
 /// 连接、按需升级 TLS、登录并切到二进制模式；无账号信息时使用匿名登录。
-pub async fn connect(location: &Location, cancel: &CancellationToken) -> Result<Client> {
+pub(super) async fn connect(location: &Location, cancel: &CancellationToken) -> Result<Client> {
     let address = (location.host.as_str(), location.port);
     let connector = || AsyncNativeTlsConnector::from(TlsConnector::new());
     let mut client = match location.security {
@@ -119,7 +119,8 @@ pub async fn connect(location: &Location, cancel: &CancellationToken) -> Result<
 }
 
 /// 读取大小、修改时间与续传能力；服务端不给 SIZE 无法确定区间，按 SizeUnknown 拒绝。
-pub async fn probe(location: &Location, cancel: &CancellationToken) -> Result<Facts> {
+pub(super) async fn probe(pool: &RequestLimiter, location: &Location, cancel: &CancellationToken) -> Result<Facts> {
+    let _permit = pool.acquire(location.host.clone(), RequestClass::Control, cancel).await?;
     let mut client = connect(location, cancel).await?;
     let size = step(
         Stage::Headers,
@@ -145,7 +146,8 @@ pub async fn probe(location: &Location, cancel: &CancellationToken) -> Result<Fa
         Ok(features) => features.keys().any(|name| name.eq_ignore_ascii_case("REST")),
         Err(_) => false,
     };
-    let _ = client.quit().await;
+    let _ = step(Stage::Headers, COMMAND_TIMEOUT, cancel, client.quit()).await;
+    if cancel.is_cancelled() { return Err(Error::new(Stage::Headers, Failure::Cancelled)); }
     Ok(Facts {
         size,
         resumable: resumable && modified.is_some(),
