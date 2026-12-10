@@ -17,6 +17,8 @@ pub enum Error {
     Directory,
     /// 引擎拒绝了操作。
     Engine,
+    /// 会话额度已由下载、做种或磁力元数据请求占用。
+    PeerCapacity,
     /// 元数据事务失败。
     Metadata(crate::metadata::Error),
 }

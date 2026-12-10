@@ -382,3 +382,57 @@ async fn concurrent_start_and_delete_leave_no_engine_handle() {
     assert!(!f.downloads.join("album").exists());
     assert!(f.service.rows().await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_seeding_and_magnet_resolution_contend_for_one_budget() {
+    let fixture = fixture().await;
+    let service = &fixture.service;
+    // Leave precisely one live torrent's allocation available.
+    let _other = service
+        .reserve_peers(256 - opentdm_engine::bt::TORRENT_PEERS)
+        .unwrap();
+    let (_, first) = service
+        .add(request(&fixture, "budget-first", None))
+        .await
+        .unwrap();
+    let path = fixture._temp.path().join("other.bin");
+    std::fs::write(&path, [42; 16384]).unwrap();
+    let second_torrent = make_torrent(&path, 16384).await;
+    let (_, second) = service
+        .add(BtAdd {
+            source: BtSource::Torrent(second_torrent),
+            ..request(&fixture, "budget-second", None)
+        })
+        .await
+        .unwrap();
+    service.set_seed(&first.id, true).await.unwrap();
+    service.start(&first.id).await.unwrap();
+    assert_eq!(
+        service.start(&second.id).await.err(),
+        Some(Error::PeerCapacity)
+    );
+    assert_eq!(service.row(&second.id).await.unwrap().state, "paused");
+    assert_eq!(
+        service
+            .preview(&BtSource::Magnet("magnet:?xt=synthetic".into()))
+            .await
+            .err(),
+        Some(Error::PeerCapacity)
+    );
+    assert_eq!(finished(service, &first.id).await.state, "completed");
+    assert_eq!(
+        service.start(&second.id).await.err(),
+        Some(Error::PeerCapacity)
+    );
+    service.set_seed(&first.id, false).await.unwrap();
+    service.start(&second.id).await.unwrap();
+    service.pause(&second.id).await.unwrap();
+    service.set_seed(&first.id, true).await.unwrap();
+    service.delete(&first.id).await.unwrap();
+    service.start(&second.id).await.unwrap();
+    service.delete(&second.id).await.unwrap();
+
+    let _available = service
+        .reserve_peers(opentdm_engine::bt::TORRENT_PEERS)
+        .unwrap();
+}

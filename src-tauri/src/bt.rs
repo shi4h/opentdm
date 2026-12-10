@@ -44,6 +44,7 @@ pub fn message(error: &Error) -> &'static str {
         Error::Source => "无法解析种子或磁力链接，或等待元数据超时。",
         Error::UnsafeName => "种子中含不安全的文件名，已拒绝。",
         Error::Directory => "下载目录不可用，或同名内容已存在。",
+        Error::PeerCapacity => "BT 连接名额已满，请暂停其他任务或停止做种后重试。",
         Error::Engine => "BT 引擎操作失败，请稍后重试。",
         Error::Metadata(opentdm_app::metadata::Error::Capacity) => "任务数达到上限。",
         Error::Metadata(_) => "保存失败，或该种子已存在。",

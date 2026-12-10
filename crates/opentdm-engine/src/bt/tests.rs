@@ -190,3 +190,18 @@ async fn loopback_multi_file_selection_layout() {
     assert_eq!(skipped.len(), 0);
     client.forget(&torrent).await.unwrap();
 }
+
+#[tokio::test]
+async fn session_upload_budget_allows_initial_burst_and_then_paces_bytes() {
+    use std::num::NonZeroU32;
+    let temp = tempfile::tempdir().unwrap();
+    let mut options = local_options();
+    options.ratelimits = session_options().ratelimits;
+    let session = Session::new_with_opts(temp.path().into(), options).await.unwrap();
+    let burst = NonZeroU32::new(UPLOAD_BYTES_PER_SECOND).unwrap();
+    let half = NonZeroU32::new(UPLOAD_BYTES_PER_SECOND / 2).unwrap();
+    let start = std::time::Instant::now();
+    session.ratelimits.prepare_for_upload(burst).await.unwrap();
+    session.ratelimits.prepare_for_upload(half).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(450));
+}

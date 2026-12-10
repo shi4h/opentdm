@@ -15,6 +15,23 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+pub const TORRENT_PEERS: u32 = 32;
+// librqbit 9.1.0 dht_utils::read_metainfo_from_peer_receiver uses its own semaphore.
+pub const MAGNET_PEERS: u32 = 128;
+pub const UPLOAD_BYTES_PER_SECOND: u32 = 1024 * 1024;
+
+fn session_options() -> SessionOptions {
+    SessionOptions {
+        ratelimits: librqbit::limits::LimitsConfig {
+            upload_bps: std::num::NonZeroU32::new(UPLOAD_BYTES_PER_SECOND),
+            ..Default::default()
+        },
+        disable_local_service_discovery: true,
+        listen: Some(ListenerOptions::default()),
+        ..SessionOptions::default()
+    }
+}
+
 /// BT 任务的粗粒度状态，不暴露底层库类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -65,11 +82,7 @@ impl Client {
     }
 
     pub async fn new(default_output: &Path) -> Result<Self, String> {
-        let options = SessionOptions {
-            disable_local_service_discovery: true,
-            listen: Some(ListenerOptions::default()),
-            ..SessionOptions::default()
-        };
+        let options = session_options();
         Session::new_with_opts(default_output.to_owned(), options)
             .await
             .map(Self)
@@ -118,6 +131,7 @@ impl Client {
         let options = AddTorrentOptions {
             output_folder: Some(folder.to_string_lossy().into_owned()),
             only_files,
+            peer_limit: Some(TORRENT_PEERS as usize),
             storage_factory,
             overwrite: false,
             initial_peers: (!peers.is_empty()).then_some(peers),

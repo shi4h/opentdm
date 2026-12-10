@@ -73,7 +73,7 @@ V2-01～V2-12 保持已完成。下表记录多协议与 Linux 支持的阶段�
 | [V2-22](../tasks/rust-v2/22-review-fix-baseline.md) | 将 12 项修复和 schema 4 新文件纳入可复现提交 | V2-18～20 | 已完成（`479a659`） |
 | [V2-23](../tasks/rust-v2/23-global-task-capacity.md) | 普通任务与 BT 合计 10,000 条的事务容量检查 | V2-22 | 已完成 |
 | [V2-24](../tasks/rust-v2/24-ftp-quota-isolation.md) | FTP/FTPS 独立配额及 R21、A25 口径对齐 | V2-22 | 已完成 |
-| [V2-25](../tasks/rust-v2/25-bt-peer-upload-limits.md) | BT peer 总额度和上传带宽限制 | V2-22 | 未开始 |
+| [V2-25](../tasks/rust-v2/25-bt-peer-upload-limits.md) | BT peer 总额度和上传带宽限制 | V2-22 | 已实现，Linux 短测通过 |
 | [V2-26](../tasks/rust-v2/26-bt-trackers-and-utp.md) | 任务级 Tracker 管理、脱敏及默认 uTP | V2-22 | 未开始 |
 | [V2-27](../tasks/rust-v2/27-bt-file-receipt.md) | 桌面按任务分页查看逐文件完成回执 | V2-22 | 未开始 |
 | [V2-28](../tasks/rust-v2/28-cross-platform-closeout.md) | Windows/Linux 短测、实机窗口与候选包交付记录 | V2-23～27 | 未开始 |

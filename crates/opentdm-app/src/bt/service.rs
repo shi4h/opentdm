@@ -55,6 +55,7 @@ pub struct BtDeleteReport {
 
 struct Live {
     torrent: Torrent,
+    _peers: tokio::sync::OwnedSemaphorePermit,
     monitor: Option<JoinHandle<()>>,
 }
 
@@ -68,6 +69,7 @@ struct Inner {
     operations: tokio::sync::Mutex<()>,
     stopping: std::sync::atomic::AtomicBool,
     live: Mutex<HashMap<String, Live>>,
+    peer_pool: Arc<tokio::sync::Semaphore>,
 }
 
 /// 会话在第一次需要时才创建，启动应用不监听端口也不连 DHT。
@@ -160,6 +162,7 @@ impl BtService {
             operations: Default::default(),
             stopping: Default::default(),
             live: Mutex::new(HashMap::new()),
+            peer_pool: Arc::new(tokio::sync::Semaphore::new(256)),
         }))
     }
 
@@ -184,7 +187,19 @@ impl BtService {
         Ok(self.0.meta.bt_row(id.to_owned())?.resolve().await?)
     }
 
+    pub(super) fn reserve_peers(&self, count: u32) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.0
+            .peer_pool
+            .clone()
+            .try_acquire_many_owned(count)
+            .map_err(|_| Error::PeerCapacity)
+    }
+
     async fn list(&self, source: &BtSource) -> Result<Listing> {
+        let _peers = match source {
+            BtSource::Magnet(_) => Some(self.reserve_peers(opentdm_engine::bt::MAGNET_PEERS)?),
+            BtSource::Torrent(_) => None,
+        };
         self.client()
             .await?
             .list(source.engine(), self.0.metadata_wait)
@@ -382,6 +397,7 @@ impl BtService {
             "downloading" if self.monitored(id) => return Ok(row),
             _ => return Err(Error::Metadata(crate::metadata::Error::InvalidState)),
         }
+        let peers = self.reserve_peers(opentdm_engine::bt::TORRENT_PEERS)?;
         let running = self
             .0
             .meta
@@ -400,6 +416,7 @@ impl BtService {
             id.to_owned(),
             Live {
                 torrent,
+                _peers: peers,
                 monitor: Some(monitor),
             },
         );
@@ -570,11 +587,13 @@ impl BtService {
             if !seed {
                 self.detach(id).await?;
             } else if !self.0.live.lock().unwrap().contains_key(id) {
+                let peers = self.reserve_peers(opentdm_engine::bt::TORRENT_PEERS)?;
                 let t = self.attach(&row).await?;
                 self.0.live.lock().unwrap().insert(
                     id.into(),
                     Live {
                         torrent: t,
+                        _peers: peers,
                         monitor: None,
                     },
                 );
