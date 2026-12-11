@@ -94,8 +94,13 @@ impl DesktopState {
 /// 创建主窗口并沿用既有主题尺寸；前端资源只从应用内嵌文件加载。
 pub fn create_main(app: &tauri::App) -> tauri::Result<()> {
     let state = app.state::<DesktopState>();
+    let title = if cfg!(debug_assertions) {
+        "OpenTDM V2 · 开发预览"
+    } else {
+        "OpenTDM V2"
+    };
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("OpenTDM V2 · 开发预览")
+        .title(title)
         .inner_size(1100.0, 720.0)
         .min_inner_size(760.0, 520.0)
         .data_directory(state.webview_directory.clone())
@@ -175,16 +180,48 @@ pub fn publish_changes(app: AppHandle) {
         }
     });
 }
-/// 取消确认不影响传输；确认后统一保存，失败保留窗口，下一次关闭继续等待同一个停止操作。
+/// 仅在存在活动传输、排队、收尾、做种或状态无法确认时提示关闭确认；空闲时仍走完整安全保存退出流程。
+fn needs_close_confirmation(
+    tasks: Option<&[opentdm_app::tasks::TaskView]>,
+    bt_rows: Option<&[opentdm_app::metadata::BtSummary]>,
+) -> bool {
+    let std_active = match tasks {
+        Some(list) => list.iter().any(|t| {
+            t.operation.is_some()
+                || matches!(
+                    t.state.as_str(),
+                    "queued" | "downloading" | "finalizing" | "removing"
+                )
+        }),
+        None => true,
+    };
+    let bt_active = match bt_rows {
+        Some(rows) => rows.iter().any(|r| {
+            matches!(r.state.as_str(), "downloading" | "removing")
+                || (r.state == "completed" && r.seed)
+        }),
+        None => true,
+    };
+    std_active || bt_active
+}
+/// 无活动任务时直接安全保存退出；存在活动传输或做种时先弹窗确认，失败保留窗口以便重试。
 async fn save_and_close(app: AppHandle, owner: isize) {
     let state = app.state::<DesktopState>();
-    if !state.closing.load(Ordering::Acquire)
-        && !tauri::async_runtime::spawn_blocking(move || crate::native::confirm(owner))
-            .await
-            .unwrap_or(false)
-    {
-        state.prompting.store(false, Ordering::Release);
-        return;
+    if !state.closing.load(Ordering::Acquire) {
+        let tasks = state.client.list().await.ok();
+        let bt_rows = state.bt.rows().await.ok();
+        let should_confirm = needs_close_confirmation(
+            tasks.as_ref().map(|s| s.tasks.as_slice()),
+            bt_rows.as_deref(),
+        );
+        if should_confirm
+            && !tauri::async_runtime::spawn_blocking(move || crate::native::confirm(owner))
+                .await
+                .unwrap_or(false)
+        {
+            state.prompting.store(false, Ordering::Release);
+            return;
+        }
     }
     state.closing.store(true, Ordering::Release);
     let _ = app.emit_to("main", "downloads:shutdown", ());
@@ -279,5 +316,41 @@ mod tests {
         };
         assert!(selection.select("B", false).is_err());
         assert_eq!(selection.id, "A");
+    }
+    /// 空列表及仅含静止任务时无需弹窗打断关闭；存在下载中、做种或查询失败时保留确认。
+    #[test]
+    fn close_confirmation_only_when_work_is_active() {
+        let sample_bt = |state: &str, seed: bool| opentdm_app::metadata::BtSummary {
+            id: "bt-1".into(),
+            state: state.into(),
+            generation: 1,
+            folder_name: "demo".into(),
+            info_hash: [0; 20],
+            total: 100,
+            saved: 100,
+            seed,
+            files: 1,
+            selected_files: 1,
+        };
+        assert!(!needs_close_confirmation(Some(&[]), Some(&[])));
+        assert!(needs_close_confirmation(None, Some(&[])));
+        assert!(needs_close_confirmation(Some(&[]), None));
+
+        assert!(!needs_close_confirmation(
+            Some(&[]),
+            Some(&[sample_bt("completed", false)])
+        ));
+        assert!(!needs_close_confirmation(
+            Some(&[]),
+            Some(&[sample_bt("paused", false)])
+        ));
+        assert!(needs_close_confirmation(
+            Some(&[]),
+            Some(&[sample_bt("completed", true)])
+        ));
+        assert!(needs_close_confirmation(
+            Some(&[]),
+            Some(&[sample_bt("downloading", false)])
+        ));
     }
 }

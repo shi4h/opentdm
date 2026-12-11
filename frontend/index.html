@@ -8,193 +8,415 @@
   <script type="module" src="/downloads.js"></script>
 </head>
 <body class="main-window">
-  <header class="toolbar" aria-label="任务操作">
-    <button class="primary" id="add"><span class="plus" aria-hidden="true">＋</span>新增下载</button>
-    <span class="separator" aria-hidden="true"></span>
-    <button id="pause" disabled title="选择排队或下载中的任务后暂停">暂停</button>
-    <button id="resume" disabled title="选择已暂停的任务后继续">继续</button>
-    <button id="retry" disabled title="选择失败任务，校验后重试原任务">重试</button>
-    <button id="remove" disabled aria-haspopup="dialog" title="删除记录和临时分块，保留最终文件">删除任务</button>
-    <button id="details" disabled>查看详情</button>
-    <button id="configure-connections" disabled aria-haspopup="dialog">并发设置</button>
-    <button id="locate" disabled title="选择当前分类中的已完成任务后定位文件">打开所在目录</button>
-    <span class="separator" aria-hidden="true"></span>
-    <button id="toolbar-bt-add" aria-haspopup="dialog" title="通过磁力链接或 .torrent 文件新建 BT 下载">BT 下载</button>
-    <span class="toolbar-note">HTTP / FTP / HLS / BT</span>
-  </header>
-  <div class="workspace">
-    <nav class="sidebar" aria-label="任务状态">
-      <p class="nav-title">下载任务</p>
-      <button class="selected" aria-current="page" data-filter="全部任务"><span>全部任务</span><span>0</span></button>
-      <button data-filter="下载中"><span>下载中</span><span>0</span></button>
-      <button data-filter="已暂停"><span>已暂停</span><span>0</span></button>
-      <button data-filter="已完成"><span>已完成</span><span>0</span></button>
-      <button data-filter="失败"><span>失败</span><span>0</span></button>
-      <div class="credential-entry"><button id="hf-credentials" aria-haspopup="dialog">HF 凭据</button><p class="section-note">模型下载可选</p></div>
-    </nav>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="任务导航">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5"/>
+            <path d="M5 19h14"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">OpenTDM</span>
+          <span class="brand-tag">V2</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="任务状态筛选">
+        <button class="nav-item selected" aria-current="page" data-filter="全部任务">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" width="14" height="13" rx="2.5"/><path d="M3 8h14"/></svg>
+          </span>
+          <span class="nav-label">全部任务</span>
+          <span class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-filter="下载中">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5v9.5m0 0-3.5-3.5M10 13l3.5-3.5M4 16.5h12"/></svg>
+          </span>
+          <span class="nav-label">下载中</span>
+          <span class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-filter="已暂停">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="4" width="3" height="12" rx="1"/><rect x="11.5" y="4" width="3" height="12" rx="1"/></svg>
+          </span>
+          <span class="nav-label">已暂停</span>
+          <span class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-filter="已完成">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="m7 10.2 2.1 2.1 4-4.3"/></svg>
+          </span>
+          <span class="nav-label">已完成</span>
+          <span class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-filter="失败">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="M10 6.5v4.2m0 2.8h.01"/></svg>
+          </span>
+          <span class="nav-label">失败</span>
+          <span class="nav-count">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="sidebar-utility" id="theme-toggle" type="button" title="切换浅色 / 深色外观">
+          <span class="nav-icon" aria-hidden="true">
+            <svg class="icon-sun" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="10" cy="10" r="3.5"/><path d="M10 2.5v2m0 11v2M2.5 10h2m11 0h2M4.7 4.7l1.4 1.4m7.8 7.8 1.4 1.4m0-10.6-1.4 1.4m-7.8 7.8-1.4 1.4"/></svg>
+            <svg class="icon-moon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 12.6A6.8 6.8 0 0 1 7.4 3.8a6.8 6.8 0 1 0 8.8 8.8Z"/></svg>
+          </span>
+          <span class="nav-label" id="theme-toggle-label">深色外观</span>
+        </button>
+        <button class="sidebar-utility" id="settings-open" type="button" aria-haspopup="dialog" title="外观与 HuggingFace 凭据设置">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="2.7"/><path d="M10 2.8v1.7m0 11v1.7M4.9 4.9l1.2 1.2m7.8 7.8 1.2 1.2M2.8 10h1.7m11 0h1.7M4.9 15.1l1.2-1.2m7.8-7.8 1.2-1.2"/></svg>
+          </span>
+          <span class="nav-label">设置</span>
+          <span class="status-dot" id="hf-indicator" hidden title="已配置 HuggingFace Token"></span>
+        </button>
+      </div>
+    </aside>
+
     <main class="task-pane">
-      <div class="pane-heading"><h1 id="filter-title">全部任务</h1><span id="visible-count">0 个任务</span></div>
-      <p id="selection-summary" class="selection-summary">未勾选；操作当前焦点任务。空格切换勾选，Ctrl+A 全选可见任务。</p>
-      <div class="table-area">
-        <table aria-label="下载任务列表">
-          <thead><tr><th class="selection-cell"><input id="select-visible" type="checkbox" aria-label="全选当前可见任务"></th><th class="filename">文件名称</th><th>状态</th><th>大小</th><th>进度</th><th>速度</th><th>剩余时间</th></tr></thead>
-          <tbody id="tasks"></tbody>
-        </table>
-        <div class="empty-state">
-          <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M24 7v24m-8-8 8 8 8-8M9 30v10h30V30"/></svg>
-          <h2>还没有下载任务</h2>
-          <p>添加 HTTP、HTTPS、FTP 或 HLS（m3u8）链接，文件将保存到你选择的目录。</p>
-          <button class="subtle" id="empty-add">新增下载</button>
-        </div>
-      </div>
-      <p id="task-notice" class="feedback success" role="status" aria-live="polite"></p>
-      <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
-      <div id="control-feedback" class="control-feedback" hidden><span id="control-status" role="status" aria-live="polite"></span><button id="control-results-open" disabled aria-haspopup="dialog">操作结果</button></div>
-      <section id="bt-section" class="bt-section" aria-labelledby="bt-heading">
-        <div class="bt-heading">
-          <div class="bt-heading-left">
-            <h2 id="bt-heading">BT 下载</h2>
-            <span id="bt-count" class="bt-count">0 个任务</span>
+      <header class="pane-header" aria-label="任务操作栏">
+        <div class="pane-title-group">
+          <h1 id="filter-title">全部任务</h1>
+          <span id="visible-count" class="count-pill">0</span>
+          <div id="protocol-tabs" class="segmented-mini" role="group" aria-label="按类型筛选" hidden>
+            <button type="button" data-protocol="all" aria-pressed="true">全部</button>
+            <button type="button" data-protocol="standard" aria-pressed="false">常规</button>
+            <button type="button" data-protocol="bt" aria-pressed="false">BT</button>
           </div>
-          <button id="bt-add-open" type="button" aria-haspopup="dialog">新增 BT</button>
         </div>
-        <p id="bt-feedback" class="feedback success" role="status" aria-live="polite"></p>
-        <p id="bt-empty" class="bt-empty section-note">暂无 BT 任务。可添加磁力链接或选择本地 .torrent 文件并勾选需要下载的文件。</p>
-        <div class="bt-table-wrap" hidden>
-          <table class="bt-table" aria-label="BT 任务列表">
-            <thead><tr><th class="bt-name-col">名称</th><th>状态</th><th>文件</th><th>大小</th><th>进度</th><th>做种</th><th>操作</th></tr></thead>
-            <tbody id="bt-tasks"></tbody>
-          </table>
+        <div class="pane-actions">
+          <label class="search-box" aria-label="搜索任务">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.3 3.3"/></svg>
+            <input id="task-search" type="search" placeholder="搜索任务…" autocomplete="off" spellcheck="false">
+          </label>
+          <button class="primary add-cta" id="add" type="button" title="新建下载任务（Ctrl+N）">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><path d="M10 4.2v11.6M4.2 10h11.6"/></svg>
+            <span>新建下载</span>
+          </button>
         </div>
-      </section>
+      </header>
+
+      <div id="batch-bar" class="batch-bar" hidden role="region" aria-label="批量操作">
+        <label class="batch-select-all">
+          <input id="select-visible" type="checkbox" aria-label="全选当前可见常规任务">
+          <span id="selection-summary">已选 0 项</span>
+        </label>
+        <div class="batch-bar-actions">
+          <button id="pause" type="button" disabled>暂停</button>
+          <button id="resume" type="button" disabled>继续</button>
+          <button id="retry" type="button" disabled>重试</button>
+          <button id="remove" type="button" class="danger-ghost" disabled aria-haspopup="dialog">删除任务</button>
+          <button id="clear-selection" type="button" class="ghost">取消选择</button>
+        </div>
+      </div>
+
+      <div id="storage-banner" class="inline-banner danger" hidden role="alert">
+        <span id="storage-banner-text"></span>
+      </div>
+
+      <div id="control-feedback" class="inline-banner info" hidden>
+        <span id="control-status" role="status" aria-live="polite"></span>
+        <div class="banner-actions">
+          <button id="control-results-open" type="button" disabled aria-haspopup="dialog">查看结果</button>
+          <button id="control-feedback-dismiss" type="button" class="icon-btn" aria-label="收起提示">×</button>
+        </div>
+      </div>
+
+      <div class="table-area" id="task-scroll">
+        <div id="tasks" class="task-list" role="list" aria-label="下载任务列表"></div>
+
+        <div class="empty-state" id="empty-state">
+          <div class="empty-hero" aria-hidden="true">
+            <svg viewBox="0 0 56 56" width="52" height="52" fill="none">
+              <rect x="6" y="6" width="44" height="44" rx="14" fill="currentColor" fill-opacity="0.08"/>
+              <path d="M28 16v17m0 0-6.5-6.5M28 33l6.5-6.5M18 39.5h20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <h2 id="empty-title">还没有下载任务</h2>
+          <p id="empty-desc">粘贴链接、磁力链接或选择本地种子文件，一站式开始高速下载。</p>
+          <div class="empty-actions" id="empty-actions">
+            <button class="primary" id="empty-add" type="button">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><path d="M10 4.2v11.6M4.2 10h11.6"/></svg>
+              <span>新建下载</span>
+            </button>
+            <button class="secondary" id="empty-torrent" type="button">导入 .torrent 种子</button>
+          </div>
+          <div class="protocol-chips" aria-label="支持的协议">
+            <span>HTTP / HTTPS</span>
+            <span>FTP</span>
+            <span>HLS (m3u8)</span>
+            <span>Magnet / BT</span>
+          </div>
+        </div>
+      </div>
     </main>
+
+    <footer class="statusbar" aria-label="运行状态">
+      <div class="status-metrics">
+        <span class="status-metric" id="total-count">共 0 个任务</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="status-metric" id="active-count" title="包含排队、下载中与完成处理中的任务">下载中 0</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="status-metric speed-metric" id="total-speed">0 B/s</span>
+      </div>
+      <div class="status-right">
+        <button hidden id="retry-close" type="button" class="danger-ghost compact-btn">重试保存退出</button>
+        <span class="service-pill" id="service-pill">
+          <span class="service-dot" aria-hidden="true"></span>
+          <span id="status">正在连接…</span>
+        </span>
+      </div>
+    </footer>
   </div>
-  <footer class="statusbar"><span id="total-count">任务 0</span><span id="active-count" title="包含排队、传输和完成处理中的任务">下载中 0</span><span id="total-speed">总速度 0 B/s</span><button hidden id="retry-close">重试保存退出</button><span class="status-end" id="status">正在连接桌面服务…</span></footer>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
   <dialog id="control-results-dialog" aria-labelledby="control-results-summary">
-    <h2 id="control-results-summary" tabindex="-1"></h2>
+    <div class="dialog-header">
+      <h2 id="control-results-summary" tabindex="-1">批量操作结果</h2>
+      <button type="button" class="icon-btn dialog-x" id="control-results-x" aria-label="关闭">×</button>
+    </div>
     <p id="control-results-note" class="section-note">结果对应点击时的任务；继续或重试成功表示已校验并入队，下载进度以列表为准。</p>
-    <div id="control-results-table" class="batch-results-table" tabindex="0" role="region" aria-label="本次批量操作结果"><table><thead><tr><th>文件</th><th>结果</th><th>说明</th></tr></thead><tbody id="control-result-rows"></tbody></table></div>
-    <div class="control-pagination"><button id="control-prev">上一页</button><span id="control-page"></span><button id="control-next">下一页</button></div>
-    <div class="form-actions"><button id="control-results-close">关闭结果</button></div>
+    <div id="control-results-table" class="batch-results-table" tabindex="0" role="region" aria-label="本次批量操作结果">
+      <table>
+        <thead><tr><th>文件</th><th>结果</th><th>说明</th></tr></thead>
+        <tbody id="control-result-rows"></tbody>
+      </table>
+    </div>
+    <div class="control-pagination">
+      <button id="control-prev" type="button">上一页</button>
+      <span id="control-page"></span>
+      <button id="control-next" type="button">下一页</button>
+    </div>
+    <div class="form-actions"><button id="control-results-close" type="button" class="primary">关闭</button></div>
   </dialog>
+
   <dialog id="remove-dialog" aria-labelledby="remove-summary" aria-describedby="remove-consequence">
-    <h2 id="remove-summary"></h2>
+    <div class="dialog-header">
+      <h2 id="remove-summary"></h2>
+    </div>
     <p id="remove-consequence" class="section-note"></p>
-    <p id="remove-targets" class="section-note removal-targets"></p>
-    <div class="form-actions"><button id="remove-cancel">取消</button><button id="remove-confirm">删除任务，保留文件</button></div>
+    <p id="remove-targets" class="removal-targets"></p>
+    <div class="form-actions">
+      <button id="remove-cancel" type="button">取消</button>
+      <button id="remove-confirm" type="button" class="danger">删除任务，保留文件</button>
+    </div>
   </dialog>
+
   <dialog id="bt-trackers" aria-labelledby="bt-trackers-title">
-    <h2 id="bt-trackers-title">Tracker 管理</h2>
-    <fieldset id="bt-trackers-field"><legend>保留的 Tracker</legend><div id="bt-trackers-list"></div></fieldset>
-    <label>新增地址（每行一个）<textarea id="bt-trackers-add" autocomplete="off" spellcheck="false"></textarea></label>
-    <p id="bt-trackers-status" role="status"></p>
-    <div class="form-actions"><button id="bt-trackers-close">取消</button><button id="bt-trackers-save">保存</button></div>
+    <div class="dialog-header">
+      <h2 id="bt-trackers-title">Tracker 管理</h2>
+      <button type="button" class="icon-btn dialog-x" id="bt-trackers-x" aria-label="关闭">×</button>
+    </div>
+    <p class="section-note">勾选需要保留的 Tracker，或补充新的地址；保存后在下次启动任务时生效。</p>
+    <fieldset id="bt-trackers-field" class="fieldset-clean">
+      <legend>已保留的 Tracker</legend>
+      <div id="bt-trackers-list" class="tracker-list"></div>
+    </fieldset>
+    <label for="bt-trackers-add">新增 Tracker 地址 <span class="label-hint">（每行一个）</span></label>
+    <textarea id="bt-trackers-add" rows="3" autocomplete="off" spellcheck="false" placeholder="https://tracker.example.com/announce"></textarea>
+    <p id="bt-trackers-status" class="section-note" role="status"></p>
+    <div class="form-actions">
+      <button id="bt-trackers-close" type="button">取消</button>
+      <button id="bt-trackers-save" type="button" class="primary">保存</button>
+    </div>
   </dialog>
+
   <dialog id="bt-receipt" aria-labelledby="bt-receipt-title">
-    <h2 id="bt-receipt-title">文件回执</h2>
-    <p id="bt-receipt-status" role="status"></p>
-    <ol id="bt-receipt-list" ></ol>
-    <div class="form-actions"><button id="bt-receipt-prev">上一页</button><button id="bt-receipt-next">下一页</button><button id="bt-receipt-close">关闭</button></div>
+    <div class="dialog-header">
+      <h2 id="bt-receipt-title">文件回执</h2>
+      <button type="button" class="icon-btn dialog-x" id="bt-receipt-x" aria-label="关闭">×</button>
+    </div>
+    <p id="bt-receipt-status" class="section-note" role="status"></p>
+    <ol id="bt-receipt-list" class="receipt-list"></ol>
+    <div class="form-actions">
+      <div class="pager-inline">
+        <button id="bt-receipt-prev" type="button">上一页</button>
+        <button id="bt-receipt-next" type="button">下一页</button>
+      </div>
+      <button id="bt-receipt-close" type="button" class="primary">关闭</button>
+    </div>
   </dialog>
+
   <dialog id="bt-remove-dialog" aria-labelledby="bt-remove-summary" aria-describedby="bt-remove-consequence">
-    <h2 id="bt-remove-summary"></h2>
+    <div class="dialog-header">
+      <h2 id="bt-remove-summary"></h2>
+    </div>
     <p id="bt-remove-consequence" class="section-note"></p>
-    <div class="form-actions"><button id="bt-remove-cancel" type="button">取消</button><button id="bt-remove-confirm" type="button">确认删除</button></div>
+    <div class="form-actions">
+      <button id="bt-remove-cancel" type="button">取消</button>
+      <button id="bt-remove-confirm" type="button" class="danger">确认删除</button>
+    </div>
   </dialog>
-  <template id="add-template"><dialog id="add-dialog" aria-labelledby="add-title">
-    <form id="add-form" novalidate>
-      <h2 id="add-title">新增下载</h2>
-      <p class="section-note">下载前校验链接和保存位置；已有文件不会被覆盖。</p>
-      <div class="add-mode" role="group" aria-label="新增方式"><button id="add-single-mode" type="button" aria-pressed="true">单个链接</button><button id="add-batch-mode" type="button" aria-pressed="false">批量链接</button></div>
-      <p id="form-error" class="form-error" role="alert" tabindex="-1"></p>
-      <div id="single-source">
-      <label for="url">下载链接</label>
-      <input id="url" name="url" type="url" placeholder="https://example.com/file.zip 或 ftp://example.com/file.zip" required aria-describedby="url-error" autocomplete="off" spellcheck="false">
-      <p id="url-error" class="field-error"></p>
-      </div>
-      <div id="batch-source" hidden>
-        <label for="batch-urls"><span id="batch-input-title">下载链接</span> <span class="section-note">（每行一个，最多 100 条）</span></label>
-        <textarea id="batch-urls" rows="5" maxlength="262144" spellcheck="false" autocomplete="off" aria-describedby="batch-urls-error batch-help"></textarea>
-        <p id="batch-urls-error" class="field-error" role="alert"></p>
-        <p id="batch-help" class="section-note">空行会忽略。已接收项独立创建任务；关闭表单不取消本次提交。</p>
-      </div>
-      <label for="directory">保存目录</label>
-      <div class="directory-input"><input id="directory" name="directory" required aria-describedby="directory-error" spellcheck="false"><button id="choose-directory" type="button">选择目录…</button></div>
-      <p id="directory-error" class="field-error"></p>
-      <div id="single-filename"><label for="filename-input">文件名 <span class="section-note">（可选，留空使用下载源名称）</span></label>
-      <input id="filename-input" name="filename" aria-describedby="filename-error" autocomplete="off" spellcheck="false">
-      <p id="filename-error" class="field-error"></p></div>
-      <label for="connections-input">并发上限 <span class="section-note">（1～32，默认 8）</span></label>
-      <input id="connections-input" name="connections" type="number" min="1" max="32" step="1" value="8" required aria-describedby="connections-error connections-help">
-      <p id="connections-error" class="field-error"></p>
-      <p id="connections-help" class="section-note">实际并发受下载源和可用额度限制；较高设置不保证更快。</p>
-      <section id="batch-results" hidden aria-labelledby="batch-summary">
-        <h2 id="batch-summary" tabindex="-1"></h2>
-        <p class="section-note">“已接收”表示任务已创建，不代表文件已下载完成。未接收项可重试或单独修正。</p>
-        <div class="batch-results-table" tabindex="0" role="region" aria-label="批量接收结果，可滚动查看"><table><thead><tr><th>原行号</th><th>结果</th><th>说明</th><th>操作</th></tr></thead><tbody id="batch-result-rows"></tbody></table></div>
-      </section>
-      <p id="submit-status" class="section-note" role="status" aria-live="polite"></p>
-      <div class="form-actions"><button id="batch-new" type="button" hidden>新一批</button><button id="cancel-add" type="button">取消</button><button class="primary" id="submit-add" type="submit">开始下载</button></div>
-    </form>
-  </dialog></template>
-  <template id="connections-template"><dialog id="connections-dialog" aria-labelledby="connections-title"><form id="connections-form" novalidate>
-    <h2 id="connections-title">任务并发设置</h2>
-    <p id="connections-task" class="section-note"></p>
-    <p id="connections-note" class="section-note"></p>
-    <label for="task-connections-input">并发上限 <span class="section-note">（1～32）</span></label>
-    <input id="task-connections-input" type="number" min="1" max="32" step="1" required aria-describedby="task-connections-error">
-    <p id="task-connections-error" class="field-error" role="alert"></p>
-    <div class="form-actions"><button id="connections-close" type="button">关闭</button><button id="connections-save" class="primary" type="submit">保存设置</button></div>
-  </form></dialog></template>
-  <template id="hf-template"><dialog id="hf-dialog" aria-labelledby="hf-title">
-    <form id="hf-form" novalidate>
-      <h2 id="hf-title">HuggingFace 凭据</h2>
-      <p class="section-note">用于下载你的账号已有权限访问的模型文件。凭据由当前 Windows 用户保护，保存后不回显。</p>
-      <p id="hf-status" class="section-note" role="status" aria-live="polite"></p>
-      <label for="hf-token">HF Token <span class="section-note">（保存新值可替换）</span></label>
-      <input id="hf-token" type="password" maxlength="2048" autocomplete="off" spellcheck="false" aria-describedby="hf-error" placeholder="hf_…">
-      <p id="hf-error" class="form-error" role="alert"></p>
-      <p id="hf-notice" class="section-note" role="status" aria-live="polite"></p>
-      <p class="section-note">清除凭据不会删除任务或文件。失败任务请在修改设置后手动重试。</p>
-      <div class="form-actions"><button id="hf-clear" type="button" disabled>清除凭据</button><button id="hf-close" type="button">关闭</button><button id="hf-save" type="submit" class="primary">保存 Token</button></div>
-    </form>
-  </dialog></template>
-  <template id="bt-template"><dialog id="bt-dialog" aria-labelledby="bt-dialog-title">
-    <form id="bt-form" novalidate>
-      <h2 id="bt-dialog-title">新增 BT 下载</h2>
-      <p class="section-note">每个 BT 任务在保存目录下独占一个子目录，同名内容已存在时不会覆盖。完成后默认停止做种。</p>
-      <p id="bt-error" class="form-error" role="alert"></p>
-      <label for="bt-magnet">磁力链接</label>
-      <div class="directory-input">
-        <input id="bt-magnet" type="text" placeholder="magnet:?xt=urn:btih:..." autocomplete="off" spellcheck="false">
-        <button id="bt-preview-magnet" type="button">解析磁力</button>
-      </div>
-      <div class="bt-source-row">
-        <button id="bt-choose-torrent" type="button">选择 .torrent 文件…</button>
-        <span class="section-note">最大 10 MB，仅由后端暂存解析</span>
-      </div>
-      <section id="bt-preview-panel" class="bt-preview-panel" hidden aria-label="种子文件选择">
-        <div class="bt-preview-meta">
-          <strong id="bt-preview-name"></strong>
-          <span id="bt-preview-hash" class="section-note"></span>
+
+  <template id="add-template">
+    <dialog id="add-dialog" class="dialog-wide" aria-labelledby="add-title">
+      <form id="add-form" novalidate>
+        <div class="dialog-header">
+          <div class="dialog-title-row">
+            <h2 id="add-title">新建下载</h2>
+            <span id="add-mode-badge" class="mode-badge" data-mode="empty">自动识别</span>
+          </div>
+          <button type="button" class="icon-btn dialog-x" id="add-close-x" aria-label="关闭">×</button>
         </div>
-        <div class="bt-preview-bar">
-          <label class="bt-select-all-label"><input id="bt-select-all" type="checkbox">全选</label>
-          <span id="bt-preview-summary" class="section-note"></span>
+
+        <p id="form-error" class="form-error" role="alert" tabindex="-1"></p>
+
+        <div id="unified-source-area">
+          <div class="field-head">
+            <label for="source-input" id="source-label">下载链接 / 磁力链接</label>
+            <button id="add-choose-torrent" type="button" class="link-btn">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13.5V15a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 16 15v-1.5M10 3.5v8.5m0-8.5-3 3m3-3 3 3"/></svg>
+              <span>选择 .torrent 种子…</span>
+            </button>
+          </div>
+          <textarea id="source-input" name="source" rows="3" maxlength="262144" autocomplete="off" spellcheck="false" placeholder="粘贴 HTTP / HTTPS / FTP / HLS (.m3u8) 或 Magnet 磁力链接&#10;多行链接自动识别为批量下载（最多 100 条）" aria-describedby="source-error source-help"></textarea>
+          <p id="source-error" class="field-error" role="alert"></p>
+          <div class="source-meta-row">
+            <p id="source-help" class="section-note">自动识别链接协议；已有同名文件不会被覆盖。</p>
+            <button id="bt-preview-magnet" type="button" class="compact-btn secondary" hidden>解析磁力链接</button>
+          </div>
         </div>
-        <ul id="bt-file-list" class="bt-file-list"></ul>
+
+        <section id="bt-preview-panel" class="bt-preview-panel" hidden aria-label="种子文件选择">
+          <div class="bt-preview-head">
+            <div class="bt-preview-meta">
+              <strong id="bt-preview-name"></strong>
+              <span id="bt-preview-hash" class="mono-muted"></span>
+            </div>
+            <button id="bt-clear-source" type="button" class="ghost compact-btn">更换来源</button>
+          </div>
+          <div class="bt-preview-bar">
+            <label class="bt-select-all-label"><input id="bt-select-all" type="checkbox"><span>全选文件</span></label>
+            <span id="bt-preview-summary" class="section-note"></span>
+          </div>
+          <ul id="bt-file-list" class="bt-file-list"></ul>
+          <p class="section-note bt-preview-note">每个 BT 任务将在保存目录下创建独立子目录；下载完成后默认停止做种。</p>
+        </section>
+
+        <div class="field-group">
+          <label for="directory">保存位置</label>
+          <div class="directory-input">
+            <input id="directory" name="directory" required aria-describedby="directory-error" spellcheck="false" placeholder="选择文件保存目录">
+            <button id="choose-directory" type="button">浏览…</button>
+          </div>
+          <p id="directory-error" class="field-error"></p>
+        </div>
+
+        <details id="advanced-options" class="advanced-box">
+          <summary>高级选项 <span class="label-hint">（文件名与并发连接）</span></summary>
+          <div class="advanced-body">
+            <div id="single-filename" class="field-group">
+              <label for="filename-input">自定义文件名 <span class="label-hint">（可选，留空沿用源文件名）</span></label>
+              <input id="filename-input" name="filename" aria-describedby="filename-error" autocomplete="off" spellcheck="false" placeholder="例如：archive.zip">
+              <p id="filename-error" class="field-error"></p>
+            </div>
+            <div class="field-group">
+              <div class="field-head">
+                <label for="connections-input">并发上限 <span class="label-hint">（1～32，默认 8）</span></label>
+                <div class="preset-chips" role="group" aria-label="常用并发预设">
+                  <button type="button" class="chip-btn" data-conn-preset="4">4</button>
+                  <button type="button" class="chip-btn" data-conn-preset="8">8</button>
+                  <button type="button" class="chip-btn" data-conn-preset="16">16</button>
+                  <button type="button" class="chip-btn" data-conn-preset="32">32</button>
+                </div>
+              </div>
+              <input id="connections-input" name="connections" type="number" min="1" max="32" step="1" value="8" required aria-describedby="connections-error connections-help">
+              <p id="connections-error" class="field-error"></p>
+              <p id="connections-help" class="section-note">实际并发受下载源和可用额度限制；并非越高越快。</p>
+            </div>
+          </div>
+        </details>
+
+        <section id="batch-results" hidden aria-labelledby="batch-summary">
+          <h2 id="batch-summary" tabindex="-1"></h2>
+          <p class="section-note">“已接收”表示任务已创建。未接收项可直接重试或点击“单独修正”。</p>
+          <div class="batch-results-table" tabindex="0" role="region" aria-label="批量接收结果，可滚动查看">
+            <table>
+              <thead><tr><th>行号</th><th>结果</th><th>说明</th><th>操作</th></tr></thead>
+              <tbody id="batch-result-rows"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <p id="submit-status" class="section-note status-line" role="status" aria-live="polite"></p>
+        <div class="form-actions">
+          <button id="batch-new" type="button" hidden>新一批</button>
+          <button id="cancel-add" type="button">取消</button>
+          <button class="primary" id="submit-add" type="submit">开始下载</button>
+        </div>
+      </form>
+    </dialog>
+  </template>
+
+  <template id="connections-template">
+    <dialog id="connections-dialog" aria-labelledby="connections-title">
+      <form id="connections-form" novalidate>
+        <div class="dialog-header">
+          <h2 id="connections-title">任务并发设置</h2>
+          <button type="button" class="icon-btn dialog-x" id="connections-x" aria-label="关闭">×</button>
+        </div>
+        <p id="connections-task" class="task-pill-name"></p>
+        <p id="connections-note" class="section-note"></p>
+        <div class="field-group">
+          <label for="task-connections-input">并发上限 <span class="label-hint">（1～32）</span></label>
+          <input id="task-connections-input" type="number" min="1" max="32" step="1" required aria-describedby="task-connections-error">
+          <p id="task-connections-error" class="field-error" role="alert"></p>
+        </div>
+        <div class="form-actions">
+          <button id="connections-close" type="button">取消</button>
+          <button id="connections-save" class="primary" type="submit">保存设置</button>
+        </div>
+      </form>
+    </dialog>
+  </template>
+
+  <template id="settings-template">
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
+      <div class="dialog-header">
+        <h2 id="settings-title">设置</h2>
+        <button type="button" class="icon-btn dialog-x" id="settings-x" aria-label="关闭">×</button>
+      </div>
+
+      <section class="settings-section" aria-labelledby="appearance-heading">
+        <h3 id="appearance-heading">外观主题</h3>
+        <p class="section-note">选择界面配色风格，偏好会自动保存在本机。</p>
+        <div class="theme-picker" role="group" aria-label="外观主题选择">
+          <button type="button" class="theme-option" data-theme-choice="system" aria-pressed="true">跟随系统</button>
+          <button type="button" class="theme-option" data-theme-choice="light" aria-pressed="false">浅色</button>
+          <button type="button" class="theme-option" data-theme-choice="dark" aria-pressed="false">深色</button>
+        </div>
       </section>
-      <label for="bt-directory">保存目录</label>
-      <div class="directory-input">
-        <input id="bt-directory" type="text" required spellcheck="false">
-        <button id="bt-choose-directory" type="button">选择目录…</button>
+
+      <section class="settings-section" aria-labelledby="hf-title">
+        <form id="hf-form" novalidate>
+          <h3 id="hf-title">HuggingFace 凭据 <span class="label-hint">（下载受限模型时可选）</span></h3>
+          <p class="section-note">用于下载你的账号已有权限访问的模型文件。凭据受当前系统用户保护，保存后不回显。</p>
+          <p id="hf-status" class="status-callout" role="status" aria-live="polite"></p>
+          <div class="field-group">
+            <label for="hf-token">Access Token <span class="label-hint">（保存新值可替换）</span></label>
+            <input id="hf-token" type="password" maxlength="2048" autocomplete="off" spellcheck="false" aria-describedby="hf-error" placeholder="hf_…">
+            <p id="hf-error" class="form-error" role="alert"></p>
+            <p id="hf-notice" class="section-note" role="status" aria-live="polite"></p>
+          </div>
+          <p class="section-note">清除凭据不会删除已有任务或文件；失败任务请在更新凭据后手动重试。</p>
+          <div class="form-actions">
+            <button id="hf-clear" type="button" class="danger-ghost" disabled>清除凭据</button>
+            <button id="hf-save" type="submit" class="primary">保存 Token</button>
+          </div>
+        </form>
+      </section>
+
+      <div class="form-actions settings-footer-actions">
+        <button id="hf-close" type="button">完成</button>
       </div>
-      <p id="bt-status" class="section-note" role="status" aria-live="polite"></p>
-      <div class="form-actions">
-        <button id="bt-cancel" type="button">取消</button>
-        <button id="bt-submit" type="submit" class="primary" disabled>开始 BT 下载</button>
-      </div>
-    </form>
-  </dialog></template>
+    </dialog>
+  </template>
 </body>
 </html>

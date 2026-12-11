@@ -14,28 +14,26 @@ export function connectionSummary(task) {
   return `配置上限 ${configured} 路${pending}${fallback}；工作分块 ${task.activeTransfers || 0}，等待资源 ${task.waitingResources || 0}`;
 }
 
-// installConnectionsDialog 在现有工具布局内编辑单任务配置，保存期间固定身份，关闭后的回执不能串到新窗口。
-export function installConnectionsDialog({ call, selected, isClosing, changed }) {
+// installConnectionsDialog 在弹窗内编辑单任务并发配置，支持从行内按钮直接指定任务打开。
+export function installConnectionsDialog({ call, isClosing, changed }) {
   let dialog;
   let input;
   let target;
   let writing = false;
   let revision = 0;
 
-  // ensure 懒创建表单；旧 close 事件若晚于重开，不撤销新窗口的目标或焦点。
   function ensure() {
     if (dialog) return;
     document.body.append(document.querySelector('#connections-template').content.cloneNode(true));
     dialog = document.querySelector('#connections-dialog');
     input = document.querySelector('#task-connections-input');
     document.querySelector('#connections-close').addEventListener('click', () => dialog.close());
-    dialog.addEventListener('close', () => { if (dialog.open) return; revision++; target = undefined; document.querySelector('#configure-connections').focus(); });
+    document.querySelector('#connections-x')?.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => { if (dialog.open) return; revision++; target = undefined; });
     document.querySelector('#connections-form').addEventListener('submit', save);
   }
 
-  // open 只读取选中任务的当前配置，活动传输也可保存下次值，但不能偷偷重启当前请求。
-  function open() {
-    const task = selected();
+  function openFor(task) {
     if (!task || isClosing() || writing || task.operation || ['completed', 'finalizing'].includes(task.state)) return;
     ensure();
     target = task.id;
@@ -46,18 +44,24 @@ export function installConnectionsDialog({ call, selected, isClosing, changed })
     document.querySelector('#connections-save').disabled = false;
     document.querySelector('#task-connections-error').textContent = '';
     document.querySelector('#connections-task').textContent = task.filename;
-    document.querySelector('#connections-note').textContent = task.state === 'downloading' ? `本轮设置 ${task.runningConnections || task.connections || 8} 路。修改将在下次开始／继续生效，当前下载不变。` : '设置将在下次开始／继续生效，不改变已有分块和断点。';
+    document.querySelector('#connections-note').textContent = task.state === 'downloading'
+      ? `本轮设置 ${task.runningConnections || task.connections || 8} 路。修改将在下次开始／继续生效，当前下载不变。`
+      : '设置将在下次开始／继续生效，不改变已有分块和断点。';
     dialog.showModal();
     input.focus();
   }
 
-  // save 把点击时的任务身份与整数一起提交，失败保留表单；旧回执仅刷新事实，不操作新窗口。
   async function save(event) {
     event.preventDefault();
     if (writing || !target) return;
     const connections = parseConnections(input.value);
     const error = document.querySelector('#task-connections-error');
-    if (connections === null) { error.textContent = '请输入 1～32 的整数。'; input.setAttribute('aria-invalid', 'true'); input.focus(); return; }
+    if (connections === null) {
+      error.textContent = '请输入 1～32 的整数。';
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
     const epoch = revision;
     const id = target;
     writing = true;
@@ -71,12 +75,18 @@ export function installConnectionsDialog({ call, selected, isClosing, changed })
         else dialog.close();
       }
       changed({ ...result, targetID: id });
-    } catch { if (epoch === revision && dialog.open) error.textContent = '未能确认设置结果，请检查任务状态后重试。'; }
-    finally {
+    } catch {
+      if (epoch === revision && dialog.open) error.textContent = '未能确认设置结果，请检查任务状态后重试。';
+    } finally {
       writing = false;
-      if (epoch === revision && dialog.open) { input.disabled = false; document.querySelector('#connections-save').disabled = false; if (error.textContent) input.focus(); }
+      if (epoch === revision && dialog.open) {
+        input.disabled = false;
+        document.querySelector('#connections-save').disabled = false;
+        if (error.textContent) input.focus();
+      }
     }
   }
-  document.querySelector('#configure-connections').addEventListener('click', open);
+
   window.addEventListener('pagehide', () => { revision++; target = undefined; }, { once: true });
+  return Object.freeze({ openFor });
 }

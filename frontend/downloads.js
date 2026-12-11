@@ -1,22 +1,176 @@
 import { desktop } from './bridge/desktop.js';
 import { createWindowLifecycle } from './bridge/lifecycle.js';
 import { bytes, remaining, taskState, retryNotice, transferMetrics } from './format.js';
-import { matchesFilter, visibleSelection, listSummary } from './list-model.js';
+import { matchesFilter } from './list-model.js';
 import { createListRefresh } from './list-refresh.js';
 import { setText, setProperty, setAttribute } from './dom-text.js';
 import { controlPresentation } from './control-presentation.js';
+import { applicable } from './control-model.js';
 import { installHFCredentials } from './hf-credentials.js';
 import { installConnectionsDialog } from './connections.js';
 import { installAddForm } from './add-form.js';
 import { createControlSelection } from './control-model.js';
 import { installBatchControls } from './batch-controls.js';
-import { installBtPanel } from './bt.js';
+import { installBtController } from './bt.js';
+import { btStateLabel, btPercent } from './bt-model.js';
+import { unifiedSummary, filterUnifiedItems, fileCategory, stateTone } from './unified-model.js';
+import { initTheme } from './theme.js';
 
-const feedback = document.querySelector('#feedback');
-const rows = new Map();
-let selectedID = '';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// 纯安全 SVG 构造器，不拼接 HTML 字符串
+function createSvgIcon(paths, size = 16) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.75');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const spec of paths) {
+    const el = document.createElementNS(SVG_NS, spec.tag || 'path');
+    for (const [k, v] of Object.entries(spec)) {
+      if (k !== 'tag') el.setAttribute(k, v);
+    }
+    svg.append(el);
+  }
+  return svg;
+}
+
+const ICONS = {
+  bt: [
+    { tag: 'circle', cx: '6', cy: '6', r: '2.2' },
+    { tag: 'circle', cx: '14', cy: '6', r: '2.2' },
+    { tag: 'circle', cx: '10', cy: '14.5', r: '2.2' },
+    { d: 'M7.9 7.2 12.1 7.2M7 8l2.2 4.6M13 8l-2.2 4.6' },
+  ],
+  video: [
+    { tag: 'rect', x: '3', y: '4.5', width: '14', height: '11', rx: '2' },
+    { d: 'm8.5 7.8 4.2 2.2-4.2 2.2V7.8Z' },
+  ],
+  audio: [
+    { d: 'M8 14.5V6.5l8-1.5v8' },
+    { tag: 'circle', cx: '6', cy: '14.5', r: '2' },
+    { tag: 'circle', cx: '14', cy: '13', r: '2' },
+  ],
+  archive: [
+    { tag: 'rect', x: '3.5', y: '4', width: '13', height: '12', rx: '2' },
+    { d: 'M10 4v12M8.5 7h3M8.5 10h3M8.5 13h3' },
+  ],
+  model: [
+    { d: 'M10 3 16 6.5v7L10 17l-6-3.5v-7L10 3Z' },
+    { d: 'M10 10 16 6.5M10 10 4 6.5M10 10v7' },
+  ],
+  disk: [
+    { tag: 'circle', cx: '10', cy: '10', r: '6.8' },
+    { tag: 'circle', cx: '10', cy: '10', r: '2.1' },
+  ],
+  app: [
+    { tag: 'rect', x: '3.5', y: '3.5', width: '5.5', height: '5.5', rx: '1.2' },
+    { tag: 'rect', x: '11', y: '3.5', width: '5.5', height: '5.5', rx: '1.2' },
+    { tag: 'rect', x: '3.5', y: '11', width: '5.5', height: '5.5', rx: '1.2' },
+    { tag: 'rect', x: '11', y: '11', width: '5.5', height: '5.5', rx: '1.2' },
+  ],
+  image: [
+    { tag: 'rect', x: '3', y: '4', width: '14', height: '12', rx: '2' },
+    { tag: 'circle', cx: '7.5', cy: '8', r: '1.2' },
+    { d: 'm4 14 3.8-3.6 2.7 2.4 2.5-2.2L16 14' },
+  ],
+  doc: [
+    { d: 'M6 3.5h5.5L15 7v9.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1Z' },
+    { d: 'M11.5 3.5V7H15M7.5 10.5h5M7.5 13.5h3.5' },
+  ],
+  file: [
+    { d: 'M6 3.5h5.5L15 7v9.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1Z' },
+    { d: 'M11.5 3.5V7H15' },
+  ],
+  pause: [
+    { tag: 'rect', x: '5.5', y: '4.5', width: '3', height: '11', rx: '0.8' },
+    { tag: 'rect', x: '11.5', y: '4.5', width: '3', height: '11', rx: '0.8' },
+  ],
+  play: [{ d: 'm6.5 4.8 8.5 5.2-8.5 5.2V4.8Z' }],
+  retry: [{ d: 'M15.5 10a5.5 5.5 0 1 1-1.6-3.9M15.5 4.5v3.2h-3.2' }],
+  folder: [{ d: 'M3.5 6a1.5 1.5 0 0 1 1.5-1.5h3.3l1.7 1.8H15a1.5 1.5 0 0 1 1.5 1.5v6.7A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5V6Z' }],
+  info: [
+    { tag: 'circle', cx: '10', cy: '10', r: '6.8' },
+    { d: 'M10 9.2v4.2M10 6.7h.01' },
+  ],
+  sliders: [
+    { d: 'M4 6.5h12M4 13.5h12' },
+    { tag: 'circle', cx: '8', cy: '6.5', r: '1.6' },
+    { tag: 'circle', cx: '12.5', cy: '13.5', r: '1.6' },
+  ],
+  trash: [
+    { d: 'M4.5 6h11M8 6V4.5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1V6m-5.5 0 .7 9.6a1 1 0 0 0 1 .9h3.6a1 1 0 0 0 1-.9L13.5 6' },
+  ],
+  receipt: [
+    { d: 'M5.5 3.5h9a1 1 0 0 1 1 1v12l-2-1.3-2 1.3-2-1.3-2 1.3-2-1.3-1 .7V4.5a1 1 0 0 1 1-1Z' },
+    { d: 'M8 7.5h4M8 10.5h4' },
+  ],
+  tracker: [
+    { tag: 'circle', cx: '10', cy: '10', r: '2.2' },
+    { d: 'M5.5 5.5a6.4 6.4 0 0 0 0 9M14.5 5.5a6.4 6.4 0 0 1 0 9' },
+  ],
+};
+
+// 主题初始化与侧栏快捷切换
+const themeToggleLabel = document.querySelector('#theme-toggle-label');
+let settingsModal;
+const theme = initTheme((_pref, resolved) => {
+  if (themeToggleLabel) setText(themeToggleLabel, resolved === 'dark' ? '浅色外观' : '深色外观');
+  settingsModal?.syncThemeButtons();
+});
+if (themeToggleLabel) {
+  setText(themeToggleLabel, document.documentElement.dataset.theme === 'dark' ? '浅色外观' : '深色外观');
+}
+document.querySelector('#theme-toggle')?.addEventListener('click', () => theme.toggle());
+
+// Toast 浮层提示（瞬态反馈不挤占主任务区）
+const toastRegion = document.querySelector('#toast-region');
+let lastToastKey = '';
+let lastToastAt = 0;
+function showFeedback(message, error = true) {
+  const clean = String(message || '').trim();
+  if (!clean) return;
+  const now = Date.now();
+  const key = `${error ? 'E' : 'S'}:${clean}`;
+  if (key === lastToastKey && now - lastToastAt < 1200) return;
+  lastToastKey = key;
+  lastToastAt = now;
+
+  const toast = document.createElement('div');
+  toast.className = `toast ${error ? 'error' : 'success'}`;
+  toast.setAttribute('role', error ? 'alert' : 'status');
+  const dot = document.createElement('span');
+  dot.className = 'toast-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  const text = document.createElement('span');
+  text.className = 'toast-text';
+  text.textContent = clean;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'icon-btn toast-close';
+  close.setAttribute('aria-label', '关闭提示');
+  close.textContent = '×';
+  const dismiss = () => toast.remove();
+  close.addEventListener('click', dismiss);
+  toast.append(dot, text, close);
+  toastRegion.append(toast);
+  while (toastRegion.children.length > 4) toastRegion.firstElementChild.remove();
+  setTimeout(dismiss, error ? 6500 : 3800);
+}
+
+const taskListEl = document.querySelector('#tasks');
+const tableArea = document.querySelector('#task-scroll');
+const cards = new Map();
+let selectedUID = '';
 let filter = '全部任务';
-let snapshot = { tasks: [], closing: false };
+let protocolFilter = 'all';
+let searchQuery = '';
+let snapshot = { tasks: [], closing: false, defaultDirectory: '', storageError: '' };
 let available = false;
 let disposed = false;
 let serviceMessage = '下载与任务服务尚未接入。';
@@ -25,291 +179,802 @@ let shutdownPhase;
 let detailCommands = Promise.resolve();
 let openingDetails = false;
 let locatingID = '';
-const tableArea = document.querySelector('.table-area');
+let visibleItems = [];
 const scrollPositions = new Map();
 const pendingActions = new Map();
 const checked = createControlSelection();
-const batchControls = installBatchControls({ call: desktop.controlTasks, refresh, changed: () => renderRows() });
+
+const batchControls = installBatchControls({
+  call: desktop.controlTasks,
+  refresh,
+  changed: () => render(),
+});
+
 const listRefresh = createListRefresh({
   read: desktop.readTaskList,
   render: view => {
     snapshot = view;
     if (shutdownPhase) snapshot.closing = true;
-    if (refreshFailed) { showFeedback('', false); refreshFailed = false; }
+    if (refreshFailed) refreshFailed = false;
     render();
   },
   onError: error => {
-    // 未接入不是保存失败，也不需要永久重连；真正通信错误保留短暂重连提示。
     if (error?.code === 'NOT_READY') { available = false; serviceMessage = error.message; render(); return; }
-    refreshFailed = true; showFeedback('暂时无法读取任务状态，正在重新连接…');
+    if (!refreshFailed) showFeedback('暂时无法读取任务状态，正在重新连接…', true);
+    refreshFailed = true;
   },
 });
 
-// controlTask 锁定本次操作的任务身份，等待后端确认；切换选择不会把迟到结果应用到另一任务。
-async function controlTask(action) {
-  // 勾选优先于焦点：固定当前可见集合，混合状态完整提交供后端逐项反馈。
-  const targets = checked.visible(snapshot.tasks, filter);
-  if (batchControls.busy || snapshot.closing || snapshot.storageError) return;
-  if (targets.length) { if (!pendingActions.size) await batchControls.run(action, targets); return; }
-  const task = visibleSelection(snapshot.tasks, filter, selectedID);
-  if (!task || pendingActions.has(task.id) || task.operation || snapshot.closing) return;
-  // 无安全续传能力时在点击前已有按钮提示，操作回执再次说明会完整重下，避免误以为保留偏移。
-  pendingActions.set(task.id, action);
-  renderRows();
-  showFeedback(action === 'Pause' ? '正在停止传输并保存断点…' : task.restart && task.downloaded < task.size ? '正在校验下载源；本任务将从头下载。' : '正在校验断点…', false);
-  refresh();
-  try {
-    const operation = { Pause: desktop.pauseTask, Resume: desktop.resumeTask, Retry: desktop.retryTask }[action];
-    const result = await operation({ id: task.id });
-    // 修复等待期间切换焦点后旧单项回执覆盖新任务提示的问题，成功与异常都核对原身份。
-    if (visibleSelection(snapshot.tasks, filter, selectedID)?.id === task.id) showFeedback(result.error || result.notice || (action === 'Retry' ? '已接收重试，沿用原任务。' : action === 'Pause' ? '任务已暂停。' : '任务已继续。'), Boolean(result.error));
-  } catch { if (visibleSelection(snapshot.tasks, filter, selectedID)?.id === task.id) showFeedback('未能确认操作结果，请查看任务状态后重试。'); }
-  finally { pendingActions.delete(task.id); refresh(); }
-}
-
-// renderControls 按引擎事实启用操作，暂停中、完成处理中与退出期间不能提交冲突动作。
-function renderControls() {
-  const task = visibleSelection(snapshot.tasks, filter, selectedID);
-  const pending = task && pendingActions.get(task.id);
-  const blocked = !task || pending || task.operation || batchControls.busy || snapshot.closing || snapshot.storageError;
-  const targets = checked.visible(snapshot.tasks, filter);
-  const actions = controlPresentation({ task, targets, pending, busy: batchControls.busy, hasPending: pendingActions.size > 0, closing: snapshot.closing, storageError: snapshot.storageError });
-  // 一次写入最终展示值；同一快照不会在单项和批量文案之间来回切换。
-  for (const [action, state] of Object.entries(actions)) {
-    const button = document.getElementById(action.toLowerCase());
-    setText(button, state.text); setProperty(button, 'disabled', state.disabled);
-    if (state.title !== undefined) setProperty(button, 'title', state.title);
-  }
-  // 详情与文件定位仍使用可见焦点，不随批量目标切换；重复快照跳过相同的反射属性写入。
-  setProperty(document.querySelector('#details'), 'disabled', !task || openingDetails || snapshot.closing);
-  setProperty(document.querySelector('#configure-connections'), 'disabled', Boolean(blocked || ['completed', 'finalizing'].includes(task.state)));
-  const locate = document.querySelector('#locate');
-  setProperty(locate, 'disabled', Boolean(blocked || locatingID || task.state !== 'completed'));
-  setText(locate, locatingID ? '正在定位…' : '打开所在目录');
-  const notice = task?.removing ? task.notice || '删除未完成，可重试删除；最终文件会保留。' : task ? retryNotice(task) || (task.state === 'failed' ? `${task.errorStage || '失败'}：${task.error}。可查看详情或重试原任务。` : task.notice) || (task.state === 'paused' && task.restart ? '此任务不支持安全断点续传，点击继续将从头下载。' : '') : '';
-  const hiddenSelection = selectedID && !task && snapshot.tasks.some(item => item.id === selectedID);
-  renderBatchSelection(targets);
-  setText(document.querySelector('#task-notice'), hiddenSelection ? '所选任务不在当前分类中。请选择可见任务，或切回原分类继续操作。' : notice === feedback.textContent ? '' : notice);
-}
-
-// renderBatchSelection 统一批量按钮、全选半选与数量提示；单任务详情仍使用独立焦点。
-function renderBatchSelection(targets) {
-  // 目标集合来自同一次控件计算，隐藏项只保留身份，不加入操作数量。
-  const visibleCount = snapshot.tasks.filter(task => matchesFilter(task, filter)).length;
-  const all = document.querySelector('#select-visible');
-  setProperty(all, 'checked', visibleCount > 0 && targets.length === visibleCount);
-  setProperty(all, 'indeterminate', targets.length > 0 && targets.length < visibleCount);
-  setProperty(all, 'disabled', !visibleCount || snapshot.closing);
-  setText(document.querySelector('#selection-summary'), checked.size ? `当前勾选 ${targets.length} 项，隐藏 ${checked.size - targets.length} 项不参与；${targets.length ? '批量操作使用勾选，详情和定位使用焦点。' : '未勾选可见项，操作当前焦点任务。'}` : '未勾选；操作当前焦点任务。空格切换勾选，Ctrl+A 全选可见任务。');
-}
-
-// locateCompleted 固定点击时的任务身份，迟到回执不覆盖另一任务或分类的提示。
-async function locateCompleted() {
-  const task = visibleSelection(snapshot.tasks, filter, selectedID);
-  if (!task || task.state !== 'completed' || locatingID || snapshot.closing) return;
-  locatingID = task.id;
-  renderControls();
-  try {
-    const result = await desktop.revealCompletedFile({ id: task.id });
-    if (visibleSelection(snapshot.tasks, filter, selectedID)?.id === task.id) showFeedback(result.error || result.notice, Boolean(result.error));
-  } catch {
-    if (visibleSelection(snapshot.tasks, filter, selectedID)?.id === task.id) showFeedback('未能定位完成文件，请重试。');
-  } finally { locatingID = ''; renderControls(); }
-}
-
-// showFeedback 区分正常回执与故障，避免创建成功也显示为红色错误。
-function showFeedback(message, error = true) {
-  setText(feedback, message);
-  feedback.classList.toggle('success', !error);
-}
-
-// openDetails 通过任务身份打开唯一原生详情窗口，不用当前行序号关联任务。
-async function openDetails() {
-  const task = visibleSelection(snapshot.tasks, filter, selectedID);
-  if (!task || openingDetails || snapshot.closing) return;
-  openingDetails = true;
-  renderControls();
-  // 选择与打开共用顺序队列；快速双击或键盘切换不能让早发的绑定调用最后覆盖新选择。
-  detailCommands = detailCommands.catch(() => {}).then(() => {
-    if (visibleSelection(snapshot.tasks, filter, selectedID)?.id === task.id) return desktop.openTaskDetails({ id: task.id });
-  });
-  try { await detailCommands; }
-  catch { showFeedback('无法打开详情，请重试。'); }
-  finally { openingDetails = false; renderControls(); }
-}
-
-// selectTask 只改变焦点任务并让唯一详情跟随；批量勾选集合不随方向键或点击转移。
-function selectTask(id) {
-  selectedID = id;
-  renderRows();
-  // 排队期间已被后续选择替代的操作不必发送，剩余调用按用户操作顺序串行完成。
-  detailCommands = detailCommands.catch(() => {}).then(() => {
-    if (selectedID === id) return desktop.selectTaskDetails({ id });
-  }).catch(() => { if (selectedID === id) showFeedback('详情切换失败，请重新打开详情。'); });
-}
-
-// navigateRows 只在当前可见行间移动；主动键盘导航允许滚动，后台进度刷新不抢焦点。
-function navigateRows(event, id) {
-  const visible = snapshot.tasks.filter(task => matchesFilter(task, filter));
-  const index = visible.findIndex(task => task.id === id);
-  const positions = { ArrowDown: Math.min(index + 1, visible.length - 1), ArrowUp: Math.max(index - 1, 0), Home: 0, End: visible.length - 1 };
-  if (!(event.key in positions) || !visible.length) return;
-  event.preventDefault();
-  const next = visible[positions[event.key]].id;
-  selectTask(next);
-  rows.get(next).focus({ preventScroll: true });
-  rows.get(next).scrollIntoView({ block: 'nearest', inline: 'nearest' });
-}
-
-// createRow 只创建一次节点，进度刷新保留选中状态、滚动位置和键盘焦点。
-function createRow(task) {
-  const row = document.createElement('tr');
-  row.tabIndex = 0;
-  row.dataset.id = task.id;
-  for (let index = 0; index < 7; index++) row.append(document.createElement('td'));
-  const checkbox = document.createElement('input');
-  checkbox.type = 'checkbox'; checkbox.tabIndex = -1; checkbox.setAttribute('aria-label', `选择 ${task.filename}`);
-  row.cells[0].className = 'selection-cell'; row.cells[0].append(checkbox);
-  checkbox.addEventListener('click', event => { event.stopPropagation(); checked.toggle(task.id); selectTask(task.id); row.focus({ preventScroll: true }); });
-  // 点击选择与双击详情分离；键盘 Enter 同样可以打开所选任务。
-  row.addEventListener('click', () => selectTask(task.id));
-  row.addEventListener('dblclick', event => { if (event.target.tagName !== 'INPUT') openDetails(); });
-  row.addEventListener('keydown', event => {
-    if (event.target.tagName === 'INPUT') return;
-    // 空格只切换当前行勾选，方向键只移动焦点；Ctrl+A 不选入被分类隐藏的任务。
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') { event.preventDefault(); checked.selectVisible(snapshot.tasks, filter, true); renderRows(); }
-    else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); if (event.key === ' ') checked.toggle(task.id); selectTask(task.id); if (event.key === 'Enter') openDetails(); }
-    else navigateRows(event, task.id);
-  });
-  document.querySelector('#tasks').append(row);
-  rows.set(task.id, row);
-  return row;
-}
-
-// renderRows 更新有限频率快照的文字，不替换整张表；100% 进度不覆盖“完成处理中”事实。
-function renderRows() {
-  const position = { top: tableArea.scrollTop, left: tableArea.scrollLeft };
-  // 消失任务的 DOM 与勾选一起清理，不能让旧行在未来删除功能接入后继续接受操作。
-  checked.reconcile(snapshot.tasks);
-  const existing = new Set(snapshot.tasks.map(task => task.id));
-  for (const [id, row] of rows) if (!existing.has(id)) { if (row.contains(document.activeElement)) document.querySelector('[data-filter][aria-current]').focus(); row.remove(); rows.delete(id); }
-  if (selectedID && !existing.has(selectedID)) selectedID = '';
-  let visible = 0;
-  const selected = visibleSelection(snapshot.tasks, filter, selectedID);
-  const tabStop = selected?.id ?? snapshot.tasks.find(task => matchesFilter(task, filter))?.id;
-  for (const task of snapshot.tasks) {
-    const row = rows.get(task.id) ?? createRow(task);
-    setProperty(row, 'hidden', !matchesFilter(task, filter));
-    if (!row.hidden) visible++;
-    setProperty(row, 'tabIndex', !row.hidden && task.id === tabStop ? 0 : -1);
-    row.classList.toggle('selected', task.id === selectedID);
-    row.classList.toggle('batch-selected', checked.has(task.id));
-    setProperty(row.cells[0].firstElementChild, 'checked', checked.has(task.id));
-    setAttribute(row, 'aria-selected', String(checked.has(task.id)));
-    setAttribute(row, 'aria-label', `${task.filename}，${taskState(task)}`);
-    // 文件名和错误来自网络，按纯文本渲染，完整路径放入提示便于确认保存位置。
-    const metrics = transferMetrics(task);
-    const values = [task.filename, taskState(task), bytes(task.size), `${metrics.percent.toFixed(1)}%`, `${bytes(metrics.speed)}/s`, remaining(metrics.remaining)];
-    values.forEach((value, index) => setText(row.children[index + 1], value));
-    setProperty(row.children[1], 'title', `${task.directory}\\${task.filename}`);
-    setProperty(row.children[2], 'title', task.error || task.notice || taskState(task));
-  }
-  setText(document.querySelector('#visible-count'), `${visible} 个任务`);
-  const empty = document.querySelector('.empty-state');
-  setProperty(empty, 'hidden', visible > 0);
-  setText(empty.querySelector('h2'), !available ? '下载功能尚未接入' : snapshot.tasks.length ? '此分类暂无任务' : '还没有下载任务');
-  setText(empty.querySelector('p'), !available ? serviceMessage : snapshot.tasks.length ? '可以切换分类查看其他任务，或添加新的下载链接。' : '添加 HTTP、HTTPS、FTP 或 HLS（m3u8）链接，开始下载文件。');
-  // 状态变化可能隐藏焦点所在行；将焦点退回当前分类，不让焦点落到不可见元素。
-  const focusedRow = document.activeElement?.closest('tr');
-  if (focusedRow?.hidden) document.querySelector('[data-filter][aria-current]').focus({ preventScroll: true });
-  tableArea.scrollTop = position.top;
-  tableArea.scrollLeft = position.left;
-  renderControls();
-}
-
-// render 计算列表计数与总速度；退出保存反馈独立于已持久化的任务状态。
-function render() {
-  renderRows();
-  const summary = listSummary(snapshot.tasks);
-  for (const button of document.querySelectorAll('[data-filter]')) setText(button.lastElementChild, summary.counts[button.dataset.filter]);
-  setText(document.querySelector('#total-count'), `任务 ${summary.counts['全部任务']}`);
-  setText(document.querySelector('#active-count'), `下载中 ${summary.counts['下载中']}`);
-  setText(document.querySelector('#total-speed'), `总速度 ${bytes(summary.speed)}/s`);
-  setText(document.querySelector('#status'), shutdownPhase === 'saveFailed' ? '保存未完成' : snapshot.closing ? available ? '正在停止并保存…' : '正在关闭…' : !available ? '服务尚未接入' : snapshot.storageError ? '保存失败，等待重试' : '就绪');
-  for (const id of ['add', 'empty-add', 'hf-credentials']) setProperty(document.querySelector(`#${id}`), 'disabled', !available || snapshot.closing || Boolean(snapshot.storageError));
-  btPanel.sync();
-  if (snapshot.storageError) showFeedback(`任务保存失败：${snapshot.storageError}。请检查磁盘后重试关闭保存。`);
-}
-
-// refresh 只发起合并后的单次读取；推送和回执共用版本校验，不能把旧进度覆盖回来。
-function refresh() { return listRefresh.refresh(); }
-
-// updateVisibility 只在可见性变化时通知后端；失败仍能继续接收正常频率的真实快照。
-function updateVisibility() {
-  desktop.setListVisibility({ hidden: document.hidden }).catch(() => {});
-}
-
-document.querySelector('#select-visible').addEventListener('change', event => { checked.selectVisible(snapshot.tasks, filter, event.target.checked); renderRows(); });
-document.querySelector('#details').addEventListener('click', openDetails);
-document.querySelector('#locate').addEventListener('click', locateCompleted);
-// 删除确认捕获可见勾选，单项回退焦点；确认期间不重新读取选择以扩展目标。
-document.querySelector('#remove').addEventListener('click', () => {
-  if (batchControls.busy || snapshot.closing || snapshot.storageError || pendingActions.size) return;
-  const targets = checked.visible(snapshot.tasks, filter);
-  const focused = visibleSelection(snapshot.tasks, filter, selectedID);
-  batchControls.confirmRemoval(targets.length ? targets : focused ? [focused] : []);
-});
-document.querySelector('#pause').addEventListener('click', () => controlTask('Pause'));
-document.querySelector('#resume').addEventListener('click', () => controlTask('Resume'));
-document.querySelector('#retry').addEventListener('click', () => controlTask('Retry'));
-document.querySelectorAll('[data-filter]').forEach(button => button.addEventListener('click', () => {
-  scrollPositions.set(filter, { top: tableArea.scrollTop, left: tableArea.scrollLeft });
-  filter = button.dataset.filter;
-  document.querySelectorAll('[data-filter]').forEach(item => { item.classList.toggle('selected', item === button); item.removeAttribute('aria-current'); });
-  button.setAttribute('aria-current', 'page');
-  setText(document.querySelector('#filter-title'), filter);
-  renderRows();
-  // 分类独立记忆滚动；回到长列表时恢复原阅读位置，首次查看分类从顶部开始。
-  const position = scrollPositions.get(filter);
-  tableArea.scrollTop = position?.top ?? 0;
-  tableArea.scrollLeft = position?.left ?? 0;
-}));
-// 页面销毁先释放监听和刷新链；异步注册晚于关闭也不会留下订阅。
-function disposeMain() {
-  if (disposed) return;
-  disposed = true;
-  lifecycle.dispose();
-  listRefresh.dispose();
-  btPanel.dispose();
-  document.removeEventListener('visibilitychange', updateVisibility);
-}
-const btPanel = installBtPanel({
-  btChooseTorrent: desktop.btChooseTorrent,
-  btPreview: desktop.btPreview,
-  btAdd: desktop.btAdd,
+const btController = installBtController({
   btList: desktop.btList,
   btControl: desktop.btControl,
   btReceipt: desktop.btReceipt,
   btTrackers: desktop.btTrackers,
   onBtChanged: desktop.onBtChanged,
+  isClosing: () => snapshot.closing || !available,
+  onChange: () => render(),
+  feedback: showFeedback,
+});
+
+const connectionsDialog = installConnectionsDialog({
+  call: desktop.setTaskConnections,
+  isClosing: () => snapshot.closing || !available,
+  changed: result => {
+    showFeedback(result.error || result.notice || '并发设置已更新。', Boolean(result.error));
+    refresh();
+  },
+});
+
+function refresh() { return listRefresh.refresh(); }
+
+function standardTaskById(id) {
+  return snapshot.tasks.find(item => item.id === id);
+}
+
+async function controlSingleTask(task, action) {
+  if (!task || pendingActions.has(task.id) || task.operation || batchControls.busy || snapshot.closing || snapshot.storageError) return;
+  pendingActions.set(task.id, action);
+  render();
+  showFeedback(
+    action === 'Pause'
+      ? '正在停止传输并保存断点…'
+      : task.restart && task.downloaded < task.size
+        ? '正在校验下载源；本任务将从头下载。'
+        : '正在校验断点…',
+    false,
+  );
+  refresh();
+  try {
+    const operation = { Pause: desktop.pauseTask, Resume: desktop.resumeTask, Retry: desktop.retryTask }[action];
+    const result = await operation({ id: task.id });
+    showFeedback(
+      result.error || result.notice || (action === 'Retry' ? '已接收重试，沿用原任务。' : action === 'Pause' ? '任务已暂停。' : '任务已继续。'),
+      Boolean(result.error),
+    );
+  } catch {
+    showFeedback('未能确认操作结果，请查看任务状态后重试。', true);
+  } finally {
+    pendingActions.delete(task.id);
+    refresh();
+  }
+}
+
+async function runBatchAction(action) {
+  const targets = checked.visible(snapshot.tasks, filter);
+  if (!targets.length || batchControls.busy || snapshot.closing || snapshot.storageError || pendingActions.size) return;
+  if (action === 'Remove') {
+    batchControls.confirmRemoval(targets);
+    return;
+  }
+  await batchControls.run(action, targets);
+}
+
+async function locateCompleted(task) {
+  if (!task || task.state !== 'completed' || locatingID || snapshot.closing) return;
+  locatingID = task.id;
+  render();
+  try {
+    const result = await desktop.revealCompletedFile({ id: task.id });
+    showFeedback(result.error || result.notice || '已打开文件所在目录。', Boolean(result.error));
+  } catch {
+    showFeedback('未能定位完成文件，请重试。', true);
+  } finally {
+    locatingID = '';
+    render();
+  }
+}
+
+async function openDetailsFor(task) {
+  if (!task || openingDetails || snapshot.closing) return;
+  selectedUID = `std:${task.id}`;
+  openingDetails = true;
+  render();
+  detailCommands = detailCommands.catch(() => {}).then(() => desktop.openTaskDetails({ id: task.id }));
+  try { await detailCommands; }
+  catch { showFeedback('无法打开详情，请重试。', true); }
+  finally { openingDetails = false; render(); }
+}
+
+function selectItem(uid) {
+  selectedUID = uid;
+  renderList();
+  if (uid.startsWith('std:')) {
+    const id = uid.slice(4);
+    detailCommands = detailCommands.catch(() => {}).then(() => {
+      if (selectedUID === uid) return desktop.selectTaskDetails({ id });
+    }).catch(() => {
+      if (selectedUID === uid) showFeedback('详情切换失败，请重新打开详情。', true);
+    });
+  }
+}
+
+function navigateCards(event, uid) {
+  const index = visibleItems.findIndex(item => item.uid === uid);
+  if (index < 0 || !visibleItems.length) return;
+  const positions = {
+    ArrowDown: Math.min(index + 1, visibleItems.length - 1),
+    ArrowUp: Math.max(index - 1, 0),
+    Home: 0,
+    End: visibleItems.length - 1,
+  };
+  if (!(event.key in positions)) return;
+  event.preventDefault();
+  const next = visibleItems[positions[event.key]].uid;
+  selectItem(next);
+  const nextCard = cards.get(next);
+  nextCard?.focus({ preventScroll: true });
+  nextCard?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function makeActionButton({ label, icon, title, className = 'row-action', disabled = false, onClick }) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = className;
+  btn.disabled = disabled;
+  btn.title = title || label;
+  btn.setAttribute('aria-label', title || label);
+  if (icon) btn.append(createSvgIcon(ICONS[icon], 15));
+  if (label) {
+    const span = document.createElement('span');
+    span.textContent = label;
+    btn.append(span);
+  }
+  btn.addEventListener('click', event => {
+    event.stopPropagation();
+    onClick();
+  });
+  return btn;
+}
+
+function createCardSkeleton(item) {
+  const card = document.createElement('div');
+  card.className = 'task-card';
+  card.setAttribute('role', 'listitem');
+  card.tabIndex = 0;
+  card.dataset.uid = item.uid;
+  card.dataset.kind = item.kind;
+
+  // 勾选槽（仅常规任务参与批量勾选；BT 保留对齐槽位）
+  const checkSlot = document.createElement('div');
+  checkSlot.className = 'task-check-slot';
+  let checkbox = null;
+  if (item.kind === 'standard') {
+    checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'task-checkbox';
+    checkbox.tabIndex = -1;
+    checkbox.addEventListener('click', event => {
+      event.stopPropagation();
+      checked.toggle(item.id);
+      selectItem(item.uid);
+      card.focus({ preventScroll: true });
+      renderBatchBar();
+    });
+    checkSlot.append(checkbox);
+  }
+
+  // 图标槽
+  const iconBox = document.createElement('div');
+  iconBox.className = 'task-icon';
+  const cat = item.kind === 'bt' ? 'bt' : fileCategory(item.name);
+  iconBox.dataset.cat = cat;
+  iconBox.append(createSvgIcon(ICONS[cat] || ICONS.file, 19));
+
+  // 中间主体
+  const body = document.createElement('div');
+  body.className = 'task-body';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'task-title-row';
+  const nameEl = document.createElement('span');
+  nameEl.className = 'task-name';
+  titleRow.append(nameEl);
+
+  if (item.kind === 'bt') {
+    const btPill = document.createElement('span');
+    btPill.className = 'protocol-pill bt';
+    btPill.textContent = 'BT';
+    titleRow.append(btPill);
+  }
+
+  const stateBadge = document.createElement('span');
+  stateBadge.className = 'state-badge';
+  titleRow.append(stateBadge);
+
+  const track = document.createElement('div');
+  track.className = 'task-progress-track';
+  const fill = document.createElement('div');
+  fill.className = 'task-progress-fill';
+  track.append(fill);
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'task-meta-row';
+  const metaSize = document.createElement('span');
+  const metaPercent = document.createElement('span');
+  metaPercent.className = 'task-meta-strong';
+  const metaExtra = document.createElement('span');
+  const metaNote = document.createElement('span');
+  metaNote.className = 'task-note-inline';
+  metaRow.append(metaSize, metaPercent, metaExtra, metaNote);
+
+  body.append(titleRow, track, metaRow);
+
+  // 右侧行内操作区
+  const actions = document.createElement('div');
+  actions.className = 'task-actions';
+
+  card.append(checkSlot, iconBox, body, actions);
+
+  card.addEventListener('click', () => selectItem(item.uid));
+  card.addEventListener('dblclick', event => {
+    if (event.target.closest('button, input, label')) return;
+    if (item.kind === 'standard') {
+      const latest = standardTaskById(item.id);
+      if (latest) openDetailsFor(latest);
+    } else {
+      const latest = btController.getRows().find(r => r.id === item.id);
+      if (latest?.state === 'completed') btController.showReceipt(latest, 0);
+    }
+  });
+  card.addEventListener('keydown', event => {
+    if (event.target.closest('button, input')) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      checked.selectVisible(snapshot.tasks, filter, true);
+      render();
+    } else if (event.key === ' ' && item.kind === 'standard') {
+      event.preventDefault();
+      checked.toggle(item.id);
+      selectItem(item.uid);
+      renderBatchBar();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (item.kind === 'standard') {
+        const latest = standardTaskById(item.id);
+        if (latest) openDetailsFor(latest);
+      } else {
+        const latest = btController.getRows().find(r => r.id === item.id);
+        if (latest?.state === 'completed') btController.showReceipt(latest, 0);
+      }
+    } else {
+      navigateCards(event, item.uid);
+    }
+  });
+
+  card._refs = { checkbox, iconBox, nameEl, stateBadge, fill, metaSize, metaPercent, metaExtra, metaNote, actions };
+  card._actionSig = '';
+  cards.set(item.uid, card);
+  return card;
+}
+
+function updateStandardCard(card, task) {
+  const { checkbox, nameEl, stateBadge, fill, metaSize, metaPercent, metaExtra, metaNote, actions } = card._refs;
+  const metrics = transferMetrics(task);
+  const stateLabel = taskState(task);
+  const tone = stateTone({ kind: 'standard', task });
+  const pending = pendingActions.get(task.id) || '';
+  const locked = Boolean(pending || task.operation || batchControls.busy || snapshot.closing || snapshot.storageError);
+
+  setProperty(checkbox, 'checked', checked.has(task.id));
+  setAttribute(checkbox, 'aria-label', `勾选 ${task.filename}`);
+  card.classList.toggle('batch-selected', checked.has(task.id));
+  setAttribute(card, 'aria-label', `${task.filename}，${stateLabel}`);
+
+  setText(nameEl, task.filename);
+  setProperty(nameEl, 'title', `${task.directory}\\${task.filename}`);
+  setText(stateBadge, stateLabel);
+  setAttribute(stateBadge, 'data-tone', tone);
+  setProperty(stateBadge, 'title', task.error || task.notice || stateLabel);
+
+  const width = `${metrics.percent.toFixed(1)}%`;
+  if (fill.style.width !== width) fill.style.width = width;
+  setAttribute(fill, 'data-tone', tone);
+  setAttribute(fill, 'data-active', String(task.state === 'downloading' && !task.operation && !(task.retry?.waiting > 0)));
+
+  setText(metaSize, task.size > 0 ? `${bytes(task.downloaded)} / ${bytes(task.size)}` : bytes(task.downloaded));
+  setText(metaPercent, `${metrics.percent.toFixed(1)}%`);
+
+  const extraParts = [];
+  if (task.state === 'downloading' && metrics.speed > 0) extraParts.push(`${bytes(metrics.speed)}/s`);
+  if (task.state === 'downloading' && metrics.remaining >= 0) extraParts.push(`剩余 ${remaining(metrics.remaining)}`);
+  setText(metaExtra, extraParts.join(' · '));
+  setProperty(metaExtra, 'hidden', extraParts.length === 0);
+
+  const inlineNote = task.removing
+    ? task.notice || '删除未完成，可重试删除；最终文件会保留。'
+    : retryNotice(task)
+      || (task.state === 'failed' ? `${task.errorStage || '失败'}：${task.error}` : task.notice)
+      || (task.state === 'paused' && task.restart ? '不支持断点续传，继续将从头下载' : '');
+  setText(metaNote, inlineNote);
+  setProperty(metaNote, 'hidden', !inlineNote);
+  metaNote.classList.toggle('danger', tone === 'danger');
+
+  const sig = [
+    task.state, task.operation, task.removing, pending, locked,
+    openingDetails, locatingID === task.id, snapshot.closing, snapshot.storageError,
+    pendingActions.size > 0, batchControls.busy, task.restart,
+  ].join('|');
+
+  if (card._actionSig !== sig) {
+    card._actionSig = sig;
+    actions.replaceChildren();
+    if (['queued', 'downloading'].includes(task.state)) {
+      actions.append(makeActionButton({
+        label: pending === 'Pause' || task.operation === 'pausing' ? '暂停中…' : '暂停',
+        icon: 'pause',
+        className: 'row-action primary-soft',
+        disabled: locked,
+        onClick: () => controlSingleTask(standardTaskById(task.id), 'Pause'),
+      }));
+    } else if (task.state === 'paused') {
+      actions.append(makeActionButton({
+        label: pending === 'Resume' || task.operation === 'checking' ? '校验中…' : '继续',
+        icon: 'play',
+        title: task.restart && task.downloaded < task.size ? '不支持安全续传，继续将从头下载' : '校验断点并继续下载',
+        className: 'row-action primary-soft',
+        disabled: locked,
+        onClick: () => controlSingleTask(standardTaskById(task.id), 'Resume'),
+      }));
+    } else if (task.state === 'failed') {
+      actions.append(makeActionButton({
+        label: pending === 'Retry' || task.operation === 'checking' ? '校验中…' : '重试',
+        icon: 'retry',
+        className: 'row-action primary-soft',
+        disabled: locked || !applicable(task, 'Retry'),
+        onClick: () => controlSingleTask(standardTaskById(task.id), 'Retry'),
+      }));
+    } else if (task.state === 'completed') {
+      actions.append(makeActionButton({
+        label: locatingID === task.id ? '定位中…' : '打开目录',
+        icon: 'folder',
+        className: 'row-action primary-soft',
+        disabled: locked || Boolean(locatingID),
+        onClick: () => locateCompleted(standardTaskById(task.id)),
+      }));
+    }
+
+    actions.append(makeActionButton({
+      icon: 'info',
+      title: '查看下载详情与分块进度',
+      disabled: openingDetails || snapshot.closing,
+      onClick: () => openDetailsFor(standardTaskById(task.id)),
+    }));
+
+    if (!['completed', 'finalizing'].includes(task.state)) {
+      actions.append(makeActionButton({
+        icon: 'sliders',
+        title: `并发设置（当前上限 ${task.connections} 路）`,
+        disabled: locked,
+        onClick: () => connectionsDialog.openFor(standardTaskById(task.id)),
+      }));
+    }
+
+    actions.append(makeActionButton({
+      icon: 'trash',
+      label: task.operation === 'removeFailed' ? '重试删除' : '',
+      title: task.operation === 'removeFailed' ? '重试删除任务（保留最终文件）' : '删除任务（保留最终文件）',
+      className: 'row-action danger-icon',
+      disabled: Boolean(batchControls.busy || snapshot.closing || snapshot.storageError || pendingActions.size > 0 || !applicable(task, 'Remove')),
+      onClick: () => {
+        const latest = standardTaskById(task.id);
+        if (latest) batchControls.confirmRemoval([latest]);
+      },
+    }));
+  }
+}
+
+function updateBtCard(card, row) {
+  const { nameEl, stateBadge, fill, metaSize, metaPercent, metaExtra, metaNote, actions } = card._refs;
+  const label = btStateLabel(row);
+  const percent = btPercent(row);
+  const tone = stateTone({ kind: 'bt', bt: row });
+  const closing = snapshot.closing || !available;
+  const pending = btController.isPending(row.id);
+  const busy = pending || closing || row.state === 'removing';
+
+  setAttribute(card, 'aria-label', `BT 任务 ${row.name}，${label}`);
+  setText(nameEl, row.name);
+  setProperty(nameEl, 'title', `${row.name}（InfoHash: ${row.infoHash}）`);
+  setText(stateBadge, label);
+  setAttribute(stateBadge, 'data-tone', tone);
+  if (row.error) setProperty(stateBadge, 'title', row.error);
+
+  const width = `${percent.toFixed(1)}%`;
+  if (fill.style.width !== width) fill.style.width = width;
+  setAttribute(fill, 'data-tone', tone);
+  setAttribute(fill, 'data-active', String(row.state === 'downloading'));
+
+  setText(metaSize, `${bytes(row.saved)} / ${bytes(row.total)}`);
+  setText(metaPercent, `${percent.toFixed(1)}%`);
+  setText(metaExtra, `已选 ${row.selectedFiles} / ${row.files} 个文件`);
+  setProperty(metaExtra, 'hidden', false);
+
+  setText(metaNote, row.error || '');
+  setProperty(metaNote, 'hidden', !row.error);
+  metaNote.classList.toggle('danger', Boolean(row.error));
+
+  const sig = [row.state, row.seed, row.generation, pending, closing].join('|');
+  if (card._actionSig !== sig) {
+    card._actionSig = sig;
+    actions.replaceChildren();
+
+    const seedLabel = document.createElement('label');
+    seedLabel.className = 'bt-seed-chip';
+    seedLabel.title = '下载完成后是否继续做种上传';
+    const seedBox = document.createElement('input');
+    seedBox.type = 'checkbox';
+    seedBox.checked = row.seed;
+    seedBox.disabled = busy;
+    seedBox.setAttribute('aria-label', `完成后做种：${row.name}`);
+    seedBox.addEventListener('click', event => event.stopPropagation());
+    seedBox.addEventListener('change', () => {
+      const latest = btController.getRows().find(r => r.id === row.id);
+      if (latest) btController.runControl(latest, seedBox.checked ? 'seed' : 'unseed');
+    });
+    const seedText = document.createElement('span');
+    seedText.textContent = '做种';
+    seedLabel.append(seedBox, seedText);
+    actions.append(seedLabel);
+
+    if (row.state === 'downloading') {
+      actions.append(makeActionButton({
+        label: '暂停',
+        icon: 'pause',
+        className: 'row-action primary-soft',
+        disabled: busy,
+        onClick: () => {
+          const latest = btController.getRows().find(r => r.id === row.id);
+          if (latest) btController.runControl(latest, 'pause');
+        },
+      }));
+    } else if (row.state === 'paused' || row.state === 'failed') {
+      actions.append(makeActionButton({
+        label: row.state === 'failed' ? '重试' : '继续',
+        icon: row.state === 'failed' ? 'retry' : 'play',
+        className: 'row-action primary-soft',
+        disabled: busy,
+        onClick: () => {
+          const latest = btController.getRows().find(r => r.id === row.id);
+          if (latest) btController.runControl(latest, 'start');
+        },
+      }));
+    }
+
+    if (row.state === 'paused') {
+      actions.append(makeActionButton({
+        icon: 'tracker',
+        title: 'Tracker 管理',
+        disabled: busy,
+        onClick: () => {
+          const latest = btController.getRows().find(r => r.id === row.id);
+          if (latest) btController.openTrackers(latest);
+        },
+      }));
+    }
+
+    if (row.state === 'completed') {
+      actions.append(makeActionButton({
+        label: '文件回执',
+        icon: 'receipt',
+        className: 'row-action primary-soft',
+        disabled: busy,
+        onClick: () => {
+          const latest = btController.getRows().find(r => r.id === row.id);
+          if (latest) btController.showReceipt(latest, 0);
+        },
+      }));
+    }
+
+    actions.append(makeActionButton({
+      icon: 'trash',
+      label: row.state === 'removing' ? '重试删除' : '',
+      title: row.state === 'removing' ? '重试删除 BT 任务' : '删除 BT 任务',
+      className: 'row-action danger-icon',
+      disabled: pending || closing,
+      onClick: () => {
+        const latest = btController.getRows().find(r => r.id === row.id);
+        if (latest) btController.openDeleteDialog(latest);
+      },
+    }));
+  }
+}
+
+function renderBatchBar() {
+  const targets = checked.visible(snapshot.tasks, filter);
+  const visibleStandard = snapshot.tasks.filter(task => matchesFilter(task, filter)).length;
+  const bar = document.querySelector('#batch-bar');
+  const hasAnyChecked = checked.size > 0;
+  setProperty(bar, 'hidden', !hasAnyChecked);
+  taskListEl.classList.toggle('has-selection', hasAnyChecked);
+  if (!hasAnyChecked) return;
+
+  const all = document.querySelector('#select-visible');
+  setProperty(all, 'checked', visibleStandard > 0 && targets.length === visibleStandard);
+  setProperty(all, 'indeterminate', targets.length > 0 && targets.length < visibleStandard);
+  setProperty(all, 'disabled', !visibleStandard || snapshot.closing);
+
+  const hiddenCount = checked.size - targets.length;
+  setText(
+    document.querySelector('#selection-summary'),
+    hiddenCount > 0 ? `已选 ${targets.length} 项（另有 ${hiddenCount} 项在其他分类）` : `已选 ${targets.length} 项`,
+  );
+
+  const actions = controlPresentation({
+    task: null,
+    targets,
+    pending: '',
+    busy: batchControls.busy,
+    hasPending: pendingActions.size > 0,
+    closing: snapshot.closing,
+    storageError: snapshot.storageError,
+  });
+  for (const [action, state] of Object.entries(actions)) {
+    const button = document.getElementById(action.toLowerCase());
+    if (!button) continue;
+    setText(button, state.text);
+    setProperty(button, 'disabled', state.disabled);
+    if (state.title !== undefined) setProperty(button, 'title', state.title);
+  }
+}
+
+function renderList() {
+  const scrollTop = tableArea.scrollTop;
+  checked.reconcile(snapshot.tasks);
+
+  const btRows = btController.getRows();
+  const existingUids = new Set([
+    ...snapshot.tasks.map(task => `std:${task.id}`),
+    ...btRows.map(row => `bt:${row.id}`),
+  ]);
+
+  for (const [uid, card] of cards) {
+    if (!existingUids.has(uid)) {
+      if (card.contains(document.activeElement)) document.querySelector('[data-filter][aria-current]')?.focus();
+      card.remove();
+      cards.delete(uid);
+    }
+  }
+  if (selectedUID && !existingUids.has(selectedUID)) selectedUID = '';
+
+  visibleItems = filterUnifiedItems({
+    standardTasks: snapshot.tasks,
+    btRows,
+    filter,
+    protocol: btRows.length ? protocolFilter : 'all',
+    query: searchQuery,
+  });
+
+  const visibleUidSet = new Set(visibleItems.map(item => item.uid));
+  for (const [uid, card] of cards) {
+    if (!visibleUidSet.has(uid)) setProperty(card, 'hidden', true);
+  }
+
+  const tabStop = visibleItems.some(item => item.uid === selectedUID) ? selectedUID : visibleItems[0]?.uid;
+
+  for (const item of visibleItems) {
+    let card = cards.get(item.uid);
+    if (!card) {
+      card = createCardSkeleton(item);
+      taskListEl.append(card);
+    }
+    setProperty(card, 'hidden', false);
+    setProperty(card, 'tabIndex', item.uid === tabStop ? 0 : -1);
+    card.classList.toggle('selected', item.uid === selectedUID);
+    if (item.kind === 'standard') updateStandardCard(card, item.task);
+    else updateBtCard(card, item.bt);
+  }
+
+  setText(document.querySelector('#visible-count'), String(visibleItems.length));
+
+  // 空状态文案按真实场景区分：未接入 / 搜索无结果 / 当前分类无任务 / 全局空态
+  const empty = document.querySelector('#empty-state');
+  const totalAll = snapshot.tasks.length + btRows.length;
+  setProperty(empty, 'hidden', visibleItems.length > 0);
+  if (visibleItems.length === 0) {
+    if (!available) {
+      setText(document.querySelector('#empty-title'), '下载服务尚未就绪');
+      setText(document.querySelector('#empty-desc'), serviceMessage);
+    } else if (searchQuery.trim()) {
+      setText(document.querySelector('#empty-title'), '未找到匹配的任务');
+      setText(document.querySelector('#empty-desc'), `没有名称包含“${searchQuery.trim()}”的任务，试试更换关键词或清空搜索。`);
+    } else if (totalAll > 0) {
+      setText(document.querySelector('#empty-title'), '当前分类暂无任务');
+      setText(document.querySelector('#empty-desc'), '可切换左侧状态分类查看其他任务，或新建下载任务。');
+    } else {
+      setText(document.querySelector('#empty-title'), '还没有下载任务');
+      setText(document.querySelector('#empty-desc'), '粘贴链接、磁力链接或选择本地种子文件，一站式开始高速下载。');
+    }
+  }
+
+  const focusedCard = document.activeElement?.closest('.task-card');
+  if (focusedCard?.hidden) document.querySelector('[data-filter][aria-current]')?.focus({ preventScroll: true });
+
+  tableArea.scrollTop = scrollTop;
+  renderBatchBar();
+}
+
+function render() {
+  const btRows = btController.getRows();
+  // 有 BT 任务时展示轻量“全部 / 常规 / BT”切换，无 BT 时隐藏减少干扰
+  const protocolTabs = document.querySelector('#protocol-tabs');
+  setProperty(protocolTabs, 'hidden', btRows.length === 0);
+  if (btRows.length === 0 && protocolFilter !== 'all') {
+    protocolFilter = 'all';
+    for (const btn of protocolTabs.querySelectorAll('[data-protocol]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.protocol === 'all'));
+    }
+  }
+
+  renderList();
+
+  const summary = unifiedSummary(snapshot.tasks, btRows);
+  for (const button of document.querySelectorAll('[data-filter]')) {
+    setText(button.querySelector('.nav-count'), String(summary.counts[button.dataset.filter] ?? 0));
+  }
+  setText(document.querySelector('#total-count'), `共 ${summary.counts['全部任务']} 个任务`);
+  setText(document.querySelector('#active-count'), `下载中 ${summary.counts['下载中']}`);
+  setText(document.querySelector('#total-speed'), `${bytes(summary.speed)}/s`);
+
+  const statusText = shutdownPhase === 'saveFailed'
+    ? '保存未完成'
+    : snapshot.closing
+      ? available ? '正在停止并保存…' : '正在关闭…'
+      : !available
+        ? '服务尚未就绪'
+        : snapshot.storageError
+          ? '存储异常'
+          : '服务正常';
+  setText(document.querySelector('#status'), statusText);
+  const pill = document.querySelector('#service-pill');
+  setAttribute(
+    pill,
+    'data-state',
+    shutdownPhase === 'saveFailed' || snapshot.storageError ? 'error' : !available || snapshot.closing ? 'warn' : 'ok',
+  );
+
+  const storageBanner = document.querySelector('#storage-banner');
+  setProperty(storageBanner, 'hidden', !snapshot.storageError);
+  if (snapshot.storageError) {
+    setText(document.querySelector('#storage-banner-text'), `任务保存失败：${snapshot.storageError}。请检查磁盘空间与权限后重试。`);
+  }
+
+  const disableAdd = !available || snapshot.closing || Boolean(snapshot.storageError);
+  for (const id of ['add', 'empty-add', 'empty-torrent', 'settings-open']) {
+    const el = document.querySelector(`#${id}`);
+    if (el) setProperty(el, 'disabled', disableAdd);
+  }
+}
+
+function updateVisibility() {
+  desktop.setListVisibility({ hidden: document.hidden }).catch(() => {});
+}
+
+// 绑定全局筛选、搜索与批量栏交互
+document.querySelectorAll('[data-filter]').forEach(button => button.addEventListener('click', () => {
+  scrollPositions.set(filter, tableArea.scrollTop);
+  filter = button.dataset.filter;
+  document.querySelectorAll('[data-filter]').forEach(item => {
+    item.classList.toggle('selected', item === button);
+    item.removeAttribute('aria-current');
+  });
+  button.setAttribute('aria-current', 'page');
+  setText(document.querySelector('#filter-title'), filter);
+  renderList();
+  tableArea.scrollTop = scrollPositions.get(filter) ?? 0;
+}));
+
+document.querySelectorAll('[data-protocol]').forEach(button => button.addEventListener('click', () => {
+  protocolFilter = button.dataset.protocol;
+  document.querySelectorAll('[data-protocol]').forEach(item => {
+    item.setAttribute('aria-pressed', String(item === button));
+  });
+  renderList();
+}));
+
+document.querySelector('#task-search').addEventListener('input', event => {
+  searchQuery = event.target.value;
+  renderList();
+});
+
+document.querySelector('#select-visible').addEventListener('change', event => {
+  checked.selectVisible(snapshot.tasks, filter, event.target.checked);
+  renderList();
+});
+document.querySelector('#clear-selection').addEventListener('click', () => {
+  checked.selectVisible(snapshot.tasks, '全部任务', false);
+  renderList();
+});
+document.querySelector('#pause').addEventListener('click', () => runBatchAction('Pause'));
+document.querySelector('#resume').addEventListener('click', () => runBatchAction('Resume'));
+document.querySelector('#retry').addEventListener('click', () => runBatchAction('Retry'));
+document.querySelector('#remove').addEventListener('click', () => runBatchAction('Remove'));
+
+const addForm = installAddForm({
+  addDownload: desktop.addDownload,
+  addDownloads: desktop.addDownloads,
+  btChooseTorrent: desktop.btChooseTorrent,
+  btPreview: desktop.btPreview,
+  btAdd: desktop.btAdd,
   chooseDirectory: desktop.chooseDownloadDirectory,
   defaultDirectory: () => snapshot.defaultDirectory,
   isClosing: () => snapshot.closing || !available,
+  accepted: id => { selectedUID = `std:${id}`; renderList(); },
+  btAccepted: id => { selectedUID = `bt:${id}`; btController.refresh(); },
+  feedback: showFeedback,
+  refresh,
 });
+
+settingsModal = installHFCredentials({
+  read: desktop.readHfCredentialStatus,
+  save: token => desktop.saveHfToken({ token }),
+  clear: desktop.clearHfToken,
+  isClosing: () => snapshot.closing || !available,
+  theme,
+});
+
+// 全局快捷键：Ctrl+N 新建下载，Esc 清空搜索或勾选
+document.addEventListener('keydown', event => {
+  if (document.querySelector('dialog[open]')) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n') {
+    event.preventDefault();
+    addForm.open();
+  } else if (event.key === 'Escape') {
+    const search = document.querySelector('#task-search');
+    if (document.activeElement === search && search.value) {
+      search.value = '';
+      searchQuery = '';
+      renderList();
+    } else if (checked.size > 0) {
+      checked.selectVisible(snapshot.tasks, '全部任务', false);
+      renderList();
+    }
+  }
+});
+
+function disposeMain() {
+  if (disposed) return;
+  disposed = true;
+  lifecycle.dispose();
+  listRefresh.dispose();
+  btController.dispose();
+  document.removeEventListener('visibilitychange', updateVisibility);
+}
+
 const lifecycle = createWindowLifecycle({
   subscriptions: [
     desktop.onShutdownStarted(reason => {
-      // 保存失败仍保留本窗口及任务列表，重试使用同一原生保存入口。
       shutdownPhase = reason || 'saving';
       snapshot.closing = true;
       setProperty(document.querySelector('#retry-close'), 'hidden', reason !== 'saveFailed');
       render();
-      if (reason === 'saveFailed') showFeedback('保存未完成。请检查磁盘后重试保存退出。');
+      if (reason === 'saveFailed') showFeedback('保存未完成。请检查磁盘后重试保存退出。', true);
     }),
     desktop.onListInvalidated(() => refresh()),
-    desktop.onListSnapshot(message => listRefresh.accept(message), () => showFeedback('任务快照格式无效，请重新打开窗口。')),
+    desktop.onListSnapshot(
+      message => listRefresh.accept(message),
+      () => showFeedback('任务快照格式无效，请重新打开窗口。', true),
+    ),
   ],
-  // 注册完成后再读取，终态即使发生在启动期间也不会落入订阅空隙。
   readInitial: async () => {
     const status = await desktop.readBootstrapStatus();
     if (disposed) return;
@@ -318,18 +983,21 @@ const lifecycle = createWindowLifecycle({
     render();
     updateVisibility();
     await refresh();
-    btPanel.refresh();
+    btController.refresh();
+    // 静默读取一次 HF 凭据状态以点亮侧栏设置状态点（失败忽略，不弹报错）
+    desktop.readHfCredentialStatus()
+      .then(cred => {
+        const dot = document.querySelector('#hf-indicator');
+        if (dot && !disposed) dot.hidden = !cred.configured;
+      })
+      .catch(() => {});
   },
-  onError: () => showFeedback('桌面监听建立失败，请关闭后重新打开应用。'),
+  onError: () => showFeedback('桌面监听建立失败，请关闭后重新打开应用。', true),
 });
-document.querySelector('#retry-close').addEventListener('click', () => desktop.requestAppClose().catch(() => showFeedback('无法重试保存，请再次关闭窗口。')));
+
+document.querySelector('#retry-close').addEventListener('click', () => {
+  desktop.requestAppClose().catch(() => showFeedback('无法重试保存，请再次关闭窗口。', true));
+});
 document.addEventListener('visibilitychange', updateVisibility);
 window.addEventListener('pagehide', disposeMain, { once: true });
-installAddForm({ addDownload: desktop.addDownload, addDownloads: desktop.addDownloads, chooseDirectory: desktop.chooseDownloadDirectory, defaultDirectory: () => snapshot.defaultDirectory, isClosing: () => snapshot.closing || !available, accepted: selectTask, feedback: showFeedback, refresh });
-installHFCredentials({ read: desktop.readHfCredentialStatus, save: token => desktop.saveHfToken({ token }), clear: desktop.clearHfToken, isClosing: () => snapshot.closing || !available });
-installConnectionsDialog({ call: desktop.setTaskConnections, selected: () => visibleSelection(snapshot.tasks, filter, selectedID), isClosing: () => snapshot.closing || !available, changed: result => {
-  // 关闭表单后可能已经切换任务，旧回执只能刷新事实，不能冒充新选择的操作结果。
-  if (visibleSelection(snapshot.tasks, filter, selectedID)?.id === result.targetID) showFeedback(result.error || result.notice || '设置已更新。', Boolean(result.error));
-  refresh();
-} });
 render();

@@ -11,20 +11,24 @@ export function installBatchControls({ call, refresh, changed }) {
   let removal = null;
   const confirmation = element('remove-dialog');
 
-  // renderPage 每页最多一百行，避免一万条回执一次生成巨量节点；标题始终说明固定目标总数。
   function renderPage() {
     const result = runner.last;
     if (!result) return;
     const items = result.error ? result.targets.map(task => ({ ...task, error: result.error })) : result.items;
     const maxPage = Math.max(0, Math.ceil(items.length / 100) - 1);
     page = Math.min(page, maxPage);
-    element('control-results-summary').textContent = `本次${actionNames[result.action]}：固定目标 ${items.length} 项`;
-    element('control-results-note').textContent = result.action === 'Remove' ? '成功表示任务记录与临时分块已清理，最终文件仍保留。失败项保留在列表中，可处理原因后重试删除。' : '结果对应点击时的任务；继续或重试成功表示已校验并入队，下载进度以列表为准。';
+    element('control-results-summary').textContent = `本次${actionNames[result.action]}：共 ${items.length} 项`;
+    element('control-results-note').textContent = result.action === 'Remove'
+      ? '成功表示任务记录与临时分块已清理，最终文件仍保留。失败项保留在列表中，可处理原因后重试删除。'
+      : '结果对应点击时的任务；继续或重试成功表示已校验并入队，下载进度以列表为准。';
     element('control-result-rows').replaceChildren();
     for (const item of items.slice(page * 100, (page + 1) * 100)) {
       const row = document.createElement('tr');
-      // 文件名和错误均为纯文本；保留任务身份提示，不能靠重排后的列表行号解释结果。
-      for (const value of [item.filename, item.error ? '未执行成功' : '成功', item.error || item.notice || '已校验并入队']) { const cell = document.createElement('td'); cell.textContent = value; row.append(cell); }
+      for (const value of [item.filename, item.error ? '未成功' : '成功', item.error || item.notice || '已校验并入队']) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.append(cell);
+      }
       row.cells[0].title = `任务 ID：${item.id}`;
       element('control-result-rows').append(row);
     }
@@ -33,46 +37,64 @@ export function installBatchControls({ call, refresh, changed }) {
     element('control-next').disabled = page === maxPage;
     element('control-results-table').scrollTop = 0;
   }
-  // confirmRemoval 只展示固定范围；取消或 Escape 均不调用后端、不停止任何下载。
+
   function confirmRemoval(targets) {
     if (runner.busy || removal || !targets.length) return;
     removal = removalConfirmation(targets);
-    element('remove-summary').textContent = `删除 ${removal.targets.length} 个任务？`;
-    element('remove-consequence').textContent = `其中 ${removal.unfinished} 项尚未完成，删除后将丢失这些任务的断点。已下载完成的最终文件会保留。`;
+    element('remove-summary').textContent = targets.length === 1
+      ? `删除任务“${targets[0].filename}”？`
+      : `删除选中的 ${removal.targets.length} 个任务？`;
+    element('remove-consequence').textContent = removal.unfinished > 0
+      ? `其中 ${removal.unfinished} 项尚未完成，删除后将清理临时分块与断点；已完成的最终文件会保留。`
+      : '仅删除任务记录，已下载完成的最终文件会保留在原目录。';
     const names = removal.targets.slice(0, 10).map(task => task.filename).join('、');
     element('remove-targets').textContent = names + (removal.targets.length > 10 ? ` 等 ${removal.targets.length} 项` : '');
-    confirmation.showModal(); element('remove-cancel').focus();
+    confirmation.showModal();
+    element('remove-cancel').focus();
     changed();
   }
+
   element('remove-cancel').addEventListener('click', () => confirmation.close());
-  confirmation.addEventListener('close', () => { if (!confirmation.open) { removal = null; changed(); element('remove').focus(); } });
+  confirmation.addEventListener('close', () => {
+    if (!confirmation.open) { removal = null; changed(); }
+  });
   element('remove-confirm').addEventListener('click', () => {
     if (!removal || runner.busy) return;
     const targets = removal.targets;
-    removal = null; confirmation.close();
+    removal = null;
+    confirmation.close();
     run('Remove', targets);
   });
 
-  // run 在等待期间禁用再次控制，允许筛选和焦点变化；结束后只更新自己的批次结果区。
   async function run(action, targets) {
     if (runner.busy || !targets.length) return;
     element('control-feedback').hidden = false;
     element('control-results-open').disabled = true;
-    element('control-status').textContent = `正在${actionNames[action]}点击时选中的 ${targets.length} 项…`;
+    element('control-status').textContent = `正在${actionNames[action]} ${targets.length} 个任务…`;
     const waiting = runner.run(action, targets);
-    changed(); refresh();
+    changed();
+    refresh();
     const result = await waiting;
     if (result) {
       const failed = result.items.filter(item => item.error).length;
-      element('control-status').textContent = result.error ? `本次${actionNames[action]} ${result.targets.length} 项：${result.error}` : `本次${actionNames[action]} ${result.targets.length} 项：成功 ${result.items.length - failed}，未执行成功 ${failed}。`;
+      element('control-status').textContent = result.error
+        ? `本次${actionNames[action]} ${result.targets.length} 项：${result.error}`
+        : `本次${actionNames[action]} ${result.targets.length} 项：成功 ${result.items.length - failed}，未成功 ${failed}。`;
       page = 0;
       element('control-results-open').disabled = false;
     }
-    changed(); refresh();
+    changed();
+    refresh();
   }
+
   element('control-results-open').addEventListener('click', () => { renderPage(); dialog.showModal(); element('control-results-summary').focus(); });
   element('control-results-close').addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', () => element('control-results-open').focus());
+  element('control-results-x')?.addEventListener('click', () => dialog.close());
+  element('control-feedback-dismiss')?.addEventListener('click', () => { element('control-feedback').hidden = true; });
+  dialog.addEventListener('close', () => {
+    const openBtn = element('control-results-open');
+    if (openBtn && !openBtn.disabled && !element('control-feedback').hidden) openBtn.focus();
+  });
   element('control-prev').addEventListener('click', () => { page--; renderPage(); });
   element('control-next').addEventListener('click', () => { page++; renderPage(); });
   return { run, confirmRemoval, get busy() { return runner.busy || Boolean(removal); } };
