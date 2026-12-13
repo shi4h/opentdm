@@ -3,7 +3,7 @@ use crate::{
     files::TargetDirectory,
     metadata::{BtAcceptance, BtFile, BtRegistration, BtRow, BtSummary, MetadataClient},
 };
-use opentdm_engine::bt::{Client, Listing, Source, State, Torrent};
+use opentdm_engine::bt::{Client, ListError, Listing, Source, State, Torrent};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -60,6 +60,8 @@ struct Live {
 }
 
 struct Inner {
+    // 只保留最近一次预览，按完整磁力摘要匹配，防止串用同一哈希下不同的 Tracker 凭据。
+    preview: Mutex<Option<MagnetPreview>>,
     meta: MetadataClient,
     client: OnceCell<Client>,
     output: PathBuf,
@@ -70,6 +72,11 @@ struct Inner {
     stopping: std::sync::atomic::AtomicBool,
     live: Mutex<HashMap<String, Live>>,
     peer_pool: Arc<tokio::sync::Semaphore>,
+}
+
+struct MagnetPreview {
+    key: [u8; 32],
+    listing: Arc<Listing>,
 }
 
 /// 会话在第一次需要时才创建，启动应用不监听端口也不连 DHT。
@@ -153,6 +160,7 @@ impl BtService {
         poll: Duration,
     ) -> Self {
         Self(Arc::new(Inner {
+            preview: Mutex::new(None),
             meta,
             client,
             output,
@@ -209,6 +217,7 @@ impl BtService {
             .map_err(|_| Error::PeerCapacity)
     }
 
+    /// 只为实际联网的磁力预留连接。超时可重试，必须与格式错误分开反馈。
     async fn list(&self, source: &BtSource) -> Result<Listing> {
         let _peers = match source {
             BtSource::Magnet(_) => Some(self.reserve_peers(opentdm_engine::bt::MAGNET_PEERS)?),
@@ -218,24 +227,51 @@ impl BtService {
             .await?
             .list(source.engine(), self.0.metadata_wait)
             .await
-            .map_err(|_| Error::Source)
+            .map_err(|error| match error {
+                ListError::MetadataTimeout => Error::MetadataTimeout,
+                ListError::InvalidMagnet => Error::InvalidMagnet,
+                ListError::Source => Error::Source,
+            })
     }
 
     /// 只解析元数据，供选择文件；不创建目录也不登记。
     pub async fn preview(&self, source: &BtSource) -> Result<BtPreview> {
         let listing = self.list(source).await?;
         let (name, files, total) = describe(&listing)?;
+        let info_hash = listing.info_hash;
+        // 预览和确认之间节点可能离线。仅在清单通过路径检查后暂存，避免提交时再次发现。
+        *self.0.preview.lock().map_err(|_| Error::Engine)? = match source {
+            BtSource::Magnet(link) => Some(MagnetPreview {
+                key: Sha256::digest(link.as_bytes()).into(),
+                listing: Arc::new(listing),
+            }),
+            BtSource::Torrent(_) => None,
+        };
         Ok(BtPreview {
-            info_hash: listing.info_hash,
+            info_hash,
             name,
             files,
             total,
         })
     }
 
+    /// 目录校验可能失败，先共享清单供重试，成功后才释放，锁不跨越联网或文件操作。
+    fn cached_preview(&self, source: &BtSource) -> Result<Option<Arc<Listing>>> {
+        let BtSource::Magnet(link) = source else {
+            return Ok(None);
+        };
+        let key: [u8; 32] = Sha256::digest(link.as_bytes()).into();
+        let preview = self.0.preview.lock().map_err(|_| Error::Engine)?;
+        // 完整来源匹配后再共享，不能仅凭相同的信息哈希使用旧 Tracker。
+        Ok(preview.as_ref().filter(|item| item.key == key).map(|item| item.listing.clone()))
+    }
+
     /// 登记并独占创建任务子目录；同一 key 重试返回同一任务，不重复创建。
     pub async fn add(&self, request: BtAdd) -> Result<(BtAcceptance, BtRow)> {
-        let listing = self.list(&request.source).await?;
+        let listing = match self.cached_preview(&request.source)? {
+            Some(preview) => preview,
+            None => Arc::new(self.list(&request.source).await?),
+        };
         let (name, mut files, _) = describe(&listing)?;
         let selected: Vec<usize> = match request.selected {
             None => (0..files.len()).collect(),
@@ -344,6 +380,10 @@ impl BtService {
                     .await?;
                 return Err(error);
             }
+        }
+        // 登记期间可能已产生另一份预览，只释放本次使用的对象，清理失败不改变已接收的结果。
+        if let Ok(mut preview) = self.0.preview.lock() {
+            preview.take_if(|item| Arc::ptr_eq(&item.listing, &listing));
         }
         Ok((acceptance, row))
     }

@@ -3,7 +3,7 @@ import { bytes } from './format.js';
 import { setText, setProperty, setAttribute } from './dom-text.js';
 import { createBatchDraft } from './batch-model.js';
 import { createSubmissionGate } from './submission-gate.js';
-import { summarizePreviewSelection } from './bt-model.js';
+import { publicTrackerMagnet, summarizePreviewSelection } from './bt-model.js';
 import { detectInputSource } from './unified-model.js';
 import { readLastDirectory, saveLastDirectory } from './theme.js';
 
@@ -112,8 +112,10 @@ export function installAddForm({
 
     fields.source.addEventListener('input', () => {
       if (locked()) return;
+      // 公共发现的授权只适用于当前输入，不能随粘贴或更换来源继承。
+      element('bt-public-trackers').checked = false;
       submission = '';
-      if (btSourceKind === 'magnet' && fields.source.value.trim() !== btPreviewedMagnet) {
+      if (btSourceKind === 'magnet') {
         btPreviewData = null;
         btSourceKind = '';
         btPreviewedMagnet = '';
@@ -144,6 +146,7 @@ export function installAddForm({
 
     dialog.addEventListener('close', () => {
       if (dialog.open) return;
+      element('bt-public-trackers').checked = false;
       element('add')?.focus();
       if (gate.state().busy) feedback('新增仍在处理；关闭窗口不会取消本次提交。', false);
     });
@@ -248,13 +251,16 @@ export function installAddForm({
     }
   }
 
+  /** 保留输入框原文，用户勾选时才为预览和后续确认使用同一条扩展链接。 */
   async function previewCurrentMagnet() {
     if (locked()) return;
-    const magnet = fields.source.value.trim();
+    const original = fields.source.value.trim();
+    const magnet = element('bt-public-trackers').checked ? publicTrackerMagnet(original) : original;
     if (!magnet.toLowerCase().startsWith('magnet:?')) {
       showError('source', '请输入以 magnet:? 开头的有效磁力链接。');
       return;
     }
+    // 请求期间锁定输入，避免用户看到的清单与提交时的来源不一致。
     clearErrors();
     btPreviewBusy = true;
     renderControls();
@@ -362,8 +368,12 @@ export function installAddForm({
       chip.classList.toggle('active', fields.connections.value.trim() === chip.dataset.connPreset);
     }
 
-    // 磁力快捷解析按钮
+    // 无 Tracker 时只提供显式选择，不修改种子文件或自带 Tracker 的磁力。
     const showMagnetParse = mode === 'magnet' && !btPreviewData;
+    const canExpand = showMagnetParse && Boolean(publicTrackerMagnet(detected.magnet));
+    setProperty(element('bt-public-option'), 'hidden', !canExpand);
+    setProperty(element('bt-public-trackers'), 'disabled', isLocked || !canExpand);
+    if (!canExpand) element('bt-public-trackers').checked = false;
     setProperty(element('bt-preview-magnet'), 'hidden', !showMagnetParse);
     setProperty(element('bt-preview-magnet'), 'disabled', isLocked);
 
@@ -382,7 +392,7 @@ export function installAddForm({
         : mode === 'magnet' && btPreviewData
           ? '已解析磁力元数据；勾选需要的文件后即可开始下载，修改链接将重新解析。'
           : mode === 'magnet' && !btPreviewData
-            ? '已识别为磁力链接，点击“解析磁力链接”获取文件清单并选择要下载的文件。'
+            ? canExpand ? '链接未附带 Tracker，默认通过 DHT 查找节点。' : '解析磁力链接后即可选择要下载的文件。'
           : mode === 'mixed-magnet'
             ? '磁力链接需要单独解析文件清单，请不要与普通链接混在同一批中。'
             : '支持 HTTP / HTTPS / FTP / HLS / Magnet；多行普通链接自动批量创建。',
@@ -434,7 +444,7 @@ export function installAddForm({
     setText(element('submit-add'), submitText);
 
     const statusText = btPreviewBusy
-      ? '正在解析种子或获取磁力元数据（磁力链接最长等待 60 秒）…'
+      ? mode === 'magnet' ? '正在查找节点并获取文件清单，最多等待 60 秒…' : '正在读取种子文件…'
       : btSubmitBusy
         ? '正在校验目录并创建 BT 任务…'
         : btUncertainKey

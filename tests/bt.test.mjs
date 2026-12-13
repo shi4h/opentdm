@@ -3,6 +3,22 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createDesktopBridge, btCommands } from '../frontend/bridge/desktop.js';
 import * as contracts from '../frontend/bridge/contracts.js';
+import { publicTrackerMagnet } from '../frontend/bt-model.js';
+
+// 只为无 Tracker 的磁力提供候选，避免向公共服务泄露私有站点参数。
+test('公共发现保留原始参数并排除已有 Tracker 和超长输入', () => {
+  const link = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=%E5%B0%8F.mp4';
+  const enhanced = publicTrackerMagnet(link);
+  assert.ok(enhanced.startsWith(link + '&tr='));
+  const urls = new URL(enhanced).searchParams.getAll('tr');
+  assert.ok(urls.some(url => url.startsWith('https://')));
+  assert.ok(urls.some(url => url.startsWith('udp://')));
+  // 已有 Tracker 可能含私密凭据，编码后的参数名也要识别。
+  assert.equal(publicTrackerMagnet(enhanced), '');
+  assert.equal(publicTrackerMagnet(link + '&%74r=https%3A%2F%2Fexample.org'), '');
+  assert.equal(publicTrackerMagnet(link + 'a'.repeat(8100)), '');
+  assert.equal(publicTrackerMagnet('https://example.org'), '');
+});
 import {
   btStateLabel,
   btPercent,

@@ -41,7 +41,10 @@ fn hex(bytes: &[u8]) -> String {
 /// 固定文案，不回显种子名、路径或引擎内部错误。
 pub fn message(error: &Error) -> &'static str {
     match error {
-        Error::Source => "无法解析种子或磁力链接，或等待元数据超时。",
+        // 区分本地输入无效和公网查找超时，避免用户反复修改已经识别的链接。
+        Error::Source => "无法读取种子信息，请检查种子文件或重新选择文件。",
+        Error::InvalidMagnet => "磁力链接缺少有效的 BT v1 哈希，请检查链接或选择 .torrent 文件。",
+        Error::MetadataTimeout => "已识别磁力链接，但 60 秒内未从节点获取到文件清单。请稍后重试或选择 .torrent 文件。",
         Error::UnsafeName => "种子中含不安全的文件名，已拒绝。",
         Error::Directory => "下载目录不可用，或同名内容已存在。",
         Error::PeerCapacity => "BT 连接名额已满，请暂停其他任务或停止做种后重试。",

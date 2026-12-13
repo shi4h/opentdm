@@ -463,7 +463,38 @@ async fn downloads_seeding_and_magnet_resolution_contend_for_one_budget() {
         .unwrap();
 }
 
-// An HTTP tracker returns a compact loopback seeder address for magnet metadata and announces.
+/// 预览已校验过文件清单。即使确认时网络名额已满，也不能为同一磁力再次找节点。
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_add_reuses_only_the_exact_preview() {
+    let f = fixture().await;
+    let (url, mut hits) = tracker(f._seeder.address()).await;
+    // 用临时做种端完成真实磁力交换，避免把公开资源可用性当作验收条件。
+    let expected = f.service.preview(&BtSource::Torrent(f.torrent.clone())).await.unwrap().info_hash;
+    let hash: String = expected.iter().map(|b| format!("{b:02x}")).collect();
+    let link = format!("magnet:?xt=urn:btih:{hash}&tr={url}");
+    let source = BtSource::Magnet(link.clone());
+    assert_eq!(f.service.preview(&source).await.unwrap().files.len(), 2);
+    assert!(hits.try_recv().is_ok());
+
+    // 用尽连接额度模拟失联，改变 Tracker 后不能沿用旧凭据或清单。
+    let _busy = f.service.reserve_peers(256).unwrap();
+    let changed = BtSource::Magnet(format!("{link}-changed"));
+    assert_eq!(f.service.preview(&changed).await.err(), Some(Error::PeerCapacity));
+    // 选错保存目录后允许修正重试，不能在文件尚未登记时消耗掉预览。
+    let wrong_path = BtAdd {
+        source: source.clone(),
+        directory: f.downloads.join("missing"),
+        ..request(&f, "wrong-directory", None)
+    };
+    assert_eq!(f.service.add(wrong_path).await.err(), Some(Error::Directory));
+    let added = f.service.add(BtAdd {
+        source,
+        ..request(&f, "confirmed-preview", Some(vec![0]))
+    }).await.unwrap();
+    assert_eq!(added.1.info_hash, expected);
+}
+
+/// 回环 Tracker 只返回本机做种端，命中通知用于核对实际发现请求。
 async fn tracker(peer: std::net::SocketAddr) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -21,8 +21,18 @@ pub const TORRENT_PEERS: u32 = 32;
 pub const MAGNET_PEERS: u32 = 128;
 pub const UPLOAD_BYTES_PER_SECOND: u32 = 1024 * 1024;
 
+/// 无 Tracker 的磁力完全依赖 DHT。保留库的引导地址，补充入口以降低冷启动时的失联概率。
 fn session_options() -> SessionOptions {
+    let hosts = librqbit::dht::DHT_BOOTSTRAP.iter().copied()
+        .chain(["router.bittorrent.com:6881", "router.utorrent.com:6881"])
+        .map(str::to_owned)
+        .collect();
     SessionOptions {
+        // 仅引导入网，不把公共 Tracker 注入已有任务或私有种子。
+        dht: Some(librqbit::DhtSessionConfig {
+            bootstrap_addrs: Some(hosts),
+            ..Default::default()
+        }),
         ratelimits: librqbit::limits::LimitsConfig {
             upload_bps: std::num::NonZeroU32::new(UPLOAD_BYTES_PER_SECOND),
             ..Default::default()
@@ -31,6 +41,14 @@ fn session_options() -> SessionOptions {
         listen: Some(ListenerOptions { mode: librqbit::ListenerMode::TcpAndUtp, ..Default::default() }),
         ..SessionOptions::default()
     }
+}
+
+/// 预览只传递可安全展示的错误类别，防止底层异常带出完整磁力与 Tracker 密钥。
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListError {
+    InvalidMagnet,
+    Source,
+    MetadataTimeout,
 }
 
 /// BT 任务的粗粒度状态，不暴露底层库类型。
@@ -93,12 +111,22 @@ impl Client {
         Self(session)
     }
 
+    /// 创建下载会话。另一实例占用上次的 DHT 端口时，改用临时端口且不覆盖它的缓存。
     pub async fn new(default_output: &Path) -> Result<Self, String> {
-        let options = session_options();
-        Session::new_with_opts(default_output.to_owned(), options)
-            .await
-            .map(Self)
-            .map_err(|error| format!("{error:#}"))
+        let first = Session::new_with_opts(default_output.to_owned(), session_options()).await;
+        let session = match first {
+            Err(error) if matches!(error.downcast_ref::<librqbit::dht::Error>(),
+                Some(librqbit::dht::Error::Bind(_))) => {
+                // 只对绑定失败重试一次，其他初始化错误原样交给应用层。
+                let mut options = session_options();
+                if let Some(dht) = &mut options.dht {
+                    dht.persistence = None;
+                }
+                Session::new_with_opts(default_output.to_owned(), options).await
+            }
+            result => result,
+        };
+        session.map(Self).map_err(|error| format!("{error:#}"))
     }
 
     /// `source` 为磁力链接，或 .torrent 文件字节；`folder` 是本任务独占的输出目录。
@@ -182,23 +210,34 @@ impl Client {
             .map_err(|error| format!("{error:#}"))
     }
 
-    /// 只解析元数据不下载；磁力需要先从对端取元数据，超过 `wait` 视为失败而不无限等待。
-    pub async fn list(&self, source: Source, wait: std::time::Duration) -> Result<Listing, String> {
+    /// 只请求文件清单。先核对引擎支持的 v1 哈希，避免把对端超时误报为链接格式错误。
+    pub async fn list(&self, source: Source, wait: std::time::Duration) -> Result<Listing, ListError> {
+        let magnet = matches!(source, Source::Magnet(_));
         let add = match source {
-            Source::Magnet(link) => AddTorrent::Url(link.into()),
+            Source::Magnet(mut link) => {
+                // 桌面端允许协议名大小写混排，库只识别小写前缀，参数原文必须保留。
+                if let Some(prefix) = link.get_mut(..7) {
+                    prefix.make_ascii_lowercase();
+                }
+                librqbit_core::magnet::Magnet::parse(&link)
+                    .ok().and_then(|m| m.as_id20()).ok_or(ListError::InvalidMagnet)?;
+                AddTorrent::Url(link.into())
+            }
             Source::File(bytes) => AddTorrent::TorrentFileBytes(bytes.into()),
         };
+        // 保持只读预览，只有用户确认文件选择后才能创建任务。
         let options = AddTorrentOptions {
             list_only: true,
             ..AddTorrentOptions::default()
         };
         let response = tokio::time::timeout(wait, self.0.add_torrent(add, Some(options)))
             .await
-            .map_err(|_| "timed out waiting for torrent metadata".to_string())?
-            .map_err(|error| format!("{error:#}"))?;
+            .map_err(|_| if magnet { ListError::MetadataTimeout } else { ListError::Source })?
+            .map_err(|_| ListError::Source)?;
         let AddTorrentResponse::ListOnly(listed) = response else {
-            return Err("unexpected non-list response".into());
+            return Err(ListError::Source);
         };
+        // 清单的路径安全与大小汇总由应用层统一校验。
         let files = listed
             .info
             .iter_file_details()

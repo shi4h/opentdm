@@ -1,4 +1,26 @@
 // BT 任务状态与预览选择的纯逻辑模块，供页面与 Node 单元测试共用。
+// 小范围同时覆盖 UDP 和 HTTPS，避免 UDP 受限时只能依赖 DHT。
+const extraTrackers = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'https://tracker.aburaya.live/announce',
+  'https://tracker.nekomi.cn/announce',
+];
+
+/** 构造用户可选的公共发现链接。已有 Tracker、超过桌面限制或格式不符时返回空串。 */
+export function publicTrackerMagnet(link) {
+  if (!/^magnet:\?/i.test(link) || link.length > 8192) return '';
+  const url = new URL(link);
+  // 不把带私有 Tracker 的任务扩散到其他站点，也不重编码原始参数。
+  if (![...url.searchParams.getAll('xt')].some(value => value.startsWith('urn:btih:'))) return '';
+  if ([...url.searchParams.keys()].some(key => key.toLowerCase() === 'tr')) return '';
+  const suffix = extraTrackers.map(value => '&tr=' + encodeURIComponent(value)).join('');
+  // 片段不属于查询参数，追加位置必须在 # 前面。
+  const candidate = link.replace(/(?=#|$)/, suffix);
+  return new TextEncoder().encode(candidate).length <= 8192 ? candidate : '';
+}
+
 export const btStateNames = Object.freeze({
   paused: '已暂停',
   downloading: '下载中',

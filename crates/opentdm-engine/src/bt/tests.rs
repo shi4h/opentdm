@@ -2,6 +2,41 @@ use super::*;
 use librqbit::{spawn_utils::BlockingSpawner, create_torrent, CreateTorrentOptions};
 use std::{net::Ipv4Addr, time::Duration};
 
+/// 无 Tracker 的磁力没有备用入口，默认两台引导机都失联时仍应有其它选择。
+#[test]
+fn magnet_has_redundant_bootstrap_hosts() {
+    let config = session_options().dht.unwrap();
+    let hosts = config.bootstrap_addrs.unwrap_or_default();
+    assert!(hosts.contains(&"dht.transmissionbt.com:6881".to_owned()));
+    assert!(hosts.contains(&"dht.libtorrent.org:25401".to_owned()));
+    assert!(hosts.iter().collect::<std::collections::HashSet<_>>().len() >= 4);
+}
+
+/// 隔离所有公网入口，复现无 Tracker、无可用节点时的等待，防止超时重新混入格式错误。
+#[tokio::test]
+async fn trackerless_magnet_timeout_is_distinct_from_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = SessionOptions {
+        dht: Some(librqbit::DhtSessionConfig {
+            bootstrap_addrs: Some(Vec::new()),
+            persistence: None,
+            port: None,
+        }),
+        ..local_options()
+    };
+    // 使用真实的只读预览入口，超时预算缩短以便稳定回归。
+    let client = Client(Session::new_with_opts(dir.path().into(), options).await.unwrap());
+    let wait = Duration::from_millis(80);
+    let bad = Source::Magnet("magnet:?xt=urn:btih:broken".into());
+    assert_eq!(client.list(bad, wait).await.unwrap_err(), ListError::InvalidMagnet);
+
+    // 大小写混合协议和中文显示名都不应影响哈希识别。
+    let valid = Source::Magnet(
+        "Magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=%E5%B0%8F.mp4".into(),
+    );
+    assert_eq!(client.list(valid, wait).await.unwrap_err(), ListError::MetadataTimeout);
+}
+
 /// 复现验收时只校验了首片的快照，暂停标记不改变校验字节的含义。
 #[test]
 fn initial_check_does_not_report_saved_bytes() {
