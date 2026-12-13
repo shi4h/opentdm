@@ -1,8 +1,46 @@
 # V2-28 候选版本验收记录
 
-原 Linux 候选提交为 `51e4771d8f7d4f54ea51e7ebe113d9618f616171`。2026-12-10 已在 Linux x86_64 完成短测、打包和解包后的窗口验证。Windows x64 实机验证发现下述问题，修复后候选更新为 `9877c40b95fa7c43e1afa7ac8940fae79d915aca`。
+2026-12-13，V2-28 按 Windows x64 和 Linux x86_64 共同验收的 `9877c40b95fa7c43e1afa7ac8940fae79d915aca` 关闭。两平台均通过短测、打包及解包窗口检查。Windows 结果来自 `8b65def` 归档的实机报告。
 
-## Linux
+后续提交 `6f3817b2c2f86fd3d74ee6951018b912e306b1d6` 合并下载与 BT 入口，并调整空闲退出行为。该版已在 Linux x86_64 复验，Windows ZIP 对应 `9877c40` 的旧界面。[新版主窗口](28-linux/6f3817b/main.png) · [新版 Linux 包](../../../dist/rust-v2/6f3817b/opentdm-v2-2.0.0-dev-linux-x86_64.tar.gz)
+
+## Linux x86_64 复验（2026-12-13）
+
+在独立工作树检出各提交，使用 KDE Wayland、嵌套 Xwayland、WebKitGTK 2.54.4、rustc 1.100.1、Node 24.23.0。`TMPDIR`、下载目录与各自的 `OPENTDM_V2_DATA_DIR` 位于本机 btrfs 临时目录。`OPENTDM_HLS_FIXTURE` 指向 FFmpeg 生成的三段 H.264/AAC 和拼接 TS，每轮使用独立输出目录。
+
+| 命令 | `6f3817b` 新版界面 | `9877c40` 双平台候选 |
+| --- | --- | --- |
+| `cargo test --workspace --locked --offline -- --test-threads=1` | 应用 123、桌面 3、引擎 55，共 181 项通过 | 应用 123、桌面 2、引擎 55，共 180 项通过 |
+| `node --test tests/*.test.mjs` | 50 项通过 | 47 项通过 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 通过 | 通过 |
+| `CARGO_NET_OFFLINE=true bash scripts/package-linux.sh` | 解包启动通过 | 解包启动通过 |
+
+两轮 Rust 测试均按原设置忽略 3 个进程辅助入口及 1 个吞吐基准。交付目录下的 `opentdm-v2-2.0.0-dev-linux-x86_64.tar.gz` 均通过 `sha256sum -c`。
+
+- `6f3817b` SHA-256 `1b66c2963a31654313f98f4d7d40a9813872fb7b61e7fcf4fc515722f1995f3d`。[摘要文件](../../../dist/rust-v2/6f3817b/opentdm-v2-2.0.0-dev-linux-x86_64.tar.gz.sha256)
+- `9877c40` SHA-256 `3508d8740d2d7b79ac10247e6314dac93bdbcdbd4cc8360f7cebd60c9e1ebcf1`。[候选包](../../../dist/rust-v2/9877c40/opentdm-v2-2.0.0-dev-linux-x86_64.tar.gz) · [摘要文件](../../../dist/rust-v2/9877c40/opentdm-v2-2.0.0-dev-linux-x86_64.tar.gz.sha256)
+
+### 解包窗口与数据库
+
+两版均从各自 SQL 创建的 schema 4 启动。升级备份为 4，工作库为 5，SQLite `integrity_check` 均返回 `ok`。通过 AT-SPI 操作真实窗口，从磁力链接解析本地三文件种子。新版使用“新建下载”和统一任务列表。KDE 文件选择器位于主桌面，本轮 Linux 窗口验证覆盖磁力入口。
+
+为稳定命中初始校验，在首次启动的解包进程中用 `LD_PRELOAD` 将测试文件 `sub/check28.bin` 的首次 `pread` 延迟 3 秒。两次操作分别在新建和继续时触发延迟。时间以各次读取开始为零点，根据读取日志、窗口事件和宿主退出时间计算。
+
+| 提交 | 点击暂停 | 窗口显示继续，数据库为 `paused` | 再次校验中确认保存退出 | 宿主退出 |
+| --- | --- | --- | --- | --- |
+| `6f3817b` | 0.221 秒 | 3.016 秒 | 1.053 秒 | 3.046 秒，退出码 0 |
+| `9877c40` | 0.158 秒 | 3.094 秒 | 1.051 秒 | 3.034 秒，退出码 0 |
+
+暂停后将 Tracker 从回环端口 19181 换到 19182。移除延迟后重启，任务保持暂停，Tracker 只显示协议、主机和新端口。继续时只有新地址收到 announce。`cmp` 核对下载的 65,536 字节与源一致。文件回执列出嵌套路径、空文件及跳过项。开启再停止做种后，库内 `seed` 从 0 到 1 再到 0。确认删除并退出后，任务数为 0，删除回执可按原任务 ID 查到。新版空闲时直接退出，退出码 0。
+
+- `6f3817b` [统一列表暂停](28-linux/6f3817b/paused.png) · [Tracker](28-linux/6f3817b/tracker.png) · [文件回执](28-linux/6f3817b/receipt.png) · [停止做种](28-linux/6f3817b/stopped.png) · [删除结果](28-linux/6f3817b/deleted.png)
+- `9877c40` [暂停](28-linux/9877c40/paused.png) · [Tracker](28-linux/9877c40/tracker.png) · [退出确认](28-linux/9877c40/exit.png) · [文件回执](28-linux/9877c40/receipt.png) · [删除结果](28-linux/9877c40/deleted.png)
+
+**已知进度偏差**。两版初始校验期间暂停后均显示 16 KiB / 64 KiB（25%），库内 `saved_bytes` 为 16384。此时对端仅提供了元数据，重启后才收到全部四个分片请求。librqbit 9.1.0 在 `Initializing` 时把 `checked_bytes` 放入 `progress_bytes`，`Torrent::progress()` 将该字段直接映射为 `saved`。这次暂停时记录的是校验量，分片恢复另由 Rust 重启续传测试覆盖。
+
+## Linux 初验（2026-12-10）
+
+原候选提交为 `51e4771d8f7d4f54ea51e7ebe113d9618f616171`。Windows x64 实机验证发现下述问题后，候选更新为 `9877c40`。
 
 环境为 KDE、WebKitGTK 4.1、btrfs 临时目录、rustc 1.100.1、Node 24.23.0。所有测试使用独立数据根。本机 FFmpeg 生成的小型 H.264/AAC 分段通过 `OPENTDM_HLS_FIXTURE` 传入。
 
@@ -39,8 +77,6 @@ ZIP SHA-256 为 `f150b432571c665a5829aa54047b86cde51c20307979026484ea8f80e439f14
 - 文件回执显示已完成文件、0 字节文件及跳过项。完成后开启并停止做种，再确认删除。重新读取磁盘，BT 任务为 0 条，删除回执为 1 条，宿主正常退出。[文件回执](28-windows/receipt.png) · [删除结果](28-windows/deleted.png)
 - Rust 短测覆盖替换 NTFS 文件后拒绝写入及删除、重试清理、FTP 合成凭据保存和删除、HLS 转封装发布及拒绝覆盖，以及 BT 暂停恢复和 TCP、uTP-only 回环传输。
 
-## Linux 接续
-
-在 Linux x86_64 检出 `9877c40`，按上表 Linux 验收命令重跑短测、Clippy 和打包，在解包窗口复核初始校验期间的暂停、恢复和保存退出，补入新包摘要后关闭 V2-28。本机没有配置可执行该桌面验收的 Linux 环境。
+## 其他验证边界
 
 FTPS 显式和隐式握手仍缺本地 TLS 服务端实测。公网 Tracker、DHT 发现与跨 NAT 互操作沿用原票的验证边界。
