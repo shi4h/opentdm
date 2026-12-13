@@ -2,6 +2,25 @@ use super::*;
 use librqbit::{spawn_utils::BlockingSpawner, create_torrent, CreateTorrentOptions};
 use std::{net::Ipv4Addr, time::Duration};
 
+/// 复现验收时只校验了首片的快照，暂停标记不改变校验字节的含义。
+#[test]
+fn initial_check_does_not_report_saved_bytes() {
+    for paused in [false, true] {
+        let progress = Progress::from_stats(librqbit::TorrentStats {
+            state: TorrentStatsState::Initializing { paused },
+            progress_bytes: 16_384,
+            total_bytes: 65_536,
+            uploaded_bytes: 0,
+            finished: false,
+            file_progress: vec![],
+            error: None,
+            live: None,
+        });
+        // 无论定时采样还是暂停时采样，都不能将校验量当成可保存的分片量。
+        assert_eq!(progress.saved, None, "paused={paused}");
+    }
+}
+
 fn local_options() -> SessionOptions {
     SessionOptions {
         dht: None,
@@ -86,7 +105,8 @@ async fn single_file(utp: bool) {
     .expect("download never finished");
     let progress = torrent.progress();
     assert_eq!(progress.total, data.len() as u64);
-    assert_eq!(progress.saved, data.len() as u64);
+    // 传输完成后应提供实际分片字节数，不能继续沿用初始化时的未知值。
+    assert_eq!(progress.saved, Some(data.len() as u64));
     assert_eq!(std::fs::read(out_dir.join("payload.bin")).unwrap(), data);
 }
 

@@ -46,7 +46,8 @@ pub enum State {
 pub struct Progress {
     pub state: State,
     pub finished: bool,
-    pub saved: u64,
+    /// 有分片统计时才提供已保存字节数，缺少统计时调用方应保留原值。
+    pub saved: Option<u64>,
     pub total: u64,
     pub uploaded: u64,
 }
@@ -56,17 +57,27 @@ pub struct Progress {
 pub struct Torrent(Arc<ManagedTorrent>);
 
 impl Torrent {
+    /// 一次读取同一时刻的状态与字节数，避免跨越初始校验和下载的切换点。
     pub fn progress(&self) -> Progress {
-        let stats = self.0.stats();
+        Progress::from_stats(self.0.stats())
+    }
+}
+
+impl Progress {
+    /// 将引擎快照转换成业务进度，供定时保存和暂停时共用。
+    fn from_stats(stats: librqbit::TorrentStats) -> Self {
+        // librqbit 初始化时即使已请求暂停，progress_bytes 仍是扫描量，写入会虚增或冲掉续传进度。
+        let (state, saved) = match stats.state {
+            TorrentStatsState::Initializing { .. } => (State::Initializing, None),
+            // 只有分片统计可用时，零值才表示校验后确实没有有效分片。
+            TorrentStatsState::Live => (State::Live, Some(stats.progress_bytes)),
+            TorrentStatsState::Paused => (State::Paused, Some(stats.progress_bytes)),
+            TorrentStatsState::Error => (State::Failed, None),
+        };
         Progress {
-            state: match stats.state {
-                TorrentStatsState::Initializing { .. } => State::Initializing,
-                TorrentStatsState::Live => State::Live,
-                TorrentStatsState::Paused => State::Paused,
-                TorrentStatsState::Error => State::Failed,
-            },
+            state,
             finished: stats.finished,
-            saved: stats.progress_bytes,
+            saved,
             total: stats.total_bytes,
             uploaded: stats.uploaded_bytes,
         }

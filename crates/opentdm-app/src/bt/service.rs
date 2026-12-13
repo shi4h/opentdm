@@ -533,29 +533,23 @@ impl BtService {
             .is_some_and(|live| live.monitor.is_some())
     }
 
+    /// 按任务代次轮询同一引擎句柄，直到终态落库或暂停操作取消监控。
     fn spawn_monitor(&self, id: String, generation: i64, torrent: Torrent) -> JoinHandle<()> {
         let weak = Arc::downgrade(&self.0);
         let poll = self.0.poll;
         tokio::spawn(async move {
             loop {
+                // 空闲等待不占用操作锁，也不延长服务生命周期。
                 tokio::time::sleep(poll).await;
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
                 let service = BtService(inner);
+                // 与暂停、删除串行采样，避免旧快照覆盖新状态。
                 let _guard = service.0.operations.lock().await;
                 let progress = torrent.progress();
-                let saved =
-                    match service
-                        .0
-                        .meta
-                        .bt_save_progress(id.clone(), generation, progress.saved)
-                    {
-                        Ok(pending) => pending.resolve().await,
-                        Err(error) => Err(error),
-                    };
-                if saved.is_err() || service.persist(&id, generation, &progress).await.is_err() {
-                    // Retain responsibility for a transiently failed monitor transaction.
+                if service.persist(&id, generation, &progress).await.is_err() {
+                    // 暂时写入失败时保留监控，下轮重新采样并提交。
                     continue;
                 }
                 if progress.finished || progress.state == State::Failed {
@@ -565,16 +559,35 @@ impl BtService {
         })
     }
 
+    /// 定时采样和暂停共用同一写入规则，沿用代次检查以拒绝迟到的有效分片统计。
+    pub(super) async fn save_progress(
+        &self,
+        id: &str,
+        generation: i64,
+        saved: Option<u64>,
+    ) -> Result<()> {
+        // 初始校验中暂停时没有分片统计，跳过写入可保留续传进度，不能用零覆盖。
+        if let Some(bytes) = saved {
+            let pending = self.0.meta.bt_save_progress(id.into(), generation, bytes)?;
+            pending.resolve().await?;
+        }
+        Ok(())
+    }
+
+    /// 先保存本轮可用的分片量，再处理失败或完成，确保终态不会早于进度提交。
     async fn persist(
         &self,
         id: &str,
         generation: i64,
         progress: &opentdm_engine::bt::Progress,
     ) -> Result<()> {
+        self.save_progress(id, generation, progress.saved).await?;
+        // 引擎失败时即使没有新统计，也需要释放会话并记录失败。
         if progress.state == State::Failed {
             self.detach(id).await?;
             return self.fail(id, generation, "engine-failed").await;
         }
+        // 下载未结束时由监控继续轮询，不改变任务状态。
         if !progress.finished {
             return Ok(());
         }
@@ -582,6 +595,7 @@ impl BtService {
         if !row.seed {
             self.detach(id).await?;
         }
+        // 仅在会话按做种设置处理完毕后提交完成状态。
         self.0
             .meta
             .bt_transition(id.to_owned(), generation, "completed", None)?
@@ -620,9 +634,11 @@ impl BtService {
             monitor.abort();
         }
     }
+    /// 持有操作锁时暂停指定任务，返回落库后的任务行；保存退出也复用此流程。
     async fn pause_locked(&self, id: &str) -> Result<BtRow> {
         let row = self.row(id).await?;
         self.cancel_monitor(id);
+        // 只复制句柄，避免等待引擎暂停时占用会话表的锁。
         let torrent = self
             .0
             .live
@@ -631,18 +647,17 @@ impl BtService {
             .get(id)
             .map(|l| l.torrent.clone());
         if let Some(t) = torrent {
+            // 暂停回执可能早于校验结束，不能为获取分片统计而阻塞退出。
             self.client()
                 .await?
                 .pause(&t)
                 .await
                 .map_err(|_| Error::Engine)?;
             if row.state == "downloading" {
-                self.0
-                    .meta
-                    .bt_save_progress(id.into(), row.generation, t.progress().saved)?
-                    .resolve()
+                self.save_progress(id, row.generation, t.progress().saved)
                     .await?;
             }
+            // 移出会话并同步文件后才能让调用方看到已暂停状态。
             self.detach(id).await?;
         }
         if row.state == "downloading" {

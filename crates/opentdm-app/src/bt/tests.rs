@@ -217,6 +217,32 @@ async fn delete_of_untouched_task_removes_its_empty_folder() {
     assert!(!fixture.downloads.join("album").exists());
 }
 
+/// 用隔离任务库验证校验期的未知量不会覆盖新任务或续传任务，校验后的真实零值仍可纠偏。
+#[tokio::test(flavor = "multi_thread")]
+async fn initial_check_preserves_saved_bytes_until_piece_stats_arrive() {
+    let fixture = fixture().await;
+    let service = &fixture.service;
+    let (_, row) = service
+        .add(request(&fixture, "key-check", None))
+        .await
+        .unwrap();
+
+    // 按采样顺序模拟初次校验、传输两片、重新校验及校验后无有效分片。
+    for (sample, expected) in [
+        (None, 0),
+        (Some(32_768), 32_768),
+        (None, 32_768),
+        (Some(0), 0),
+    ] {
+        // 每次都从库里回读，防止后续真实进度掩盖中间的错误写入。
+        service
+            .save_progress(&row.id, row.generation, sample)
+            .await
+            .unwrap();
+        assert_eq!(service.row(&row.id).await.unwrap().saved, expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pause_resume_and_stop_manage_live_session_state() {
     let fixture = fixture().await;
