@@ -121,6 +121,12 @@ impl RangedPlan for HlsPlan {
             reserved: Default::default(),
         });
     }
+    fn playback(&self, urgent: bool) {
+        self.engine.limiter().playback(urgent);
+    }
+    fn write_pressure(&self) {
+        self.engine.limiter().pressure();
+    }
     fn connections(&self) -> u8 {
         self.connections
     }

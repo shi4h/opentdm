@@ -183,6 +183,7 @@ async fn aes_segments_decrypt_and_a_cut_connection_is_retried() {
     let done = run(&client, format!("{base}/index.m3u8"), &directory, "aes").await;
     assert_eq!(done.state, "completed", "{:?}", done.error);
     assert_eq!(fs::read(directory.join(&done.filename)).unwrap(), whole);
+    media::verify(&_store, &done, &whole).await;
     assert!(faults.cut_once.lock().unwrap().is_empty());
     let hits = faults.hits.lock().unwrap().get("/seg3.ts").copied().unwrap_or(0);
     assert!(hits >= 3, "被切断的分段只请求了 {hits} 次");
@@ -214,6 +215,7 @@ async fn real_transport_stream_is_converted_after_completion() {
     let done = run(&client, format!("{base}/index.m3u8"), &directory, "video").await;
     assert_eq!(done.state, "completed", "{:?}", done.error);
     assert_eq!(fs::read(directory.join(&done.filename)).unwrap(), whole);
+    media::verify(&_store, &done, &whole).await;
     let converted = wait_task(&client, &done.id, |t| t.conversion.is_some()).await;
     assert_eq!(converted.conversion, Some(Conversion::Converted));
     let stem = done.filename.rsplit_once('.').map_or(done.filename.as_str(), |(stem, _)| stem);

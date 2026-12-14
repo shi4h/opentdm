@@ -1,4 +1,5 @@
 //! BT 引擎窄封装：会话、添加种子或磁力、进度与暂停。存储与续传交给 librqbit，不进入单工作文件账本。
+pub mod media;
 mod storage;
 pub mod trackers;
 use librqbit::{
@@ -23,7 +24,9 @@ pub const UPLOAD_BYTES_PER_SECOND: u32 = 1024 * 1024;
 
 /// 无 Tracker 的磁力完全依赖 DHT。保留库的引导地址，补充入口以降低冷启动时的失联概率。
 fn session_options() -> SessionOptions {
-    let hosts = librqbit::dht::DHT_BOOTSTRAP.iter().copied()
+    let hosts = librqbit::dht::DHT_BOOTSTRAP
+        .iter()
+        .copied()
         .chain(["router.bittorrent.com:6881", "router.utorrent.com:6881"])
         .map(str::to_owned)
         .collect();
@@ -38,7 +41,10 @@ fn session_options() -> SessionOptions {
             ..Default::default()
         },
         disable_local_service_discovery: true,
-        listen: Some(ListenerOptions { mode: librqbit::ListenerMode::TcpAndUtp, ..Default::default() }),
+        listen: Some(ListenerOptions {
+            mode: librqbit::ListenerMode::TcpAndUtp,
+            ..Default::default()
+        }),
         ..SessionOptions::default()
     }
 }
@@ -106,6 +112,18 @@ impl Progress {
 pub struct Client(Arc<Session>);
 
 impl Client {
+    pub fn set_rates(&self, download: u32, upload: u32) {
+        use std::num::NonZeroU32;
+        let limits = &self.0.ratelimits;
+        let download = NonZeroU32::new(download);
+        let upload = NonZeroU32::new(upload);
+        if limits.get_download_bps() != download {
+            limits.set_download_bps(download);
+        }
+        if limits.get_upload_bps() != upload {
+            limits.set_upload_bps(upload);
+        }
+    }
     #[cfg(any(test, feature = "loopback-test"))]
     pub(crate) fn from_session(session: Arc<Session>) -> Self {
         Self(session)
@@ -115,8 +133,12 @@ impl Client {
     pub async fn new(default_output: &Path) -> Result<Self, String> {
         let first = Session::new_with_opts(default_output.to_owned(), session_options()).await;
         let session = match first {
-            Err(error) if matches!(error.downcast_ref::<librqbit::dht::Error>(),
-                Some(librqbit::dht::Error::Bind(_))) => {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<librqbit::dht::Error>(),
+                    Some(librqbit::dht::Error::Bind(_))
+                ) =>
+            {
                 // 只对绑定失败重试一次，其他初始化错误原样交给应用层。
                 let mut options = session_options();
                 if let Some(dht) = &mut options.dht {
@@ -211,7 +233,11 @@ impl Client {
     }
 
     /// 只请求文件清单。先核对引擎支持的 v1 哈希，避免把对端超时误报为链接格式错误。
-    pub async fn list(&self, source: Source, wait: std::time::Duration) -> Result<Listing, ListError> {
+    pub async fn list(
+        &self,
+        source: Source,
+        wait: std::time::Duration,
+    ) -> Result<Listing, ListError> {
         let magnet = matches!(source, Source::Magnet(_));
         let add = match source {
             Source::Magnet(mut link) => {
@@ -220,7 +246,9 @@ impl Client {
                     prefix.make_ascii_lowercase();
                 }
                 librqbit_core::magnet::Magnet::parse(&link)
-                    .ok().and_then(|m| m.as_id20()).ok_or(ListError::InvalidMagnet)?;
+                    .ok()
+                    .and_then(|m| m.as_id20())
+                    .ok_or(ListError::InvalidMagnet)?;
                 AddTorrent::Url(link.into())
             }
             Source::File(bytes) => AddTorrent::TorrentFileBytes(bytes.into()),
@@ -232,7 +260,13 @@ impl Client {
         };
         let response = tokio::time::timeout(wait, self.0.add_torrent(add, Some(options)))
             .await
-            .map_err(|_| if magnet { ListError::MetadataTimeout } else { ListError::Source })?
+            .map_err(|_| {
+                if magnet {
+                    ListError::MetadataTimeout
+                } else {
+                    ListError::Source
+                }
+            })?
             .map_err(|_| ListError::Source)?;
         let AddTorrentResponse::ListOnly(listed) = response else {
             return Err(ListError::Source);

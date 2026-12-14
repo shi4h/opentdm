@@ -1,13 +1,11 @@
 //! 单条逻辑区间的 FTP 数据流：REST+RETR 续传，区间末端由本端截止，重试预算与 HTTP 共用。
-use crate::http::limit::{Permit, RequestClass, RequestLimiter};
 use super::{
     plan::Reservation,
     session::{self, Client, COMMAND_TIMEOUT},
     Location,
 };
-use crate::http::{
-    retry::RetryState, ByteRange, Failure, Result, Stage, StreamEvent, BUFFER_SIZE,
-};
+use crate::http::limit::{Permit, RequestClass, RequestLimiter};
+use crate::http::{retry::RetryState, ByteRange, Failure, Result, Stage, StreamEvent, BUFFER_SIZE};
 use futures_util::future::BoxFuture;
 use std::{
     sync::{atomic::AtomicU64, atomic::Ordering, Arc},
@@ -44,6 +42,7 @@ pub struct FtpStream {
     reservation: Option<Reservation>,
     limiter: RequestLimiter,
     permit: Option<Permit>,
+    quantum: usize,
     restart: bool,
     awaiting_reset: bool,
     terminal: bool,
@@ -62,7 +61,11 @@ impl FtpStream {
         limiter: RequestLimiter,
         cancel: CancellationToken,
     ) -> Self {
-        let position = if resumable { range.start + received_prefix } else { 0 };
+        let position = if resumable {
+            range.start + received_prefix
+        } else {
+            0
+        };
         let mut retry = RetryState::new(position);
         retry.range = Some(range);
         Self {
@@ -79,6 +82,7 @@ impl FtpStream {
             reservation: Some(reservation),
             limiter,
             permit: None,
+            quantum: 0,
             restart: !resumable,
             awaiting_reset: false,
             terminal: false,
@@ -163,7 +167,9 @@ impl FtpStream {
             if self.restart {
                 self.restart = false;
                 self.awaiting_reset = true;
-                return Ok(StreamEvent::Restart { attempt: self.retry.attempts + 1 });
+                return Ok(StreamEvent::Restart {
+                    attempt: self.retry.attempts + 1,
+                });
             }
             let end = self.end();
             if self.position == end {
@@ -176,15 +182,19 @@ impl FtpStream {
                 self.retry.attempts += 1;
                 if let Err(error) = self.open().await {
                     self.drop_connection();
+                    self.limiter.error();
                     if !retryable(error.failure) {
                         return Err(self.retry.error(error.stage, error.failure));
                     }
-                    self.retry.failed(error.failure, self.position, None, RETRY_BASE)?;
+                    self.retry
+                        .failed(error.failure, self.position, None, RETRY_BASE)?;
                     self.restart = !self.resumable;
                     continue;
                 }
             }
-            let capacity = buffer.len().min((end - self.position).min(BUFFER_SIZE as u64) as usize);
+            let capacity = buffer
+                .len()
+                .min((end - self.position).min(BUFFER_SIZE as u64) as usize);
             let transfer = self.transfer.as_mut().expect("数据连接已建立");
             let read = tokio::select! {
                 biased;
@@ -200,14 +210,24 @@ impl FtpStream {
                 Ok(length) => {
                     let offset = self.position;
                     self.position += length as u64;
+                    self.quantum += length;
+                    if self.resumable && self.quantum >= 1024 * 1024 && end > self.position {
+                        self.quantum = 0;
+                        if self.permit.as_ref().is_some_and(Permit::congested) {
+                            self.drop_connection();
+                            self.retry.attempts = self.retry.attempts.saturating_sub(1);
+                        }
+                    }
                     return Ok(StreamEvent::Data { offset, length });
                 }
                 Err(failure) => {
                     self.drop_connection();
+                    self.limiter.error();
                     if !retryable(failure) {
                         return Err(self.retry.error(Stage::Body, failure));
                     }
-                    self.retry.failed(failure, self.position, None, RETRY_BASE)?;
+                    self.retry
+                        .failed(failure, self.position, None, RETRY_BASE)?;
                     self.restart = !self.resumable;
                 }
             }

@@ -206,6 +206,28 @@ impl TargetDirectory {
         Ok(work)
     }
 
+    /// 按已核实的目标卷计算当前用户可用空间。
+    #[cfg(unix)]
+    pub(crate) fn available_bytes(&self) -> Option<u64> {
+        let stats = rustix::fs::fstatvfs(self.handle()).ok()?;
+        stats.f_bavail.checked_mul(stats.f_frsize)
+    }
+    #[cfg(windows)]
+    pub(crate) fn available_bytes(&self) -> Option<u64> {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let path: Vec<u16> = self.volume().guid.encode_utf16().chain(Some(0)).collect();
+        let mut free = 0;
+        // SAFETY: NUL 结尾的卷路径和输出指针在调用期间有效。
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
     /// 只把最后一级目录句柄传给平台层，所有子对象操作都相对此对象完成。
     fn handle(&self) -> &File {
         self.0.chain.last().unwrap()
@@ -450,3 +472,60 @@ fn write_all_at(
 
 #[cfg(test)]
 mod tests;
+
+/// 只读目标卷的寻道特征。虚拟卷未提供特征时由写入反馈调节。
+#[cfg(target_os = "linux")]
+pub(crate) fn mechanical(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let dev = meta.dev();
+    let link = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+    let Ok(device) = std::fs::canonicalize(link) else {
+        return false;
+    };
+    device
+        .ancestors()
+        .take(2)
+        .find_map(|dir| std::fs::read_to_string(dir.join("queue/rotational")).ok())
+        .is_some_and(|s| s.trim() == "1")
+}
+#[cfg(windows)]
+pub(crate) fn mechanical(path: &str) -> bool {
+    use std::{
+        fs::OpenOptions,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    let Ok(dir) = TargetDirectory::open(std::path::Path::new(path)) else {
+        return false;
+    };
+    let Ok(volume) = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .open(dir.volume().guid.trim_end_matches('\\'))
+    else {
+        return false;
+    };
+    // IOCTL_STORAGE_QUERY_PROPERTY，StorageDeviceSeekPenaltyProperty，标准查询。
+    let query = [7u32, 0, 0];
+    let mut result = [0u8; 12];
+    let mut used = 0;
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            volume.as_raw_handle(),
+            0x002d1400,
+            query.as_ptr().cast(),
+            12,
+            result.as_mut_ptr().cast(),
+            12,
+            &mut used,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0 && used >= 9 && result[8] != 0
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) fn mechanical(_: &str) -> bool {
+    false
+}

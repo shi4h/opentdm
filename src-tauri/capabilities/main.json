@@ -5,8 +5,9 @@
   "windows": ["main"],
   "permissions": [
     "allow-read-bootstrap-status", "allow-add-download", "allow-add-downloads", "allow-control-tasks",
-    "allow-read-hf-credential-status", "allow-save-hf-token", "allow-clear-hf-token", "allow-set-task-connections",
-    "allow-read-task-list", "allow-set-list-visibility", "allow-pause-task", "allow-resume-task", "allow-retry-task",
+    "allow-cloud-panel", "allow-cloud-action", "allow-cloud-files",
+    "allow-read-hf-credential-status", "allow-save-hf-token", "allow-clear-hf-token", "allow-scheduling", "allow-playback", "allow-set-task-connections",
+    "allow-read-task-list", "allow-set-list-visibility", "allow-pause-task", "allow-resume-task", "allow-retry-task", "allow-renew-task-source",
     "allow-reveal-completed-file", "allow-choose-download-directory",
     "allow-open-task-details", "allow-select-task-details", "allow-request-app-close",
     "allow-bt-choose-torrent", "allow-bt-preview", "allow-bt-add", "allow-bt-list", "allow-bt-control", "allow-bt-receipt", "allow-bt-trackers",

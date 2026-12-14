@@ -13,6 +13,7 @@ pub struct Transfer {
     pub(super) slot: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(super) limit: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     body_end: u64,
+    quantum: u64,
     retry_updates: tokio::sync::watch::Sender<RetrySnapshot>,
     engine: HttpEngine,
     source: Source,
@@ -62,6 +63,7 @@ impl Transfer {
             slot: None,
             limit: None,
             body_end: range.end,
+            quantum: 0,
             reservation: None,
             retry_updates,
             engine,
@@ -168,6 +170,7 @@ impl Transfer {
                 match self.open_body().await {
                     Ok(body) => self.body = Some(body),
                     Err(failure) => {
+                        self.engine.limiter().error();
                         if !retry::retryable(failure.error.failure) {
                             return Err(self
                                 .retry
@@ -213,9 +216,26 @@ impl Transfer {
                 Ok(length) if length > 0 => {
                     let offset = self.position;
                     self.position += length as u64;
+                    // 有竞争或窗口缩小时归还响应，下次从已交付前缀重新请求范围。
+                    self.quantum += length as u64;
+                    if self.source.can_resume()
+                        && self.quantum >= 1024 * 1024
+                        && self.end().saturating_sub(self.position) > BUFFER_SIZE as u64
+                    {
+                        self.quantum = 0;
+                        if self
+                            .body
+                            .as_ref()
+                            .is_some_and(|body| body.permit.congested())
+                        {
+                            self.body = None;
+                            self.retry.attempts = self.retry.attempts.saturating_sub(1);
+                        }
+                    }
                     return Ok(StreamEvent::Data { offset, length });
                 }
                 result => {
+                    self.engine.limiter().error();
                     let failure = match result {
                         Err(error) => error.failure,
                         _ => Failure::ShortRead,
@@ -251,6 +271,7 @@ impl Transfer {
         };
         self.body_end = expected.end;
         let spec = RequestSpec {
+            referer: None,
             quota_wait: Some(self.quota_wait.clone()),
             authorization: self.source.authorization.clone(),
             url: self.source.url.clone(),
@@ -263,15 +284,19 @@ impl Transfer {
             class: RequestClass::Data,
         };
         // 模型的每个区间请求都从固定提交重新获取匹配该 Range 的签名。
-        let opened = match &self.source.hf {
-            Some(session) => session.send(&self.engine, spec, &self.cancel).await?,
-            None => self.engine.transport.send(spec, &self.cancel).await?,
+        let opened = match (&self.source.hf, &self.source.cloud) {
+            (_, Some(session)) => session.send(&self.engine, spec, &self.cancel).await?,
+            (Some(session), _) => session.send(&self.engine, spec, &self.cancel).await?,
+            _ => self.engine.transport.send(spec, &self.cancel).await?,
         };
         let response = &opened.response;
         let headers = response.headers();
         protocol::identity_encoding(headers)?;
         if let Some(validator) = &self.source.validator {
-            if self.source.hf.is_none() && response.url() != &self.source.url {
+            if self.source.hf.is_none()
+                && self.source.cloud.is_none()
+                && response.url() != &self.source.url
+            {
                 return Err(Error::new(Stage::Headers, Failure::SourceChanged).into());
             }
             protocol::check_validator(headers, validator)?;

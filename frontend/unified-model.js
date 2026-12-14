@@ -1,5 +1,12 @@
 import { matchesFilter, listSummary } from './list-model.js';
 
+export const cloudNames = Object.freeze({ quark: '夸克网盘', uc: 'UC 网盘', aliyun: '阿里云盘', xunlei: '迅雷云盘' });
+const cloudDomains = {
+  quark: ['pan.quark.cn'], uc: ['drive.uc.cn'],
+  aliyun: ['www.alipan.com', 'www.aliyundrive.com', 'alipan.com', 'aliyundrive.com'],
+  xunlei: ['pan.xunlei.com'],
+};
+
 // detectInputSource 根据用户输入自动识别常规单条、常规批量或 BT 磁力链接。
 export function detectInputSource(rawText) {
   const lines = String(rawText ?? '')
@@ -16,6 +23,11 @@ export function detectInputSource(rawText) {
   }
   if (magnetLines.length > 0) {
     return { kind: 'mixed-magnet', lines, magnet: magnetLines[0], hasMagnet: true, mixedMagnet: true };
+  }
+  for (const [kind, domains] of Object.entries(cloudDomains)) {
+    if (domains.some(host => rawText.includes(`https://${host}/s/`))) {
+      return { kind, lines, magnet: '', hasMagnet: false, mixedMagnet: false };
+    }
   }
   if (lines.length === 1) {
     return { kind: 'single', lines, magnet: '', hasMagnet: false, mixedMagnet: false };

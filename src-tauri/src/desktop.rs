@@ -55,6 +55,9 @@ pub struct DesktopState {
     pub client: opentdm_app::tasks::TaskClient,
     pub default_directory: String,
     pub bt: opentdm_app::bt::BtService,
+    pub cloud: opentdm_app::metadata::cloud::CloudService,
+    pub playback: tokio::sync::Mutex<Option<crate::playback::Playing>>,
+    pub playback_flush: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     pub torrent: Mutex<Option<Vec<u8>>>,
     bt_stop: tokio::sync::Mutex<Option<tokio::task::JoinHandle<opentdm_app::bt::Result<()>>>>,
     pub prompting: AtomicBool,
@@ -67,17 +70,32 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
+    pub async fn stop_playback(&self, ids: Option<&[String]>) {
+        let mut playing = self.playback.lock().await;
+        if playing
+            .as_ref()
+            .is_some_and(|p| ids.is_none_or(|targets| targets.contains(&p.id)))
+        {
+            if let Some(active) = playing.take() {
+                active.session.close().await;
+            }
+        }
+    }
     /// 桌面选择与展示可见性只存在内存中，不写入未来任务数据库。
     pub fn new(
         webview_directory: PathBuf,
         service: opentdm_app::tasks::Application,
         bt: opentdm_app::bt::BtService,
+        cloud: opentdm_app::metadata::cloud::CloudService,
     ) -> Self {
         Self {
             client: service.client(),
             service: tauri::async_runtime::Mutex::new(service),
             default_directory: crate::native::download_directory(),
             bt,
+            cloud,
+            playback: Default::default(),
+            playback_flush: Default::default(),
             torrent: Mutex::new(None),
             bt_stop: Default::default(),
             prompting: AtomicBool::new(false),
@@ -144,6 +162,27 @@ pub async fn open_details(app: &AppHandle, id: &str) -> Result<(), DesktopError>
     window.set_focus().map_err(|_| DesktopError::window())?;
     app.emit_to("details", "details:selected", selection)
         .map_err(|_| DesktopError::window())
+}
+
+/// 首次启动核对遗留意图，后续有界重试。退出可中止远端等待，持久责任留给下次启动。
+pub fn maintain_cloud(app: AppHandle) {
+    if !app.state::<DesktopState>().cloud.enabled() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<DesktopState>();
+        while !state.closing.load(Ordering::Acquire) {
+            let work = state.service.lock().await.source_work();
+            if let Ok(work) = work {
+                tokio::select! {
+                    biased;
+                    _ = work.cancellation.cancelled() => break,
+                    _ = state.cloud.maintain() => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
 }
 
 /// 订阅已有任务版本，等待变化才读取；限频期间合并更新，终态会在最后一次投递中出现。
@@ -224,7 +263,28 @@ async fn save_and_close(app: AppHandle, owner: isize) {
         }
     }
     state.closing.store(true, Ordering::Release);
+    let flush = {
+        let playing = state.playback.lock().await;
+        if playing.as_ref().is_some_and(|p| p.internal) {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            *state.playback_flush.lock().await = Some(sender);
+            Some(receiver)
+        } else {
+            None
+        }
+    };
     let _ = app.emit_to("main", "downloads:shutdown", ());
+    if let Some(receiver) = flush {
+        // 窗口已销毁时使用最近的周期保存，避免阻塞退出。
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), receiver).await;
+        state.playback_flush.lock().await.take();
+        if matches!(result, Ok(Ok(false))) {
+            state.prompting.store(false, Ordering::Release);
+            let _ = app.emit_to("main", "downloads:shutdown", "saveFailed");
+            return;
+        }
+    }
+    state.stop_playback(None).await;
     // Timeout leaves the same in-flight stop owned by the desktop; a retry joins it.
     let bt_saved = {
         let mut pending = state.bt_stop.lock().await;

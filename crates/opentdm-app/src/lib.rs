@@ -5,6 +5,7 @@ pub mod bt;
 pub mod download;
 pub mod files;
 pub mod metadata;
+pub mod media;
 mod startup;
 pub mod tasks;
 

@@ -177,7 +177,7 @@ export function installBtController({
     setText(element('bt-remove-summary'), `删除 BT 任务“${row.name}”？`);
     setText(
       element('bt-remove-consequence'),
-      '将停止该任务并清理应用登记的子目录文件；子目录内其他未登记文件会被保留，目录外文件不受影响。',
+      '将结束该任务的播放、停止下载并清理应用登记的子目录文件；子目录内其他未登记文件会被保留，目录外文件不受影响。',
     );
     setProperty(element('bt-remove-confirm'), 'disabled', false);
     setProperty(element('bt-remove-cancel'), 'disabled', false);

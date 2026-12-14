@@ -16,6 +16,8 @@ impl Drop for ServiceLease {
 
 #[derive(Clone)]
 pub(crate) struct TaskRow {
+    pub priority: u8,
+    pub cloud_account: Option<String>,
     pub id: String,
     pub state: String,
     pub generation: i64,
@@ -38,6 +40,7 @@ pub(crate) struct RuntimeRecord {
     pub running_connections: Option<u8>,
 }
 pub(crate) struct Registration {
+    pub cloud: Option<super::cloud::Binding>,
     pub hls_segments: Option<Vec<u64>>,
     pub submission: Submission,
     pub directory: String,
@@ -66,6 +69,11 @@ pub(crate) struct Transition {
     pub error: Option<String>,
 }
 pub(crate) struct TaskSummary {
+    pub priority: u8,
+    pub protocol: crate::tasks::scheduling::Protocol,
+    pub provider: Option<crate::metadata::cloud::Provider>,
+    pub group: Option<String>,
+    pub plain_http: bool,
     pub directory: Option<String>,
     pub range_count: Option<u8>,
     pub id: String,
@@ -77,6 +85,20 @@ pub(crate) struct TaskSummary {
     pub filename: Option<String>,
     pub error: Option<String>,
     pub running_connections: Option<u8>,
+}
+
+/// 已登记的 HF 使用固定定位符。播放清单和 FTP 由各自协议管理。
+pub(crate) fn plain_http(locator: &str) -> bool {
+    (locator.starts_with("http://") || locator.starts_with("https://"))
+        && !opentdm_engine::hls::is_hls(locator)
+}
+
+pub(crate) struct SourceChange {
+    pub version: TaskVersion,
+    pub previous: [u8; 32],
+    pub locator: String,
+    pub source: opentdm_engine::http::Source,
+    pub restart: bool,
 }
 
 impl MetadataClient {
@@ -159,10 +181,37 @@ impl MetadataClient {
     }
     /// 启动分批取不超过 200 个身份，回执不加载到调度器内存。
     pub(crate) fn task_summaries(&self, after: String) -> Result<Pending<Vec<TaskSummary>>> {
-        self.enqueue(move |connection,_|{
-        let mut statement=connection.prepare("SELECT t.id,t.state,t.generation,t.connections,coalesce(t.total_bytes,0),coalesce((SELECT sum(saved) FROM ranges WHERE task_id=t.id),0),r.final_name,r.last_error,r.running_connections,r.directory_path,(SELECT nullif(count(*),0) FROM ranges WHERE task_id=t.id) FROM tasks t LEFT JOIN task_runtime r ON r.task_id=t.id WHERE t.id>?1 ORDER BY t.id LIMIT 200")?;
-        let rows=statement.query_map([after],|row|Ok(TaskSummary{id:row.get(0)?,state:row.get(1)?,generation:row.get::<_,i64>(2)? as u64,connections:row.get(3)?,total:row.get::<_,i64>(4)? as u64,saved:row.get::<_,i64>(5)? as u64,filename:row.get(6)?,error:row.get(7)?,running_connections:row.get(8)?,directory:row.get(9)?,range_count:row.get(10)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(rows)
-    })
+        self.enqueue(move |connection, _| {
+            let mut statement = connection.prepare(
+                "SELECT t.id,t.state,t.generation,t.connections,coalesce(t.total_bytes,0),
+                        coalesce((SELECT sum(saved) FROM ranges WHERE task_id=t.id),0),
+                        r.final_name,r.last_error,r.running_connections,r.directory_path,
+                        (SELECT nullif(count(*),0) FROM ranges WHERE task_id=t.id),t.source_locator,t.priority
+                 FROM tasks t LEFT JOIN task_runtime r ON r.task_id=t.id
+                 WHERE t.id>?1 ORDER BY t.id LIMIT 200",
+            )?;
+            let rows = statement.query_map([after], |row| {
+                let locator: String = row.get(11)?;
+                Ok(TaskSummary {
+                    priority:row.get(12)?,protocol:crate::tasks::scheduling::Protocol::of(&locator),
+                    id: row.get(0)?,
+                    state: row.get(1)?,
+                    generation: row.get::<_, i64>(2)? as u64,
+                    connections: row.get(3)?,
+                    total: row.get::<_, i64>(4)? as u64,
+                    saved: row.get::<_, i64>(5)? as u64,
+                    filename: row.get(6)?,
+                    error: row.get(7)?,
+                    running_connections: row.get(8)?,
+                    directory: row.get(9)?,
+                    range_count: row.get(10)?,
+                    provider: super::cloud::Binding::provider(&locator),
+                    group: super::cloud::Binding::group(&locator),
+                    plain_http: plain_http(&locator),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
     }
     /// 从排队进入本轮运行时提升代次，并固定本轮连接数；配置修改只影响下一次调用。
     pub(crate) fn begin_execution(
@@ -182,13 +231,31 @@ impl MetadataClient {
     pub(crate) fn transition_task(&self, input: Transition) -> Result<Pending<TaskRow>> {
         self.enqueue(move |connection, _| transition(connection, input))
     }
+    /// 只有准备成功且操作仍有效时才提交换链，提交指纹和文件归属继续随原任务保存。
+    pub(crate) fn renew_source(&self, change: SourceChange) -> Result<Pending<TaskRow>> {
+        self.enqueue(move |connection, _| renew_source(connection, change))
+    }
     /// 只修改保存偏好，绝不改正在执行的连接数、区间布局或进度。
-    pub(crate) fn set_task_connections(&self, id: String, connections: u8) -> Result<Pending<()>> {
-        self.enqueue(move |connection,_|{
-        if !(1..=32).contains(&connections){return Err(Error::InvalidInput);}
-        let changed=connection.execute("UPDATE tasks SET connections=?2 WHERE id=?1 AND state IN ('paused','queued','downloading','failed')",params![id,connections])?;
-        if changed!=1{return Err(Error::InvalidState);}Ok(())
-    })
+    pub(crate) fn set_task_connections(
+        &self,
+        id: String,
+        connections: u8,
+        priority: Option<u8>,
+    ) -> Result<Pending<()>> {
+        self.enqueue(move |connection, _| {
+            if !(1..=48).contains(&connections) || priority.is_some_and(|p| p > 2) {
+                return Err(Error::InvalidInput);
+            }
+            let changed = connection.execute(
+                "UPDATE tasks SET connections=?2, priority=coalesce(?3,priority)
+                 WHERE id=?1 AND state IN ('paused','queued','downloading','failed')",
+                params![id, connections, priority],
+            )?;
+            if changed != 1 {
+                return Err(Error::InvalidState);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -235,7 +302,14 @@ fn register(
         return Err(Error::TargetConflict);
     }
     let id = input.submission.task_id.clone();
-    let result = transactions::accept_in(&transaction, input.submission)?;
+    let mut submission = input.submission;
+    if let Some(binding) = &input.cloud {
+        submission.source_locator = binding.seal(&transaction, &id)?;
+    }
+    let result = transactions::accept_in(&transaction, submission)?;
+    if let Some(binding) = input.cloud {
+        binding.insert(&transaction, &id)?;
+    }
     transaction.execute(
         "UPDATE tasks SET state='queued',total_bytes=?2 WHERE id=?1",
         params![id, input.total as i64],
@@ -256,10 +330,19 @@ fn register(
 }
 /// 只返回一条任务及至多一个工作记录，JSON 损坏明确拒绝，不根据名称或长度补造身份。
 pub(super) fn row(connection: &Connection, id: &str) -> Result<TaskRow> {
-    let mut task=connection.query_row("SELECT id,state,generation,connections,source_identity,source_locator,coalesce(total_bytes,0),coalesce((SELECT sum(saved) FROM ranges WHERE task_id=tasks.id),0) FROM tasks WHERE id=?1",[id],|row|{
-        let source:Vec<u8>=row.get(4)?;
-        Ok(TaskRow{id:row.get(0)?,state:row.get(1)?,generation:row.get(2)?,connections:row.get(3)?,source_identity:source.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,source_locator:row.get(5)?,total:row.get::<_,i64>(6)? as u64,saved:row.get::<_,i64>(7)? as u64,runtime:None})
-    }).optional()?.ok_or(Error::NotFound)?;
+    let mut task = connection.query_row(
+        "SELECT id,state,generation,connections,source_identity,source_locator,coalesce(total_bytes,0),
+            coalesce((SELECT sum(saved) FROM ranges WHERE task_id=tasks.id),0),priority,
+            (SELECT account FROM cloud_bindings WHERE task_id=tasks.id) FROM tasks WHERE id=?1",
+        [id], |row| {
+            let source:Vec<u8>=row.get(4)?;
+            Ok(TaskRow{
+                id:row.get(0)?,state:row.get(1)?,generation:row.get(2)?,connections:row.get(3)?,
+                source_identity:source.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
+                source_locator:row.get(5)?,total:row.get::<_,i64>(6)? as u64,saved:row.get::<_,i64>(7)? as u64,
+                priority:row.get(8)?,cloud_account:row.get(9)?,runtime:None,
+            })
+        }).optional()?.ok_or(Error::NotFound)?;
     let runtime=connection.query_row("SELECT directory_path,final_name,directory_record,work_record,phase,creation_generation,last_error,running_connections FROM task_runtime WHERE task_id=?1",[id],|row|{
         Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,String>(4)?,row.get::<_,Option<i64>>(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,Option<u8>>(7)?))
     }).optional()?;
@@ -311,7 +394,7 @@ fn begin(
     connections: u8,
     upgrade: Option<HlsUpgrade>,
 ) -> Result<TaskRow> {
-    if !(1..=32).contains(&connections) {
+    if !(1..=48).contains(&connections) {
         return Err(Error::InvalidInput);
     }
     let transaction = connection.transaction()?;
@@ -399,7 +482,7 @@ fn bind(connection: &mut Connection, input: BindWork) -> Result<()> {
         }
         end = range.end;
     }
-    if end != task.total as i64 || input.ranges.len() > 32 {
+    if end != task.total as i64 || input.ranges.len() > 48 {
         return Err(Error::InvalidInput);
     }
     transaction.execute(
@@ -426,6 +509,66 @@ fn bind(connection: &mut Connection, input: BindWork) -> Result<()> {
     transaction.commit()?;
     Ok(())
 }
+/// 在同一个事务内提交新地址、代次和入队状态。确认重下时原有数据仅作为待覆盖空间。
+fn renew_source(connection: &mut Connection, change: SourceChange) -> Result<TaskRow> {
+    let transaction = connection.transaction()?;
+    let id = change.version.task_id;
+    let task = row(&transaction, &id)?;
+    let runtime = task.runtime.ok_or(Error::RecoveryUnavailable)?;
+    if task.generation != change.version.generation || task.generation >= MAX_INTEGER {
+        return Err(Error::StaleGeneration);
+    }
+    if !matches!(task.state.as_str(), "paused" | "failed")
+        || !plain_http(&task.source_locator)
+        || !plain_http(&change.locator)
+        || change.source.hf_locator().is_some()
+        || change.source.size() != task.total
+        || change.previous != task.source_identity
+        || (!change.restart
+            && !change
+                .source
+                .verifies_previous(&task.source_locator, &task.source_identity))
+    {
+        return Err(Error::InvalidState);
+    }
+    let next = task.generation + 1;
+    let changed = transaction.execute(
+        "UPDATE tasks SET source_locator=?2,source_identity=?3,state='queued',generation=?4
+         WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM intents WHERE task_id=?1)",
+        params![id, change.locator, change.source.identity_digest(), next],
+    )?;
+    if changed != 1 {
+        return Err(Error::InvalidState);
+    }
+    if change.restart && runtime.work.is_some() {
+        transaction.execute("DELETE FROM ranges WHERE task_id=?1", [&id])?;
+        for (ordinal, range) in change.source.ranges().into_iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO ranges VALUES(?1,?2,?3,?4,?5,0)",
+                params![
+                    id,
+                    ordinal as i64,
+                    next,
+                    range.start as i64,
+                    range.end as i64
+                ],
+            )?;
+        }
+    } else {
+        transaction.execute(
+            "UPDATE ranges SET generation=?2 WHERE task_id=?1",
+            params![id, next],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE task_runtime SET running_connections=NULL,last_error=NULL WHERE task_id=?1",
+        [&id],
+    )?;
+    let updated = row(&transaction, &id)?;
+    transaction.commit()?;
+    Ok(updated)
+}
+
 /// 仅内部状态机可以调用此事务；最终发布成功和删除仍留给对应持久意图接口。
 fn transition(connection: &mut Connection, input: Transition) -> Result<TaskRow> {
     if !matches!(input.state, "paused" | "queued" | "failed" | "finalizing") {

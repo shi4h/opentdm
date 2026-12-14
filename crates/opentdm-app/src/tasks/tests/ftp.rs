@@ -11,7 +11,7 @@ async fn ftp_task_with_login_completes_and_hides_the_secret() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("ftproot");
     fs::create_dir(&root).unwrap();
-    let data: Vec<u8> = (0..300_000usize).map(|n| (n * 7 % 253) as u8).collect();
+    let data = crate::media::wave(300_000);
     fs::write(root.join("file.bin"), &data).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -40,6 +40,7 @@ async fn ftp_task_with_login_completes_and_hides_the_secret() {
     assert_eq!(done.state, "completed", "{:?}", done.error);
     assert_eq!(done.saved_bytes, data.len() as u64);
     assert_eq!(fs::read(directory.join("file.bin")).unwrap(), data);
+    media::verify(&_store, &done, &data).await;
     let shown = format!("{:?}", client.list().await.unwrap());
     assert!(!shown.contains(SECRET));
     service.stop().await.unwrap();

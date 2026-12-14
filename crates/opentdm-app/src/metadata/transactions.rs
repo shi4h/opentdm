@@ -250,11 +250,11 @@ pub(super) fn list(connection: &Connection, after: &str) -> Result<Vec<TaskRecor
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// 详情只读取单任务最多 32 个区间；不存在的任务明确报错，不能冒充零进度。
+/// 详情只读取单任务最多 48 个区间；不存在的任务明确报错，不能冒充零进度。
 pub(super) fn read_ranges(connection: &Connection, id: &str) -> Result<Vec<RangeRecord>> {
     task_version(connection, id)?;
     let mut statement = connection
-        .prepare("SELECT start,end,saved FROM ranges WHERE task_id=?1 ORDER BY ordinal LIMIT 32")?;
+        .prepare("SELECT start,end,saved FROM ranges WHERE task_id=?1 ORDER BY ordinal LIMIT 48")?;
     let rows = statement.query_map([id], |row| {
         Ok(RangeRecord {
             start: row.get(0)?,
@@ -372,7 +372,7 @@ pub(super) fn split_range(connection: &mut Connection, input: SplitRange) -> Res
     }
     let ranges = read_ranges(&transaction, &input.task_id)?;
     let victim = ranges.get(input.victim).ok_or(Error::InvalidInput)?;
-    if ranges.len() >= 32
+    if ranges.len() >= 48
         || victim.end != input.end
         || input.boundary <= victim.start + victim.saved
         || input.boundary >= victim.end

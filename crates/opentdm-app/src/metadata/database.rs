@@ -8,8 +8,16 @@ pub(super) const UPGRADE_V2: &str = include_str!("schema-v2.sql");
 pub(super) const UPGRADE_V3: &str = include_str!("schema-v3.sql");
 const UPGRADE_V4: &str = include_str!("schema-v4.sql");
 const UPGRADE_V5: &str = include_str!("schema-v5.sql");
+const UPGRADE_V7: &str = include_str!("schema-v7.sql");
+const UPGRADE_V6: &str = include_str!("schema-v6.sql");
 const APPLICATION_ID: i64 = 1_330_922_546;
-pub(super) const SCHEMA_VERSION: i64 = 5;
+pub(super) const SCHEMA_VERSION: i64 = 9;
+const UPGRADE_V9: &str = include_str!("schema-v9.sql");
+pub(super) const UPGRADE_V8: &str = "CREATE TABLE external_player (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    executable TEXT NOT NULL CHECK(length(executable) BETWEEN 1 AND 32768)
+) STRICT;
+PRAGMA user_version=8;";
 
 /// 已有库先以只读方式识别和核验，再开启写连接；任何未知文件都不得初始化成空库。
 pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
@@ -69,14 +77,24 @@ pub(super) fn open(root: &Path) -> Result<(Connection, DatabaseInfo)> {
         transaction.execute_batch(UPGRADE_V3)?;
         transaction.execute_batch(UPGRADE_V4)?;
         transaction.execute_batch(UPGRADE_V5)?;
+        transaction.execute_batch(UPGRADE_V6)?;
+        transaction.execute_batch(UPGRADE_V7)?;
+        transaction.execute_batch(UPGRADE_V8)?;
+        transaction.execute_batch(UPGRADE_V9)?;
         transaction.commit()?;
-    } else if let version @ 1..=4 =
+    } else if let version @ 1..=8 =
         connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?
     {
         // 已确认保留 V2 自身数据：先取得包含 WAL 的一致快照，成功后才开始版本专属事务。
         upgrade(&mut connection, root, version)?;
     }
     validate(&connection)?;
+    // 单写者连接的寿命即应用会话，关闭或崩溃都会释放临时授权。
+    connection.execute_batch(
+        "CREATE TEMP TABLE cloud_grants(
+            account TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(account,scope)
+        ) STRICT;",
+    )?;
     let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=8388608; PRAGMA cache_size=-2048;")?;
     let info = DatabaseInfo {
@@ -100,13 +118,15 @@ pub(super) fn upgrade_v1(connection: &mut Connection, root: &Path) -> Result<()>
     upgrade(connection, root, 1)
 }
 
-/// 从 schema 1～3 逐级升到当前版本；升级只增表，旧表与既有记录保持不变。
+/// 从已识别的 V2 schema 逐级升级，保留旧表与既有记录。
 pub(super) fn upgrade(connection: &mut Connection, root: &Path, version: i64) -> Result<()> {
     let backup_name = format!(
         "backup-schema-{version}-{}.sqlite3",
         uuid::Uuid::new_v4().simple()
     );
     backup(connection, &root.join(backup_name))?;
+    // SQLite 重建父表时禁用级联删除，提交前在同一事务核验外键。失败后连接随启动退出。
+    connection.execute_batch("PRAGMA foreign_keys=OFF;")?;
     let transaction = connection.transaction()?;
     if version == 1 {
         transaction.execute_batch(UPGRADE_V2)?;
@@ -117,8 +137,27 @@ pub(super) fn upgrade(connection: &mut Connection, root: &Path, version: i64) ->
     if version < 4 {
         transaction.execute_batch(UPGRADE_V4)?;
     }
-    transaction.execute_batch(UPGRADE_V5)?;
+    if version < 5 {
+        transaction.execute_batch(UPGRADE_V5)?;
+    }
+    if version < 6 {
+        transaction.execute_batch(UPGRADE_V6)?;
+    }
+    if version < 7 {
+        transaction.execute_batch(UPGRADE_V7)?;
+    }
+    if version < 8 {
+        transaction.execute_batch(UPGRADE_V8)?;
+    }
+    transaction.execute_batch(UPGRADE_V9)?;
+    if transaction
+        .prepare("PRAGMA foreign_key_check")?
+        .exists([])?
+    {
+        return Err(Error::CorruptDatabase);
+    }
     transaction.commit()?;
+    connection.execute_batch("PRAGMA foreign_keys=ON;")?;
     Ok(())
 }
 
@@ -147,6 +186,18 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
     }
     if version >= 5 {
         reference.execute_batch(UPGRADE_V5)?;
+    }
+    if version >= 6 {
+        reference.execute_batch(UPGRADE_V6)?;
+    }
+    if version >= 7 {
+        reference.execute_batch(UPGRADE_V7)?;
+    }
+    if version >= 8 {
+        reference.execute_batch(UPGRADE_V8)?;
+    }
+    if version >= 9 {
+        reference.execute_batch(UPGRADE_V9)?;
     }
     if schema_rows(connection)? != schema_rows(&reference)? {
         return Err(Error::CorruptDatabase);

@@ -1,7 +1,7 @@
 import { createCredentialState } from './credential-state.js';
 
 // installHFCredentials 承载于统一“设置”弹窗中，兼管外观主题切换与 HuggingFace 凭据安全管理。
-export function installHFCredentials({ read, save, clear, isClosing, theme }) {
+export function installHFCredentials({ read, save, clear, isClosing, theme, openCloud, openSchedule, playback }) {
   const entry = document.querySelector('#settings-open');
   const indicator = document.querySelector('#hf-indicator');
   let dialog;
@@ -21,6 +21,9 @@ export function installHFCredentials({ read, save, clear, isClosing, theme }) {
     document.body.append(document.querySelector('#settings-template').content.cloneNode(true));
     dialog = document.querySelector('#settings-dialog');
     input = document.querySelector('#hf-token');
+    document.querySelector('#player-choose').addEventListener('click', () => playback.configure(true));
+    document.querySelector('#schedule-open').addEventListener('click', openSchedule);
+    document.querySelector('#cloud-open').addEventListener('click', openCloud);
 
     for (const button of dialog.querySelectorAll('[data-theme-choice]')) {
       button.addEventListener('click', () => {
@@ -77,6 +80,7 @@ export function installHFCredentials({ read, save, clear, isClosing, theme }) {
     input.value = '';
     syncThemeButtons();
     dialog.showModal();
+    playback.configure();
     document.querySelector('#hf-close').focus();
     controller.open();
   }

@@ -11,7 +11,7 @@ use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
 const NAME: &str = "hf-token-v2.dpapi";
 pub(super) mod ftp;
-pub(super) mod trackers;
+pub(super) mod vault;
 const MAX_CIPHER: u64 = 16 * 1024;
 /// 校验头值前拒绝空白、控制字符和异常长度，错误不引用输入。
 fn valid(token: &str) -> bool {

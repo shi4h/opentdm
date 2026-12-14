@@ -4062,12 +4062,17 @@ name = "opentdm-app"
 version = "2.0.0-dev"
 dependencies = [
  "aes",
+ "base64 0.21.7",
  "cbc",
  "futures-util",
+ "http",
+ "httparse",
  "keyring",
  "libc",
  "libunftp",
  "opentdm-engine",
+ "qrcode",
+ "reqwest",
  "ring",
  "rusqlite",
  "rustix",
@@ -4075,6 +4080,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "time",
  "tokio",
  "unftp-sbe-fs",
  "uuid",
@@ -4116,6 +4122,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "suppaftp",
  "tempfile",
@@ -4453,6 +4460,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quanta"
 version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4720,6 +4733,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-native-tls",

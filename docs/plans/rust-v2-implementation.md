@@ -65,3 +65,7 @@ V2-11 已完成真实桌面集成与窗口短时验证。V2-12 已交付本地 Z
 先固定 schema 4 修复提交（V2-22），再实现跨协议任务容量（V2-23）、协议配额与 BT 网络配置（V2-24～26）、逐文件回执界面（V2-27）。最后以同一候选提交完成 Windows 与 Linux 短测及打包（V2-28）。执行入口见 [ticket 总表](rust-v2-tickets.md) 与[多协议收尾方案](../design/multi-protocol-closeout.md)。
 
 V2-22～28 已完成。Windows x64 与 Linux x86_64 均已验收并打包 `9877c40`。后续新版界面 `6f3817b` 已在 Linux x86_64 复验。[候选验收报告](../reports/rust-v2/28-platform-closeout.md)
+
+## 网盘下载与边下边播
+
+2026-12-13，V2-29 已完成普通 HTTP 手动换链和共享刷新。V2-30 已完成账号绑定、转存授权和独立清理，受控账号短测与 Linux 管理入口通过。V2-31 进行中，夸克扫码入口、双入口和分组控制已接入，101 项受控短测与 Linux 窗口通过，真实账号联调待验证。V2-32 进行中，UC、阿里云盘、迅雷云盘已接入，三家受控下载与 Linux 入口检查通过，待真实账号联调。V2-33 已完成来源额度、动态并发与优先级，受控双主机实测 48 路并通过暂停重启校验。V2-34 已完成本机媒体读取和外部播放，Linux mpv 起播、拖动及关闭地址回收通过。V2-35 已完成内置播放、历史与续播，Linux 实测下载失败重试、发布、删除和重启，mpv 位置回传通过。V2-36 进行中，Linux 通过 99 项 Rust 短测、62 项前端测试和窗口检查，覆盖四家各 101 项的受控跨批分组与内外播放器双向续播。Windows 11 x64 待实机复验。[联合验收报告](../reports/rust-v2/36-cloud-media-acceptance.md) · [播放生命周期报告](../reports/rust-v2/35-playback-lifecycle.md) · [媒体读取报告](../reports/rust-v2/34-media-serving.md) · [调度报告](../reports/rust-v2/33-source-scheduling.md) · [三家网盘报告](../reports/rust-v2/32-cloud-providers.md) · [夸克报告](../reports/rust-v2/31-quark-groups.md) · [换链报告](../reports/rust-v2/29-source-renewal.md) · [账号与清理报告](../reports/rust-v2/30-cloud-account-cleanup.md) · [规格与验收](../specs/rust-v2.md#网盘与播放需求) · [票据与依赖](rust-v2-tickets.md#网盘下载与边下边播)

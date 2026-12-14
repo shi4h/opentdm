@@ -54,6 +54,7 @@ pub struct BtDeleteReport {
 }
 
 struct Live {
+    slot: Option<crate::tasks::scheduling::Slot>,
     torrent: Torrent,
     _peers: tokio::sync::OwnedSemaphorePermit,
     monitor: Option<JoinHandle<()>>,
@@ -174,12 +175,21 @@ impl BtService {
         }))
     }
 
+    pub fn refresh_rates(&self) {
+        if let Some(client) = self.0.client.get() {
+            let config = self.0.meta.admission.config();
+            client.set_rates(config.download_kib * 1024, config.upload_kib * 1024);
+        }
+    }
     async fn client(&self) -> Result<&Client> {
-        self.0
+        let client = self
+            .0
             .client
             .get_or_try_init(|| Client::new(&self.0.output))
             .await
-            .map_err(|_| Error::Engine)
+            .map_err(|_| Error::Engine)?;
+        self.refresh_rates();
+        Ok(client)
     }
 
     /// 启动恢复：运行中的任务一律置为暂停，不在启动时联网。
@@ -263,7 +273,10 @@ impl BtService {
         let key: [u8; 32] = Sha256::digest(link.as_bytes()).into();
         let preview = self.0.preview.lock().map_err(|_| Error::Engine)?;
         // 完整来源匹配后再共享，不能仅凭相同的信息哈希使用旧 Tracker。
-        Ok(preview.as_ref().filter(|item| item.key == key).map(|item| item.listing.clone()))
+        Ok(preview
+            .as_ref()
+            .filter(|item| item.key == key)
+            .map(|item| item.listing.clone()))
     }
 
     /// 登记并独占创建任务子目录；同一 key 重试返回同一任务，不重复创建。
@@ -510,6 +523,52 @@ impl BtService {
             .await
             .map_err(|_| Error::Engine)
     }
+    pub(crate) async fn media_block(
+        &self,
+        id: &str,
+        generation: i64,
+        index: usize,
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        let row = self.row(id).await.ok()?;
+        let file = row.files.get(index)?;
+        let completed = row.generation == generation + 1 && row.state == "completed";
+        if (!completed && row.generation != generation)
+            || !file.selected
+            || offset >= file.size
+            || row.state == "removing"
+        {
+            return None;
+        }
+        let live = self
+            .0
+            .live
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|live| live.torrent.clone());
+        if let Some(torrent) = live {
+            return torrent.read_verified(index, offset, file.size, len).await;
+        }
+        if !matches!(row.state.as_str(), "paused" | "failed" | "completed") {
+            return None;
+        }
+        let manifest = self.objects(id).await.ok()??;
+        tokio::task::spawn_blocking(move || {
+            let files = manifest.open_files(&row).ok()?;
+            opentdm_engine::bt::media::verified_block(
+                row.torrent.as_deref()?,
+                row.info_hash,
+                &files,
+                index,
+                offset,
+                len,
+            )
+        })
+        .await
+        .ok()?
+    }
     fn folder_of(row: &BtRow) -> PathBuf {
         Path::new(&row.directory).join(&row.folder_name)
     }
@@ -533,6 +592,12 @@ impl BtService {
             "downloading" if self.monitored(id) => return Ok(row),
             _ => return Err(Error::Metadata(crate::metadata::Error::InvalidState)),
         }
+        let slot = self
+            .0
+            .meta
+            .admission
+            .reserve(crate::tasks::scheduling::Protocol::Bt)
+            .ok_or(Error::TaskCapacity)?;
         let peers = self.reserve_peers(opentdm_engine::bt::TORRENT_PEERS)?;
         let running = self
             .0
@@ -553,6 +618,7 @@ impl BtService {
             Live {
                 torrent,
                 _peers: peers,
+                slot: Some(slot),
                 monitor: Some(monitor),
             },
         );
@@ -641,6 +707,9 @@ impl BtService {
             .bt_transition(id.to_owned(), generation, "completed", None)?
             .resolve()
             .await?;
+        if let Some(live) = self.0.live.lock().unwrap().get_mut(id) {
+            live.slot = None;
+        }
         Ok(())
     }
     // Caller holds operations, including while waiting for the engine and metadata.
@@ -745,6 +814,7 @@ impl BtService {
                     Live {
                         torrent: t,
                         _peers: peers,
+                        slot: None,
                         monitor: None,
                     },
                 );

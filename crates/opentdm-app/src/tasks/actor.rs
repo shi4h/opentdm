@@ -22,12 +22,13 @@ use files::FileJobs;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Verifying,
+    Verifying { renewal: bool },
     Starting,
     Running,
     Saving,
 }
 struct Activity {
+    _slot: Option<super::scheduling::Slot>,
     operation: u64,
     phase: Phase,
     cancel: CancellationToken,
@@ -53,14 +54,20 @@ struct Submission {
     replies: Vec<Reply<AddResult>>,
     cancel: CancellationToken,
 }
+enum QueueAction {
+    Resume,
+    Retry,
+    Renew(RenewRequest),
+}
+
 enum PrepareJob {
     Add(ValidatedAdd, CancellationToken),
-    Verify(String, u64, CancellationToken),
+    Verify(String, u64, Option<RenewRequest>, CancellationToken),
     Start(String, u64, i64, u8, CancellationToken),
 }
 enum Prepared {
     Add(String, Result<Box<ProbedAdd>>),
-    Verify(String, u64, Result<()>),
+    Verify(String, u64, Result<Option<Box<metadata::SourceChange>>>),
     Start(String, u64, Result<Box<PreparedDownload>>),
 }
 struct Finished {
@@ -71,6 +78,7 @@ struct Finished {
 pub(super) struct Actor {
     resources: Resources,
     limiter: RequestLimiter,
+    turns: u64,
     entries: BTreeMap<String, Entry>,
     queue: VecDeque<String>,
     submissions: HashMap<String, Submission>,
@@ -98,6 +106,8 @@ impl Actor {
         revisions: watch::Sender<u64>,
         dropped: CancellationToken,
     ) -> Result<Self> {
+        let config = resources.metadata.scheduling(None)?.resolve().await?;
+        Self::apply_limits(&resources, &limiter, config);
         resources.metadata.recover_task_states()?.resolve().await?;
         // An unavailable wallet keeps orphan markers until the next attempt; unrelated tasks can start.
         let _ = resources.metadata.reap_unused_ftp_logins()?.resolve().await;
@@ -122,6 +132,7 @@ impl Actor {
         }
         let files = FileJobs::restore(&entries);
         Ok(Self {
+            turns: 0,
             resources,
             limiter,
             entries,
@@ -146,6 +157,7 @@ impl Actor {
     }
     /// 唯一事件循环裁决操作身份，所有网络／磁盘准备放到受管理 future，期间不持管理锁。
     pub async fn run(mut self, mut commands: tokio::sync::mpsc::Receiver<Command>) -> Result<()> {
+        let wake = self.resources.metadata.admission.wake.clone();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -188,6 +200,7 @@ impl Actor {
                 finished=self.running.next(),if !self.running.is_empty()=>{if let Some(finished)=finished{self.finished(finished).await;}}
                 batch=self.batch_waits.next(),if !self.batch_waits.is_empty()=>{if let Some(batch)=batch{self.finish_batch(batch);}}
                 event=self.files.running.next(),if !self.files.running.is_empty()=>{if let Some(event)=event{self.file_finished(event).await;}}
+                _=wake.notified()=>{}
                 _=tick.tick(),if self.active()>0=>{self.observe_progress().await;}
             }
         }
@@ -200,7 +213,7 @@ impl Actor {
         for job in jobs {
             let cancel = match &job {
                 PrepareJob::Add(_, cancel)
-                | PrepareJob::Verify(_, _, cancel)
+                | PrepareJob::Verify(_, _, _, cancel)
                 | PrepareJob::Start(_, _, _, _, cancel) => cancel,
             };
             if !cancel.is_cancelled() {
@@ -213,7 +226,7 @@ impl Actor {
                 PrepareJob::Add(input, _) => {
                     Prepared::Add(input.key, Err(ServiceError::new(ErrorCode::Cancelled)))
                 }
-                PrepareJob::Verify(id, operation, _) => Prepared::Verify(id, operation, error),
+                PrepareJob::Verify(id, operation, _, _) => Prepared::Verify(id, operation, error),
                 PrepareJob::Start(id, operation, _, _, _) => {
                     Prepared::Start(id, operation, Err(ServiceError::new(ErrorCode::Cancelled)))
                 }
@@ -222,12 +235,66 @@ impl Actor {
         }
         self.waiting = retained;
     }
-    /// 每次调度最多三份运行责任，保存失败仍占槽；准备队列独立限制为四个实际 future。
+    fn apply_limits(resources: &Resources, limiter: &RequestLimiter, config: super::Scheduling) {
+        let limits = opentdm_engine::http::limit::Limits {
+            automatic: config.automatic,
+            host: config.host,
+            service: config.service,
+            account: config.account,
+            task: config.per_task,
+            mechanical: config.mechanical,
+        };
+        limiter.configure(limits);
+        resources.ftp_pool.configure(limits);
+    }
+    async fn scheduling(&mut self, update: Option<super::Scheduling>) -> Result<super::Scheduling> {
+        if self.closing {
+            return Err(ServiceError::new(ErrorCode::Closed));
+        }
+        if update.is_none() {
+            return Ok(self.resources.metadata.admission.config());
+        }
+        let config = self
+            .resources
+            .metadata
+            .scheduling(update)?
+            .resolve()
+            .await?;
+        Self::apply_limits(&self.resources, &self.limiter, config);
+        Ok(config)
+    }
+    /// 每四轮给最早入队者一次机会。准备、运行与保存失败共用同一任务槽。
     fn schedule(&mut self) {
-        while !self.closing && self.active() < 3 {
-            let Some(id) = self.queue.pop_front() else {
+        while !self.closing && !self.queue.is_empty() {
+            let admission = &self.resources.metadata.admission;
+            let available = admission.available();
+            if !available.contains(&true) {
+                break;
+            }
+            self.queue.retain(|id| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|entry| entry.view.state == "queued" && entry.activity.is_none())
+            });
+            let fifo = self.turns % 4 == 3;
+            let next = self
+                .queue
+                .iter()
+                .enumerate()
+                .filter_map(|(index, id)| {
+                    let view = &self.entries[id].view;
+                    let rank = if fifo { 0 } else { 2 - view.priority };
+                    available[view.protocol as usize].then_some((rank, index, view.protocol))
+                })
+                .min_by_key(|(rank, _, _)| *rank);
+            let Some((_, index, protocol)) = next else {
                 break;
             };
+            let Some(slot) = admission.reserve(protocol) else {
+                continue;
+            };
+            self.turns = self.turns.wrapping_add(1);
+            let id = self.queue.remove(index).unwrap();
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
@@ -238,9 +305,11 @@ impl Actor {
             let operation = entry.operation;
             let cancel = CancellationToken::new();
             entry.view.operation = Some(Operation::Preparing);
-            entry.view.running_connections = Some(entry.view.connections);
+            let connections = entry.view.connections.min(admission.config().per_task);
+            entry.view.running_connections = Some(connections);
             entry.activity = Some(Activity {
                 operation,
+                _slot: Some(slot),
                 phase: Phase::Starting,
                 cancel: cancel.clone(),
                 pause: false,
@@ -255,7 +324,7 @@ impl Actor {
                 id,
                 operation,
                 entry.view.generation as i64,
-                entry.view.connections,
+                connections,
                 cancel,
             ));
             self.changed();
@@ -277,8 +346,9 @@ impl Actor {
                                     .map(Box::new),
                             )
                         }
-                        PrepareJob::Verify(id, operation, cancel) => {
-                            let result = prepare::verify_task(id.clone(), resources, cancel).await;
+                        PrepareJob::Verify(id, operation, renewal, cancel) => {
+                            let result =
+                                prepare::verify_task(id.clone(), renewal, resources, cancel).await;
                             Prepared::Verify(id, operation, result)
                         }
                         PrepareJob::Start(id, operation, generation, connections, cancel) => {
@@ -303,11 +373,16 @@ impl Actor {
         match command {
             Command::AddBatch(input, reply) => self.add_batch(input, reply).await,
             Command::ControlBatch(input, reply) => self.control_batch(input, reply).await,
+            Command::Cloud(input, reply) => self.add_validated(*input, reply).await,
             Command::Add(input, reply) => self.add(input, reply).await,
             Command::Pause(id, reply) => self.pause(&id, reply).await,
             Command::Resume(id, retry, reply) => self.resume(id, retry, reply),
-            Command::Connections(id, value, reply) => {
-                let result = self.connections(&id, value).await;
+            Command::Renew(request, reply) => {
+                self.verify_for_queue(request.id.clone(), QueueAction::Renew(request), reply);
+            }
+            Command::Scheduling(update, reply) => reply.send(self.scheduling(update).await),
+            Command::Connections(id, value, priority, reply) => {
+                let result = self.connections(&id, value, priority).await;
                 reply.send(result);
             }
             Command::List(reply) => reply.send(Ok(TaskSnapshot {
@@ -346,6 +421,9 @@ impl Actor {
                 return;
             }
         };
+        self.add_validated(input, reply).await;
+    }
+    async fn add_validated(&mut self, input: ValidatedAdd, reply: Reply<AddResult>) {
         if let Some(existing) = self.submissions.get_mut(&input.key) {
             if existing.fingerprint == input.fingerprint {
                 existing.replies.push(reply);
@@ -389,8 +467,16 @@ impl Actor {
         );
         self.waiting.push_back(PrepareJob::Add(input, cancel));
     }
-    /// 手动继续／重试不直接启传，先通过共享准备入口校验；保存失败的存活写者先重试保存。
     fn resume(&mut self, id: String, retry: bool, reply: Reply<()>) {
+        let action = if retry {
+            QueueAction::Retry
+        } else {
+            QueueAction::Resume
+        };
+        self.verify_for_queue(id, action, reply);
+    }
+    /// 继续、重试与换链共用四路准备额度、取消令牌及删除屏障。
+    fn verify_for_queue(&mut self, id: String, action: QueueAction, reply: Reply<()>) {
         if self.closing {
             reply.send(Err(ServiceError::new(ErrorCode::Closed)));
             return;
@@ -399,21 +485,41 @@ impl Actor {
             reply.send(Err(ServiceError::new(ErrorCode::NotFound)));
             return;
         };
-        if retry && entry.view.state == "finalizing" && entry.view.error.is_some() {
+        let state = entry.view.state.as_str();
+        if matches!(action, QueueAction::Retry)
+            && state == "finalizing"
+            && entry.view.error.is_some()
+        {
             self.retry_publication(id, reply);
             return;
         }
-        if entry.activity.is_some() || entry.view.state != if retry { "failed" } else { "paused" } {
+        let allowed = match &action {
+            QueueAction::Resume => state == "paused",
+            QueueAction::Retry => state == "failed",
+            QueueAction::Renew(request) => {
+                matches!(state, "paused" | "failed")
+                    && entry.view.plain_http
+                    && request.generation == entry.view.generation
+            }
+        };
+        if entry.activity.is_some() || !allowed {
             reply.send(Err(ServiceError::new(ErrorCode::InvalidState)));
             return;
         }
+        let renewal = match action {
+            QueueAction::Renew(request) => Some(request),
+            _ => None,
+        };
         entry.operation += 1;
         let operation = entry.operation;
         let cancel = CancellationToken::new();
         entry.view.operation = Some(Operation::Preparing);
         entry.activity = Some(Activity {
             operation,
-            phase: Phase::Verifying,
+            _slot: None,
+            phase: Phase::Verifying {
+                renewal: renewal.is_some(),
+            },
             cancel: cancel.clone(),
             pause: false,
             action: Some(reply),
@@ -424,7 +530,7 @@ impl Actor {
             held: None,
         });
         self.waiting
-            .push_back(PrepareJob::Verify(id, operation, cancel));
+            .push_back(PrepareJob::Verify(id, operation, renewal, cancel));
         self.changed();
     }
     /// 暂停准备／运行都先取消生产；只有实际保存与终态提交成功后才答复等待者。
@@ -465,11 +571,15 @@ impl Actor {
         reply.send(result);
     }
     /// 连接偏好写库后才更新投影，本轮实际配置由 begin_execution 固定。
-    async fn connections(&mut self, id: &str, value: u8) -> Result<()> {
+    async fn connections(&mut self, id: &str, value: u8, priority: Option<u8>) -> Result<()> {
         if self.closing {
             return Err(ServiceError::new(ErrorCode::Closed));
         }
-        if !(1..=32).contains(&value) {
+        let cloud = self
+            .entries
+            .get(id)
+            .is_some_and(|e| e.view.provider.is_some());
+        if priority.is_some_and(|p| p > 2) || !(1..=if cloud { 48 } else { 32 }).contains(&value) {
             return Err(ServiceError {
                 code: ErrorCode::InvalidInput,
                 field: Some("connections"),
@@ -477,14 +587,20 @@ impl Actor {
         }
         self.resources
             .metadata
-            .set_task_connections(id.to_owned(), value)?
+            .set_task_connections(id.to_owned(), value, priority)?
             .resolve()
             .await?;
-        self.entries
+        let view = &mut self
+            .entries
             .get_mut(id)
             .ok_or(ServiceError::new(ErrorCode::NotFound))?
-            .view
-            .connections = value;
+            .view;
+        view.connections = value;
+        if let Some(priority) = priority {
+            view.priority = priority;
+            self.limiter.priority(id, priority);
+            self.resources.ftp_pool.priority(id, priority);
+        }
         self.changed();
         Ok(())
     }
@@ -572,6 +688,7 @@ impl Actor {
                         },
                     };
                     let registration = metadata::Registration {
+                        cloud: input.cloud.map(|binding| *binding),
                         hls_segments: match &prepared.source {
                             super::prepare::Origin::Hls(source) => Some(source.segment_lengths()),
                             _ => None,
@@ -646,7 +763,12 @@ impl Actor {
         }
     }
     /// 验证成功只入队；准备期间被暂停时，取消继续回执但确认任务仍可靠暂停。
-    async fn verified(&mut self, id: String, operation: u64, result: Result<()>) {
+    async fn verified(
+        &mut self,
+        id: String,
+        operation: u64,
+        result: Result<Option<Box<metadata::SourceChange>>>,
+    ) {
         let Some(mut activity) = self.take_activity(&id, operation) else {
             return;
         };
@@ -664,18 +786,24 @@ impl Actor {
                 self.persist_current(&id, "paused", None).await.map(|_| ())
             }
         } else {
-            match result {
-                Ok(()) => self.persist_current(&id, "queued", None).await.map(|_| {
-                    self.queue.push_back(id.clone());
-                }),
+            let queued = match result {
+                Ok(Some(change)) => self.commit_renewal(*change).await,
+                Ok(None) => self.persist_current(&id, "queued", None).await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            match &queued {
+                Ok(()) => self.queue.push_back(id.clone()),
                 Err(error) => {
                     if let Some(entry) = self.entries.get_mut(&id) {
                         entry.view.operation = None;
-                        entry.view.error = Some(error.code);
+                        // 候选地址的错误由换链窗口展示，原任务继续显示自己的诊断。
+                        if matches!(activity.phase, Phase::Verifying { renewal: false }) {
+                            entry.view.error = Some(error.code);
+                        }
                     }
-                    Err(error)
                 }
             }
+            queued
         };
         if let Some(reply) = activity.action.take() {
             reply.send(if pause {
@@ -689,8 +817,27 @@ impl Actor {
         }
         self.changed();
     }
+    /// 只在准备结果通过操作代次和取消检查后才交给元数据线程。
+    async fn commit_renewal(&mut self, change: metadata::SourceChange) -> Result<()> {
+        let resumable = change.source.can_resume();
+        let row = self
+            .resources
+            .metadata
+            .renew_source(change)?
+            .resolve()
+            .await?;
+        self.replace_view(&row);
+        if let Some(entry) = self.entries.get_mut(&row.id) {
+            entry.view.resumable = Some(resumable);
+        }
+        Ok(())
+    }
     /// 真正运行前重新核对来源与文件，准备阶段占用同一个活动槽位，不能在此额外扩容。
     async fn started(&mut self, id: String, operation: u64, result: Result<PreparedDownload>) {
+        if result.is_err() || self.files.removing.contains_key(&id) {
+            self.limiter.finish(&id);
+            self.resources.ftp_pool.finish(&id);
+        }
         let Some(mut activity) = self.take_activity(&id, operation) else {
             return;
         };
@@ -759,6 +906,8 @@ impl Actor {
     }
     /// 停止结果先核对保存，再提交 paused／failed／finalizing；保存失败保留运行器和文件锁。
     async fn finished(&mut self, event: Finished) {
+        self.limiter.finish(&event.id);
+        self.resources.ftp_pool.finish(&event.id);
         let Some(mut activity) = self.take_activity(&event.id, event.operation) else {
             return;
         };
@@ -1012,7 +1161,7 @@ impl Actor {
             entry.view.resumable = resumable;
         }
     }
-    /// 仅活动时采样最多三份写者状态；空闲没有常驻轮询或无意义 revision 增长。
+    /// 仅活动时采样写者状态；空闲没有常驻轮询或无意义 revision 增长。
     async fn observe_progress(&mut self) {
         let mut changed = false;
         let ids: Vec<_> = self
@@ -1047,8 +1196,21 @@ impl Actor {
                         }
                     }
                     changed |= entry.view.chunks != chunks || entry.view.backoff != backoff;
-                    let working = chunks.iter().filter(|s| **s == "transferring").count() as u8;
-                    let waiting = chunks.iter().filter(|s| **s == "waitingResource").count() as u8;
+                    let pool = if matches!(entry.view.protocol, super::scheduling::Protocol::Ftp) {
+                        &self.resources.ftp_pool
+                    } else {
+                        &self.limiter
+                    };
+                    let reserved = chunks.iter().filter(|s| **s == "transferring").count() as u8;
+                    // FTP、HLS 的区间预约覆盖整个工作期，包括等待协议池的时间。
+                    let working = match entry.view.protocol {
+                        super::scheduling::Protocol::Ftp | super::scheduling::Protocol::Hls => {
+                            reserved.min(pool.task_transfers(&id))
+                        }
+                        _ => reserved,
+                    };
+                    let waiting = reserved - working
+                        + chunks.iter().filter(|s| **s == "waitingResource").count() as u8;
                     entry.view.chunks = chunks;
                     entry.view.backoff = backoff;
                     let resumable = plan.resumable();
@@ -1069,6 +1231,7 @@ impl Actor {
                         entry.view.speed,
                         entry.view.resumable,
                     ) != (working, waiting, speed, Some(resumable));
+                    pool.sample(&id, speed, backoff.0);
                     entry.view.working = working;
                     entry.view.waiting = waiting;
                     entry.view.speed = speed;
@@ -1115,7 +1278,7 @@ impl Actor {
                 entry
                     .activity
                     .as_ref()
-                    .is_some_and(|activity| activity.phase != Phase::Verifying)
+                    .is_some_and(|activity| !matches!(activity.phase, Phase::Verifying { .. }))
             })
             .count()
     }

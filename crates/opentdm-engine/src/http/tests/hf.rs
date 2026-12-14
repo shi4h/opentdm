@@ -227,6 +227,31 @@ async fn hf_restore_and_origin_evidence() {
         .unwrap()
         .hf_locator()
         .unwrap();
+    // 固定来源重新探测后，原断点只读后缀，入口不再解析可变分支。
+    let restored = engine.probe_registered(&locator, &cancel).await.unwrap();
+    let mut transfer = engine
+        .transfer(
+            TransferRequest {
+                source: restored,
+                range: ByteRange { start: 0, end: 2 },
+                received_prefix: 1,
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+    let mut byte = [0];
+    assert!(matches!(
+        transfer.next(&mut byte).await.unwrap(),
+        StreamEvent::Data {
+            offset: 1,
+            length: 1
+        }
+    ));
+    assert_eq!(byte, [b'b']);
+    assert!(matches!(
+        transfer.next(&mut byte).await.unwrap(),
+        StreamEvent::Complete
+    ));
     for (mode_value, expected) in [
         (1, Failure::SourceChanged),
         (2, Failure::SourceChanged),

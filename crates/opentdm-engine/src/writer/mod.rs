@@ -2,7 +2,7 @@
 mod actor;
 mod budget;
 mod types;
-pub use actor::{StealRequest, WriteRequest, Writer, WriterClient};
+pub use actor::{ReadBlock, StealRequest, WriteRequest, Writer, WriterClient};
 pub use budget::*;
 pub use types::*;
 

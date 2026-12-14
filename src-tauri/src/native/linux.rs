@@ -21,6 +21,12 @@ pub fn directory(_owner: isize, current: String) -> Result<String> {
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default())
 }
+pub fn player_file(_owner: isize) -> Result<Option<PathBuf>> {
+    Ok(FileDialog::new()
+        .set_title("选择外部播放器程序")
+        .set_directory("/usr/bin")
+        .pick_file())
+}
 /// 选择 `.torrent` 文件；用户取消返回 None。
 pub fn torrent_file(_owner: isize) -> Result<Option<PathBuf>> {
     Ok(FileDialog::new()
@@ -87,4 +93,25 @@ pub fn window_owner(_window: &tauri::Window) -> isize {
 /// 用户数据主目录，遵循 `$XDG_DATA_HOME`，缺省 `~/.local/share`。
 pub fn data_home() -> Option<PathBuf> {
     dirs::data_dir()
+}
+
+/// 缺少自动音频输出组件会导致 WebKit 在初始化媒体管线时卡住。
+#[cfg(target_os = "linux")]
+pub async fn media_available() -> bool {
+    static AVAILABLE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *AVAILABLE
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                use std::process::{Command, Stdio};
+                Command::new("/usr/bin/gst-inspect-1.0")
+                    .arg("autoaudiosink")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_or(true, |status| status.success())
+            })
+            .await
+            .unwrap_or(true)
+        })
+        .await
 }

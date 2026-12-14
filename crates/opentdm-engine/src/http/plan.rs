@@ -5,7 +5,7 @@ use std::sync::{
 };
 use tokio::sync::Semaphore;
 
-/// 同一计划的 worker 共用本轮槽位；区间集合只因工作窃取“拆分”而增长，总数不超过 32。
+/// 同一计划的 worker 共用本轮槽位；区间集合只因工作窃取“拆分”而增长，总数不超过 48。
 struct RangeObserver {
     quota: Arc<AtomicBool>,
     retry: tokio::sync::watch::Receiver<RetrySnapshot>,
@@ -42,7 +42,8 @@ impl DownloadPlan {
         connections: u8,
         layout: Vec<ByteRange>,
     ) -> Result<Self> {
-        if !(1..=32).contains(&connections) || !tiles(&layout, source.size) {
+        let maximum = if source.cloud.is_some() { 48 } else { 32 };
+        if !(1..=maximum).contains(&connections) || !tiles(&layout, source.size) {
             return Err(Error::new(Stage::Input, Failure::InvalidInput));
         }
         if !source.can_resume() && layout.len() > 1 {
@@ -106,7 +107,9 @@ impl DownloadPlan {
     }
     /// 有空闲槽位说明没有区间在排队，此时窃取不会与排队区间争抢连接。
     pub fn has_idle_slot(&self) -> bool {
-        self.source.can_resume() && self.slots.available_permits() > 0
+        self.source.can_resume()
+            && self.slots.available_permits() > 0
+            && (self.source.cloud.is_some() || self.slots().len() < 32)
     }
     /// 写入协调者已拆分账本后同步缩短受害区间并登记新区间，之后受害区间的传输读到新边界即完成。
     pub fn apply_split(&self, split: &crate::transfer::Split) {
@@ -167,7 +170,7 @@ impl DownloadPlan {
     }
 }
 
-/// 布局按起点排序后必须无缝覆盖整个来源，且区间非空、总数不超过 32。
+/// 布局按起点排序后必须无缝覆盖整个来源，且区间非空、总数不超过 48。
 pub(super) fn tiles(layout: &[ByteRange], size: u64) -> bool {
     let mut sorted = layout.to_vec();
     sorted.sort_by_key(|range| range.start);
@@ -178,7 +181,7 @@ pub(super) fn tiles(layout: &[ByteRange], size: u64) -> bool {
         }
         end = range.end;
     }
-    end == size && sorted.len() <= 32
+    end == size && sorted.len() <= 48
 }
 
 impl crate::transfer::RangedPlan for DownloadPlan {
@@ -199,6 +202,12 @@ impl crate::transfer::RangedPlan for DownloadPlan {
     }
     fn apply_split(&self, split: &crate::transfer::Split) {
         DownloadPlan::apply_split(self, split)
+    }
+    fn playback(&self, urgent: bool) {
+        self.engine.limiter().playback(urgent);
+    }
+    fn write_pressure(&self) {
+        self.engine.limiter().pressure();
     }
     fn connections(&self) -> u8 {
         DownloadPlan::connections(self)

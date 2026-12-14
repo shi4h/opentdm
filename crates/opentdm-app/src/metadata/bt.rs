@@ -194,7 +194,7 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
 
 fn write_trackers(db: &Connection, id: &str, urls: &[String]) -> Result<()> {
     let plain = serde_json::to_vec(urls).map_err(|_| Error::InvalidInput)?;
-    let cipher = super::credentials::trackers::seal(db, id, &plain)?;
+    let cipher = super::credentials::vault::Vault::Trackers.seal(db, id, &plain)?;
     db.execute("INSERT INTO bt_trackers(task_id,cipher) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET cipher=excluded.cipher", params![id,cipher])?;
     Ok(())
 }
@@ -244,7 +244,7 @@ impl MetadataClient {
                 .optional()?;
             cipher
                 .map(|c| {
-                    let plain = super::credentials::trackers::open(db, &id, c)?;
+                    let plain = super::credentials::vault::Vault::Trackers.open(db, &id, c)?;
                     serde_json::from_slice(&plain).map_err(|_| Error::CorruptDatabase)
                 })
                 .transpose()

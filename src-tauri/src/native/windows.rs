@@ -68,6 +68,12 @@ pub fn directory(owner: isize, current: String) -> Result<String> {
 }
 /// 选择 `.torrent` 文件；用户取消返回 None，系统调用失败返回错误。
 pub fn torrent_file(owner: isize) -> Result<Option<std::path::PathBuf>> {
+    pick_file(owner, false)
+}
+pub fn player_file(owner: isize) -> Result<Option<std::path::PathBuf>> {
+    pick_file(owner, true)
+}
+fn pick_file(owner: isize, player: bool) -> Result<Option<std::path::PathBuf>> {
     apartment(|| unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -75,8 +81,12 @@ pub fn torrent_file(owner: isize) -> Result<Option<std::path::PathBuf>> {
             dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR,
         )?;
         let filters = [windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC {
-            pszName: w!("种子文件"),
-            pszSpec: w!("*.torrent"),
+            pszName: if player {
+                w!("播放器程序")
+            } else {
+                w!("种子文件")
+            },
+            pszSpec: if player { w!("*.exe") } else { w!("*.torrent") },
         }];
         dialog.SetFileTypes(&filters)?;
         if let Err(err) = dialog.Show(Some(HWND(owner as _))) {

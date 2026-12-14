@@ -20,6 +20,7 @@ pub enum ErrorCode {
     TargetUnavailable,
     RecoveryUnavailable,
     SourceChanged,
+    SourceSizeMismatch,
     CredentialUnavailable,
     InvalidToken,
     TokenRequired,
@@ -30,6 +31,11 @@ pub enum ErrorCode {
     HfNotFound,
     InvalidMetadata,
     HashMismatch,
+    DiskSpace,
+    CloudConsent,
+    CloudDirect,
+    CloudSpace,
+    CloudLogin,
     Network,
     FileFailed,
     SaveFailed,
@@ -83,6 +89,15 @@ pub struct AddRequest {
     pub filename: Option<String>,
     pub connections: Option<u8>,
 }
+/// 绑定打开对话框时看到的代次，防止旧确认覆盖后来保存的进度。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewRequest {
+    pub id: String,
+    pub generation: u64,
+    pub url: String,
+    pub restart: bool,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddResult {
     pub id: String,
@@ -102,6 +117,11 @@ pub enum Conversion {
 }
 #[derive(Debug, Clone)]
 pub struct TaskView {
+    pub priority: u8,
+    pub(crate) protocol: super::scheduling::Protocol,
+    pub provider: Option<crate::metadata::cloud::Provider>,
+    pub group: Option<String>,
+    pub plain_http: bool,
     pub conversion: Option<Conversion>,
     pub chunks: Vec<&'static str>,
     pub backoff: (u8, u8, u8, u64),
@@ -156,6 +176,11 @@ pub struct CompletionCandidate {
 pub(crate) fn view(row: &metadata::TaskRow) -> TaskView {
     let runtime = row.runtime.as_ref();
     TaskView {
+        priority: row.priority,
+        protocol: super::scheduling::Protocol::of(&row.source_locator),
+        provider: metadata::cloud::Binding::provider(&row.source_locator),
+        group: metadata::cloud::Binding::group(&row.source_locator),
+        plain_http: runtime.is_some() && metadata::plain_http(&row.source_locator),
         conversion: None,
         chunks: Vec::new(),
         backoff: (0, 0, 0, 0),
@@ -264,6 +289,11 @@ pub(crate) fn summary(row: metadata::TaskSummary) -> TaskView {
     let missing = row.filename.is_none();
     let operation = (row.state == "queued").then_some(Operation::Waiting);
     TaskView {
+        priority: row.priority,
+        protocol: row.protocol,
+        provider: row.provider,
+        group: row.group,
+        plain_http: !missing && row.plain_http,
         conversion: None,
         chunks: Vec::new(),
         backoff: (0, 0, 0, 0),

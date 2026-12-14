@@ -39,6 +39,10 @@ pub trait RangedPlan: Send + Sync {
     fn apply_split(&self, split: &Split);
     /// 本轮偏好并发，实际活动数还受来源能力与共享额度约束。
     fn connections(&self) -> u8;
+    /// 慢写入反馈只交给本轮来源实际使用的请求池。
+    fn write_pressure(&self) {}
+    /// 播放缺口临时提升请求权重，保留用户设置的优先级。
+    fn playback(&self, _urgent: bool) {}
     /// 按逻辑区间排序的实际状态，供调度与界面采样。
     fn range_activity(&self) -> Vec<(&'static str, Option<RetrySnapshot>)>;
     /// 预约一个区间并等待本轮槽位；同一区间不得同时被两个调用方持有。

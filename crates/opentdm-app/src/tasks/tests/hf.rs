@@ -181,7 +181,7 @@ async fn hf_task_publishes_only_verified_bytes() {
     for correct in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let store = MetadataStore::open(temp.path().join("data-v2")).unwrap();
-        let cdn = server(false).await;
+        let cdn = payload_server(false, crate::media::wave(65536)).await;
         let bytes = &cdn.control.data;
         let oid = if correct {
             format!("{:x}", Sha256::digest(bytes.as_slice()))
@@ -220,7 +220,8 @@ async fn hf_task_publishes_only_verified_bytes() {
         let id = client.add(input()).await.unwrap().id;
         let final_path = temp.path().join("file.bin");
         if correct {
-            wait_task(&client, &id, |v| v.state == "completed").await;
+            let done = wait_task(&client, &id, |v| v.state == "completed").await;
+            media::verify(&store, &done, bytes).await;
             assert_eq!(fs::read(&final_path).unwrap(), bytes.as_slice());
         } else {
             wait_task(&client, &id, |v| v.error == Some(ErrorCode::HashMismatch)).await;

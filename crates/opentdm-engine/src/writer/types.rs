@@ -53,6 +53,14 @@ pub trait WriteTarget: Send + 'static {
     fn actual_length(&mut self) -> std::result::Result<u64, IoFailure>;
     /// 同步完成所有输入字节或明确失败；短写由平台适配器循环处理。
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> std::result::Result<(), IoFailure>;
+    /// 可选的有界读取，调用方已根据本线程的写入账本裁剪长度。
+    fn read_at(
+        &mut self,
+        _offset: u64,
+        _bytes: &mut [u8],
+    ) -> std::result::Result<usize, IoFailure> {
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
+    }
     /// 只在操作系统确认文件同步后返回成功，不能用内存状态替代。
     fn sync_all(&mut self) -> std::result::Result<(), IoFailure>;
 }
@@ -72,7 +80,7 @@ pub struct WriterPlan {
     pub ranges: Vec<RangeProgress>,
 }
 impl WriterPlan {
-    /// 恢复计划必须来自已核验数据库；布局覆盖全文件，最多 32 个非空且不重叠区间，序号顺序可因拆分而不同于文件顺序。
+    /// 恢复计划必须来自已核验数据库；布局覆盖全文件，最多 48 个非空且不重叠区间，序号顺序可因拆分而不同于文件顺序。
     pub(super) fn validate(&self) -> Result<()> {
         if self.task_id.is_empty()
             || self.task_id.len() > 128
@@ -85,7 +93,7 @@ impl WriterPlan {
             || self.file_identity.is_empty()
             || self.file_identity.len() > 256
             || self.total_size > MAX_BYTES
-            || self.ranges.len() > 32
+            || self.ranges.len() > 48
         {
             return Err(Error::InvalidPlan);
         }

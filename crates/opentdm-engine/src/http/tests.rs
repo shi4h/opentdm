@@ -178,6 +178,38 @@ fn whole(engine: &HttpEngine, source: Source, cancel: CancellationToken) -> Tran
         .unwrap()
 }
 
+/// 允许替换签名，资源路径、业务参数和强版本证据仍须一致。
+#[tokio::test]
+async fn renewal_requires_matching_resource_and_strong_validator() {
+    let server = server(|request| {
+        let etag = if request.target.contains("sig=weak") {
+            Some("W/\"same\"")
+        } else {
+            Some("\"same\"")
+        };
+        ranged(request, b"sample", etag)
+    })
+    .await;
+    let engine = engine();
+    let cancel = CancellationToken::new();
+    let old = format!("{}?object=1&sig=old", server.url);
+    let digest = engine.probe(&old, &cancel).await.unwrap().identity_digest();
+    for (suffix, accepted) in [
+        ("?object=1&sig=new", true),
+        ("?object=2&sig=new", false),
+        ("?object=1", false),
+        ("?object=1&sig=one&sig=two", false),
+        ("/other?object=1&sig=new", false),
+        ("?object=1&sig=weak", false),
+    ] {
+        let candidate = engine
+            .probe(&format!("{}{suffix}", server.url), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(candidate.verifies_previous(&old, &digest), accepted);
+    }
+}
+
 /// 本地 GET 探测和 16 个初始逻辑区间的字节精确拼接，实际并发偏好不影响区间布局。
 #[tokio::test]
 async fn real_get_ranges_and_connection_preferences() {

@@ -1,3 +1,4 @@
+import { installPlayback, isMedia } from './playback.js';
 import { desktop } from './bridge/desktop.js';
 import { createWindowLifecycle } from './bridge/lifecycle.js';
 import { bytes, remaining, taskState, retryNotice, transferMetrics } from './format.js';
@@ -7,7 +8,11 @@ import { setText, setProperty, setAttribute } from './dom-text.js';
 import { controlPresentation } from './control-presentation.js';
 import { applicable } from './control-model.js';
 import { installHFCredentials } from './hf-credentials.js';
+import { installDrive, installGroups } from './cloud-files.js';
+import { installCloudPanel } from './cloud-panel.js';
+import { installScheduling } from './scheduling.js';
 import { installConnectionsDialog } from './connections.js';
+import { installRenewDialog } from './renew-source.js';
 import { installAddForm } from './add-form.js';
 import { createControlSelection } from './control-model.js';
 import { installBatchControls } from './batch-controls.js';
@@ -93,6 +98,7 @@ const ICONS = {
   ],
   play: [{ d: 'm6.5 4.8 8.5 5.2-8.5 5.2V4.8Z' }],
   retry: [{ d: 'M15.5 10a5.5 5.5 0 1 1-1.6-3.9M15.5 4.5v3.2h-3.2' }],
+  link: [{ d: 'm8 12 4-4m-3-2 2-2a3.54 3.54 0 0 1 5 5l-2 2m-3 3-2 2a3.54 3.54 0 0 1-5-5l2-2' }],
   folder: [{ d: 'M3.5 6a1.5 1.5 0 0 1 1.5-1.5h3.3l1.7 1.8H15a1.5 1.5 0 0 1 1.5 1.5v6.7A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5V6Z' }],
   info: [
     { tag: 'circle', cx: '10', cy: '10', r: '6.8' },
@@ -510,7 +516,7 @@ function updateStandardCard(card, task) {
   metaNote.classList.toggle('danger', tone === 'danger');
 
   const sig = [
-    task.state, task.operation, task.removing, pending, locked,
+    task.state, task.operation, task.removing, pending, locked, task.canRenew, task.connections,
     openingDetails, locatingID === task.id, snapshot.closing, snapshot.storageError,
     pendingActions.size > 0, batchControls.busy, task.restart,
   ].join('|');
@@ -518,6 +524,12 @@ function updateStandardCard(card, task) {
   if (card._actionSig !== sig) {
     card._actionSig = sig;
     actions.replaceChildren();
+    if (isMedia(task.filename) && !task.removing && task.state !== 'queued') {
+      actions.append(makeActionButton({
+        icon: 'video', title: '播放', disabled: locked,
+        onClick: () => playback.open(standardTaskById(task.id)),
+      }));
+    }
     if (['queued', 'downloading'].includes(task.state)) {
       actions.append(makeActionButton({
         label: pending === 'Pause' || task.operation === 'pausing' ? '暂停中…' : '暂停',
@@ -560,6 +572,18 @@ function updateStandardCard(card, task) {
       onClick: () => openDetailsFor(standardTaskById(task.id)),
     }));
 
+    if (task.group && ['paused', 'failed'].includes(task.state)) {
+      actions.append(makeActionButton({
+        icon: 'link', title: '切换网盘账号', disabled: locked,
+        onClick: () => openDrive({ task: standardTaskById(task.id), done: () => { showFeedback('账号已核对，请继续或重试任务。', false); refresh(); } }),
+      }));
+    }
+    if (task.canRenew) {
+      actions.append(makeActionButton({
+        icon: 'link', title: '更换下载地址', disabled: locked,
+        onClick: () => renewDialog.openFor(standardTaskById(task.id)),
+      }));
+    }
     if (!['completed', 'finalizing'].includes(task.state)) {
       actions.append(makeActionButton({
         icon: 'sliders',
@@ -635,6 +659,10 @@ function updateBtCard(card, row) {
     seedText.textContent = '做种';
     seedLabel.append(seedBox, seedText);
     actions.append(seedLabel);
+    actions.append(makeActionButton({
+      icon: 'video', title: '选择文件播放', disabled: busy,
+      onClick: () => playback.open(btController.getRows().find(r => r.id === row.id), true),
+    }));
 
     if (row.state === 'downloading') {
       actions.append(makeActionButton({
@@ -737,6 +765,13 @@ function renderBatchBar() {
   }
 }
 
+const groupRows = installGroups(renderList, (action, id) => {
+  if (batchControls.busy || snapshot.closing || snapshot.storageError || pendingActions.size) return;
+  const tasks = snapshot.tasks.filter(task => task.group === id && applicable(task, action));
+  if (action === 'Remove') batchControls.confirmRemoval(tasks);
+  else batchControls.run(action, tasks);
+});
+
 function renderList() {
   const scrollTop = tableArea.scrollTop;
   checked.reconcile(snapshot.tasks);
@@ -764,6 +799,9 @@ function renderList() {
     query: searchQuery,
   });
 
+  const visibleCount = visibleItems.length;
+  const ordered = groupRows(snapshot.tasks, visibleItems, Boolean(batchControls.busy || snapshot.closing || snapshot.storageError || pendingActions.size));
+  visibleItems = ordered.filter(item => !item.header);
   const visibleUidSet = new Set(visibleItems.map(item => item.uid));
   for (const [uid, card] of cards) {
     if (!visibleUidSet.has(uid)) setProperty(card, 'hidden', true);
@@ -771,12 +809,19 @@ function renderList() {
 
   const tabStop = visibleItems.some(item => item.uid === selectedUID) ? selectedUID : visibleItems[0]?.uid;
 
-  for (const item of visibleItems) {
+  let order = 0;
+  for (const item of ordered) {
+    if (item.header) {
+      if (!item.header.isConnected) taskListEl.append(item.header);
+      item.header.style.order = order++;
+      continue;
+    }
     let card = cards.get(item.uid);
     if (!card) {
       card = createCardSkeleton(item);
       taskListEl.append(card);
     }
+    card.style.order = order++;
     setProperty(card, 'hidden', false);
     setProperty(card, 'tabIndex', item.uid === tabStop ? 0 : -1);
     card.classList.toggle('selected', item.uid === selectedUID);
@@ -784,13 +829,13 @@ function renderList() {
     else updateBtCard(card, item.bt);
   }
 
-  setText(document.querySelector('#visible-count'), String(visibleItems.length));
+  setText(document.querySelector('#visible-count'), String(visibleCount));
 
   // 空状态文案按真实场景区分：未接入 / 搜索无结果 / 当前分类无任务 / 全局空态
   const empty = document.querySelector('#empty-state');
   const totalAll = snapshot.tasks.length + btRows.length;
-  setProperty(empty, 'hidden', visibleItems.length > 0);
-  if (visibleItems.length === 0) {
+  setProperty(empty, 'hidden', visibleCount > 0);
+  if (visibleCount === 0) {
     if (!available) {
       setText(document.querySelector('#empty-title'), '下载服务尚未就绪');
       setText(document.querySelector('#empty-desc'), serviceMessage);
@@ -815,6 +860,7 @@ function renderList() {
 
 function render() {
   const btRows = btController.getRows();
+  playback.update();
   // 有 BT 任务时展示轻量“全部 / 常规 / BT”切换，无 BT 时隐藏减少干扰
   const protocolTabs = document.querySelector('#protocol-tabs');
   setProperty(protocolTabs, 'hidden', btRows.length === 0);
@@ -909,7 +955,10 @@ document.querySelector('#resume').addEventListener('click', () => runBatchAction
 document.querySelector('#retry').addEventListener('click', () => runBatchAction('Retry'));
 document.querySelector('#remove').addEventListener('click', () => runBatchAction('Remove'));
 
+const openCloud = installCloudPanel(desktop, () => snapshot.closing || !available);
+const openDrive = installDrive(desktop, openCloud);
 const addForm = installAddForm({
+  openDrive,
   addDownload: desktop.addDownload,
   addDownloads: desktop.addDownloads,
   btChooseTorrent: desktop.btChooseTorrent,
@@ -924,7 +973,23 @@ const addForm = installAddForm({
   refresh,
 });
 
+const renewDialog = installRenewDialog({
+  call: desktop.renewTaskSource,
+  isClosing: () => snapshot.closing || !available,
+  add: source => addForm.open({ source }),
+  changed: notice => { showFeedback(notice, false); refresh(); },
+});
+
+const playback = installPlayback(desktop.playback, showFeedback, {
+  lookup: (id, bt) => bt ? btController.getRows().find(row => row.id === id) : standardTaskById(id),
+  control: (task, bt, action) => bt
+    ? btController.runControl(task, action === 'Pause' ? 'pause' : 'start')
+    : controlSingleTask(task, action),
+});
 settingsModal = installHFCredentials({
+  playback,
+  openSchedule: installScheduling(desktop.scheduling, showFeedback),
+  openCloud,
   read: desktop.readHfCredentialStatus,
   save: token => desktop.saveHfToken({ token }),
   clear: desktop.clearHfToken,
@@ -963,6 +1028,7 @@ function disposeMain() {
 const lifecycle = createWindowLifecycle({
   subscriptions: [
     desktop.onShutdownStarted(reason => {
+      if (!reason) playback.shutdown();
       shutdownPhase = reason || 'saving';
       snapshot.closing = true;
       setProperty(document.querySelector('#retry-close'), 'hidden', reason !== 'saveFailed');

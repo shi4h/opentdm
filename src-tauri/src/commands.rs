@@ -2,6 +2,7 @@ use crate::{
     desktop::{self, DesktopError, DesktopState, DetailSelection},
     native, projection,
 };
+use opentdm_app::metadata::cloud::{Action, CloudError, Panel};
 use opentdm_app::tasks::{self, AddRequest, BatchAddRequest, BatchControlRequest, ErrorCode};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -20,12 +21,69 @@ pub struct TokenRequest {
 }
 #[derive(serde::Deserialize)]
 pub struct ConnectionsRequest {
+    priority: Option<u8>,
     id: String,
     connections: u8,
 }
 #[derive(serde::Deserialize)]
 pub struct DirectoryRequest {
     current: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct CloudPage {
+    page: u32,
+}
+
+#[tauri::command]
+pub async fn cloud_panel(
+    request: CloudPage,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Panel, DesktopError> {
+    state
+        .cloud
+        .panel(request.page)
+        .await
+        .map_err(|_| DesktopError::window())
+}
+
+/// 登录和清理都登记为可取消的来源工作，页面只传账号或副本标识。
+#[tauri::command]
+pub async fn cloud_action(
+    request: Action,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    if state.closing.load(Ordering::Acquire) {
+        return Err(DesktopError::window());
+    }
+    let work = state
+        .service
+        .lock()
+        .await
+        .source_work()
+        .map_err(|_| DesktopError::window())?;
+    let result = tokio::select! {
+        biased;
+        _ = work.cancellation.cancelled() => return Err(DesktopError::window()),
+        result = state.cloud.apply(request) => result,
+    };
+    let error = match result {
+        Ok(()) => "",
+        Err(CloudError::Unavailable) => "此网盘暂未接入。",
+        Err(CloudError::LoginRequired) => "请重新登录原账号。",
+        Err(CloudError::Consent) => "请用原账号重新授权。",
+        Err(CloudError::Permission) => "当前账号缺少访问权限。",
+        Err(CloudError::Review | CloudError::Changed) => "副本信息已变化，请到网盘核对。",
+        Err(CloudError::Retry) => "网盘暂时无法确认结果，请稍后重试。",
+        Err(CloudError::Storage(opentdm_app::metadata::Error::ResultUnknown)) => {
+            return Err(DesktopError::window())
+        }
+        Err(CloudError::Storage(opentdm_app::metadata::Error::CredentialUnavailable)) => {
+            "无法访问系统凭据存储。"
+        }
+        Err(_) => "操作失败，请刷新后重试。",
+    };
+    Ok(json!({"error":error, "notice":""}))
 }
 /// 只有服务成功打开后才创建窗口，启动状态与实际能力一致。
 #[tauri::command]
@@ -84,6 +142,11 @@ pub async fn control_tasks(
     request: BatchControlRequest,
     app: tauri::AppHandle,
 ) -> Result<Value, DesktopError> {
+    if matches!(request.action, tasks::ControlAction::Remove) {
+        app.state::<DesktopState>()
+            .stop_playback(Some(&request.ids))
+            .await;
+    }
     let result = known(
         app.state::<DesktopState>()
             .client
@@ -122,6 +185,27 @@ pub async fn clear_hf_token(state: tauri::State<'_, DesktopState>) -> Result<Val
     let pending = state.service.lock().await.clear_hf_token();
     action(pending.await, "凭据已清除。")
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingRequest {
+    config: Option<tasks::Scheduling>,
+}
+
+#[tauri::command]
+pub async fn scheduling(
+    request: SchedulingRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<tasks::Scheduling, DesktopError> {
+    let config = state
+        .client
+        .scheduling(request.config)
+        .await
+        .map_err(|_| DesktopError::window())?;
+    if request.config.is_some() {
+        state.bt.refresh_rates();
+    }
+    Ok(config)
+}
 /// 本轮活动并发保持捕获的设置，下一轮读取已保存偏好。
 #[tauri::command]
 pub async fn set_task_connections(
@@ -131,10 +215,23 @@ pub async fn set_task_connections(
     action(
         state
             .client
-            .set_connections(request.id, request.connections)
+            .set_preferences(request.id, request.connections, request.priority)
             .await,
-        "并发上限已保存。",
+        "并发上限与优先级已保存。",
     )
+}
+/// 地址只从主窗口单向传入，回执使用固定文案。只有明确版本冲突才提供放弃断点的选择。
+#[tauri::command]
+pub async fn renew_task_source(
+    request: tasks::RenewRequest,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let restart = request.restart;
+    let result = state.client.renew_source(request).await;
+    let can_restart = !restart && matches!(&result, Err(e) if e.code == ErrorCode::SourceChanged);
+    let mut response = action(result, "下载地址已更新，任务已入队。")?;
+    response["canRestart"] = json!(can_restart);
+    Ok(response)
 }
 /// 首次读取与后续推送共用同一投影函数和任务版本。
 #[tauri::command]
@@ -332,4 +429,111 @@ pub fn request_app_close(window: tauri::WebviewWindow) -> Result<(), DesktopErro
         return Err(DesktopError::window());
     }
     window.close().map_err(|_| DesktopError::window())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CloudFiles {
+    Login {
+        provider: Option<opentdm_app::metadata::cloud::Provider>,
+        challenge: Option<String>,
+    },
+    Browse(opentdm_app::metadata::cloud::BrowseRequest),
+    Submit(opentdm_app::metadata::cloud::Selection),
+    Bind {
+        id: String,
+        generation: i64,
+        account: String,
+        group: String,
+    },
+}
+#[tauri::command]
+pub async fn cloud_files(
+    app: tauri::AppHandle,
+    request: CloudFiles,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Value, DesktopError> {
+    let work = state
+        .service
+        .lock()
+        .await
+        .source_work()
+        .map_err(|_| DesktopError::window())?;
+    let operation = async {
+        match request {
+            CloudFiles::Login {
+                provider,
+                challenge,
+            } => {
+                use opentdm_app::metadata::cloud::Provider;
+                match provider.unwrap_or(Provider::Quark) {
+                    Provider::Quark => state.cloud.quark_login(challenge).await,
+                    Provider::Aliyun => state.cloud.aliyun_login(challenge).await,
+                    provider => crate::cloud_login::authorize(&app, &state.cloud, provider)
+                        .await
+                        .map(|_| json!({"state":"done"})),
+                }
+            }
+            CloudFiles::Browse(input) => state.cloud.browse(input).await.map(|list| json!(list)),
+            CloudFiles::Submit(input) => state.client.submit_cloud(input).await.map(|results| {
+                let items: Vec<_> = results
+                    .into_iter()
+                    .map(|result| {
+                        let error = match result.error {
+                            Some(opentdm_app::tasks::ErrorCode::CloudDirect) => {
+                                "已跳过，无法免转存。请重新打开分享并选择转存策略。"
+                            }
+                            code => code.map(projection::message).unwrap_or(""),
+                        };
+                        json!({
+                            "item": result.item, "task": result.task,
+                            "duplicate": result.duplicate, "error": error
+                        })
+                    })
+                    .collect();
+                json!({"items": items})
+            }),
+            CloudFiles::Bind {
+                id,
+                generation,
+                account,
+                group,
+            } => state
+                .cloud
+                .bind(
+                    opentdm_app::metadata::TaskVersion {
+                        task_id: id,
+                        generation,
+                    },
+                    account,
+                    group,
+                )
+                .await
+                .map(|_| json!({"state":"done"})),
+        }
+    };
+    let outcome = tokio::select! {
+        biased;
+        _ = work.cancellation.cancelled() => return Err(DesktopError::window()),
+        result = operation => result,
+    };
+    let message = match outcome {
+        Ok(value) => return Ok(value),
+        Err(CloudError::Storage(opentdm_app::metadata::Error::ResultUnknown)) => {
+            return Err(DesktopError::window())
+        }
+        Err(CloudError::LoginRequired) => "登录窗口已关闭或授权已过期，请重新登录。",
+        Err(CloudError::Permission) => "请核对提取码、分享有效期和账号权限。",
+        Err(CloudError::Changed) => "文件版本已变化，已保留原断点。",
+        Err(CloudError::Storage(opentdm_app::metadata::Error::Capacity)) => {
+            "目录条目过多，请分目录选择。"
+        }
+        Err(CloudError::Storage(opentdm_app::metadata::Error::CredentialUnavailable)) => {
+            "无法访问系统凭据存储。"
+        }
+        Err(CloudError::Storage(_)) => "请核对分享链接、文件选择和保存目录。",
+        Err(CloudError::Configuration)=>"阿里云盘需配置开放平台应用 ID 和密钥，请设置 OPENTDM_ALIPAN_CLIENT_ID 和 OPENTDM_ALIPAN_CLIENT_SECRET 后重新启动。",
+        Err(_) => "访问网盘失败，请稍后重试。",
+    };
+    Ok(json!({"error":message}))
 }

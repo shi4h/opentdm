@@ -17,6 +17,7 @@ suppaftp = { version = "=13.1.0", default-features = false, features = ["tokio-a
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 httpdate = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }

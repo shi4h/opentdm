@@ -8,7 +8,7 @@ use crate::{
 use std::{io, path::Path};
 
 /// 从已经绑定的登记核对任务、创建代次、卷、最终名称与预期大小，防止串任务操作。
-fn context(row: &TaskRow) -> Result<(&crate::metadata::RuntimeRecord, TargetDirectory)> {
+pub(super) fn context(row: &TaskRow) -> Result<(&crate::metadata::RuntimeRecord, TargetDirectory)> {
     let runtime = row
         .runtime
         .as_ref()

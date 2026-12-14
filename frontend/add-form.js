@@ -4,12 +4,13 @@ import { setText, setProperty, setAttribute } from './dom-text.js';
 import { createBatchDraft } from './batch-model.js';
 import { createSubmissionGate } from './submission-gate.js';
 import { publicTrackerMagnet, summarizePreviewSelection } from './bt-model.js';
-import { detectInputSource } from './unified-model.js';
+import { cloudNames, detectInputSource } from './unified-model.js';
 import { readLastDirectory, saveLastDirectory } from './theme.js';
 
 // installAddForm 将常规单条、常规批量与 BT（磁力 / .torrent）统一到一个新建下载弹窗中。
 // 后端仍保持各自严格契约与幂等提交边界，前端根据输入自动分流。
 export function installAddForm({
+  openDrive,
   addDownload,
   addDownloads,
   btChooseTorrent,
@@ -88,6 +89,7 @@ export function installAddForm({
     element('cancel-add').addEventListener('click', closeIfIdle);
     element('add-close-x').addEventListener('click', closeIfIdle);
     element('choose-directory').addEventListener('click', chooseDirectory);
+    element('add-cloud').addEventListener('click', () => browseCloud(''));
     element('add-choose-torrent').addEventListener('click', chooseTorrentFile);
     element('bt-preview-magnet').addEventListener('click', previewCurrentMagnet);
     element('bt-clear-source').addEventListener('click', clearBtSource);
@@ -155,6 +157,11 @@ export function installAddForm({
   function open(options = {}) {
     if (isClosing() || disposed) return;
     ensure();
+    // 从换链窗口另建时只预填空白表单，保留尚未提交的草稿与待确认回执。
+    if (options.source && !locked() && !draft && !correction && !btActive() && !fields.source.value) {
+      fields.source.value = options.source;
+      fields.source.dispatchEvent(new Event('input'));
+    }
     if (!fields.directory.value) {
       fields.directory.value = readLastDirectory() || defaultDirectory() || '';
     }
@@ -338,6 +345,7 @@ export function installAddForm({
     // 顶部识别标签
     const badge = element('add-mode-badge');
     const badgeLabels = {
+      ...Object.fromEntries(Object.entries(cloudNames).map(([id, name]) => [id, `${name}分享`])),
       empty: '自动识别',
       single: correction ? `修正第 ${draft.item(correction).line} 行` : '常规下载',
       batch: `批量下载 · ${draft ? draft.rows().length : detected.lines.length} 条`,
@@ -353,6 +361,7 @@ export function installAddForm({
     setProperty(element('add-choose-torrent'), 'disabled', isLocked || Boolean(draft) || Boolean(correction));
     setProperty(element('add-choose-torrent'), 'hidden', Boolean(draft) || Boolean(correction));
 
+    element('add-cloud').disabled = isLocked || Boolean(draft) || Boolean(correction) || isBtMode;
     fields.source.disabled = isLocked;
     fields.source.readOnly = Boolean(draft && !correction);
     fields.directory.disabled = isLocked;
@@ -361,7 +370,7 @@ export function installAddForm({
     element('choose-directory').disabled = isLocked;
 
     // 高级选项仅常规下载展示
-    setProperty(element('advanced-options'), 'hidden', isBtMode);
+    setProperty(element('advanced-options'), 'hidden', isBtMode || Object.hasOwn(cloudNames, mode));
     setProperty(element('single-filename'), 'hidden', isBatchMode || isBtMode);
     for (const chip of form.querySelectorAll('[data-conn-preset]')) {
       chip.disabled = isLocked || isBtMode;
@@ -395,7 +404,8 @@ export function installAddForm({
             ? canExpand ? '链接未附带 Tracker，默认通过 DHT 查找节点。' : '解析磁力链接后即可选择要下载的文件。'
           : mode === 'mixed-magnet'
             ? '磁力链接需要单独解析文件清单，请不要与普通链接混在同一批中。'
-            : '支持 HTTP / HTTPS / FTP / HLS / Magnet；多行普通链接自动批量创建。',
+            : Object.hasOwn(cloudNames, mode) ? '自动识别分享文本中的提取码，也可以在选文件时补填。'
+            : '支持网盘分享、HTTP / HTTPS / FTP / HLS / Magnet，多行普通链接自动批量创建。',
     );
 
     renderBtPreviewList(isLocked);
@@ -440,6 +450,7 @@ export function installAddForm({
       submitText = `批量添加 (${detected.lines.length})`;
     }
 
+    if (Object.hasOwn(cloudNames, mode) && !isLocked) submitText = '选择分享文件';
     element('submit-add').disabled = submitDisabled;
     setText(element('submit-add'), submitText);
 
@@ -638,12 +649,26 @@ export function installAddForm({
     if (dialog.open) element('batch-summary').focus();
   }
 
+  function browseCloud(text) {
+    if (locked() || isClosing()) return;
+    if (!fields.directory.value.trim()) return showError('directory', '请先选择保存目录');
+    openDrive({ text, provider: text ? detectInputSource(text).kind : undefined, directory: fields.directory.value.trim(), done: id => {
+      saveLastDirectory(fields.directory.value.trim());
+      fields.source.value = '';
+      submission = '';
+      dialog.close();
+      accepted(id);
+      refresh();
+    } });
+  }
+
   async function submit(event) {
     event.preventDefault();
     if (gate.state().busy || directoryPending || btPreviewBusy || btSubmitBusy || isClosing() || disposed) return;
     clearErrors();
 
     const mode = currentSourceMode();
+    if (Object.hasOwn(cloudNames, mode)) return browseCloud(fields.source.value);
     // 磁力链接尚未解析时，直接提交自动触发元数据解析
     if (mode === 'magnet' && !btPreviewData && !btUncertainKey) {
       await previewCurrentMagnet();

@@ -78,6 +78,21 @@ V2-01～V2-12 保持已完成。下表记录多协议与 Linux 支持的阶段�
 | [V2-27](../tasks/rust-v2/27-bt-file-receipt.md) | 桌面按任务分页查看逐文件完成回执 | V2-22 | 已实现，Linux 短测通过 |
 | [V2-28](../tasks/rust-v2/28-cross-platform-closeout.md) | Windows/Linux 短测、实机窗口与候选包交付记录 | V2-23～27 | 已完成，双平台通过 `9877c40` |
 
+## 网盘下载与边下边播
+
+2026-12-13，Q1～Q16 已确认。每票对应一项验收，按实际结果更新状态。[正式规格](../specs/rust-v2.md#网盘与播放需求) · [设计访谈](cloud-download-review.md)
+
+| 编号 | 可交付结果 | 前置 | 状态 |
+| --- | --- | --- | --- |
+| [V2-29](../tasks/rust-v2/29-source-renewal.md) | 稳定来源、自动刷新与普通 HTTP 手动换链 | V2-28 | [已完成，Linux 短测及窗口通过](../reports/rust-v2/29-source-renewal.md) |
+| [V2-30](../tasks/rust-v2/30-cloud-account-cleanup.md) | 账号绑定、转存授权与独立清理 | V2-29 | [已完成，受控账号和 Linux 管理入口通过](../reports/rust-v2/30-cloud-account-cleanup.md) |
+| [V2-31](../tasks/rust-v2/31-quark-groups.md) | 夸克分享、个人网盘和目录任务分组 | V2-30 | [进行中，受控下载及窗口通过，待真实账号联调](../reports/rust-v2/31-quark-groups.md) |
+| [V2-32](../tasks/rust-v2/32-cloud-providers.md) | 依次接入 UC、阿里云盘、迅雷云盘 | V2-31 | [进行中，三家受控短测与窗口通过，待真实账号联调](../reports/rust-v2/32-cloud-providers.md) |
+| [V2-33](../tasks/rust-v2/33-source-scheduling.md) | 来源额度、动态并发与任务优先级 | V2-31 | [已完成](../reports/rust-v2/33-source-scheduling.md) |
+| [V2-34](../tasks/rust-v2/34-media-serving.md) | 本机媒体读取、按播放位置调度与外部播放 | V2-32、V2-33 | [已完成](../reports/rust-v2/34-media-serving.md) |
+| [V2-35](../tasks/rust-v2/35-playback-lifecycle.md) | 内置播放、任务控制与播放记忆 | V2-34 | [已完成](../reports/rust-v2/35-playback-lifecycle.md) |
+| [V2-36](../tasks/rust-v2/36-cloud-media-acceptance.md) | Windows 与 Linux 短测及实际窗口验收 | V2-35 | [进行中，Linux 通过，待 Windows 11 x64 实机复验](../reports/rust-v2/36-cloud-media-acceptance.md) |
+
 ## 历史阶段记录
 
 以下记录按当时的提交保留，当前状态以上表及对应票据为准。

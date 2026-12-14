@@ -40,7 +40,10 @@ pub struct FtpPlan {
 /// 不可续传来源只开一路整文件区间；可续传来源切成至多 16 个初始区间。
 pub(super) fn identity(locator: &str, facts: &Facts) -> [u8; 32] {
     let mut hash = Sha256::new();
-    for value in [locator.as_bytes(), facts.modified.as_deref().unwrap_or("").as_bytes()] {
+    for value in [
+        locator.as_bytes(),
+        facts.modified.as_deref().unwrap_or("").as_bytes(),
+    ] {
         hash.update((value.len() as u64).to_le_bytes());
         hash.update(value);
     }
@@ -60,7 +63,10 @@ pub fn initial_layout(facts: &Facts) -> Vec<ByteRange> {
     (0..count)
         .map(|index| {
             let length = facts.size / count + u64::from(index < facts.size % count);
-            let range = ByteRange { start, end: start + length };
+            let range = ByteRange {
+                start,
+                end: start + length,
+            };
             start += length;
             range
         })
@@ -136,6 +142,9 @@ impl RangedPlan for FtpPlan {
         self.slots().iter().map(|slot| slot.range).collect()
     }
     fn can_steal(&self) -> bool {
+        if self.slots().len() >= 32 {
+            return false;
+        }
         self.facts.resumable && self.slots.available_permits() > 0
     }
     fn apply_split(&self, split: &Split) {
@@ -144,10 +153,19 @@ impl RangedPlan for FtpPlan {
         victim.limit.fetch_min(split.boundary, Ordering::AcqRel);
         victim.range.end = split.boundary;
         slots.push(Slot {
-            range: ByteRange { start: split.boundary, end: split.end },
+            range: ByteRange {
+                start: split.boundary,
+                end: split.end,
+            },
             limit: Arc::new(AtomicU64::new(split.end)),
             reserved: Default::default(),
         });
+    }
+    fn playback(&self, urgent: bool) {
+        self.limiter.playback(urgent);
+    }
+    fn write_pressure(&self) {
+        self.limiter.pressure();
     }
     fn connections(&self) -> u8 {
         self.connections

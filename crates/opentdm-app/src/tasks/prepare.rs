@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 #[derive(Clone)]
 pub(crate) struct ValidatedAdd {
+    pub cloud: Option<Box<metadata::cloud::Binding>>,
     pub key: String,
     pub url: String,
     pub directory: PathBuf,
@@ -31,6 +32,7 @@ pub(crate) struct ProbedAdd {
 }
 #[derive(Clone)]
 pub(crate) struct Resources {
+    pub cloud: metadata::cloud::CloudService,
     pub metadata: MetadataClient,
     pub http: HttpEngine,
     pub ftp_pool: http::limit::RequestLimiter,
@@ -41,12 +43,14 @@ pub(crate) struct Resources {
 #[derive(Clone)]
 pub(crate) enum Origin {
     Http(Source),
+    Cloud([u8; 32], u64),
     Ftp(ftp::Source),
     Hls(hls::Source),
 }
 impl Origin {
     pub fn identity_digest(&self) -> [u8; 32] {
         match self {
+            Self::Cloud(version, _) => *version,
             Self::Http(source) => source.identity_digest(),
             Self::Ftp(source) => source.identity_digest(),
             Self::Hls(source) => source.identity_digest(),
@@ -54,6 +58,7 @@ impl Origin {
     }
     pub fn size(&self) -> u64 {
         match self {
+            Self::Cloud(_, size) => *size,
             Self::Http(source) => source.size(),
             Self::Ftp(source) => source.size(),
             Self::Hls(source) => source.size(),
@@ -61,6 +66,7 @@ impl Origin {
     }
     pub fn can_resume(&self) -> bool {
         match self {
+            Self::Cloud(..) => true,
             Self::Http(source) => source.can_resume(),
             Self::Ftp(source) => source.can_resume(),
             Self::Hls(source) => source.can_resume(),
@@ -68,6 +74,7 @@ impl Origin {
     }
     pub fn suggested_filename(&self) -> &str {
         match self {
+            Self::Cloud(..) => "",
             Self::Http(source) => source.suggested_filename(),
             Self::Ftp(source) => source.suggested_filename(),
             Self::Hls(source) => source.suggested_filename(),
@@ -75,6 +82,7 @@ impl Origin {
     }
     pub fn ranges(&self) -> Vec<http::ByteRange> {
         match self {
+            Self::Cloud(..) => Vec::new(),
             Self::Http(source) => source.ranges(),
             Self::Ftp(source) => source.ranges(),
             Self::Hls(source) => source.ranges(),
@@ -83,6 +91,7 @@ impl Origin {
     /// 入库地址：模型用固定提交定位，FTP 用脱敏地址，其余沿用提交原文。
     pub fn locator(&self, submitted: &str) -> String {
         match self {
+            Self::Cloud(..) => submitted.to_owned(),
             Self::Http(source) => source.hf_locator().unwrap_or_else(|| submitted.to_owned()),
             Self::Ftp(source) => source.locator().to_owned(),
             Self::Hls(source) => source.locator().to_owned(),
@@ -91,7 +100,7 @@ impl Origin {
     /// 只有 FTP 来源带账号口令，需要单独保存。
     pub fn login(&self) -> Option<(String, String)> {
         match self {
-            Self::Http(_) => None,
+            Self::Cloud(..) | Self::Http(_) => None,
             Self::Hls(_) => None,
             Self::Ftp(source) => source.login(),
         }
@@ -103,13 +112,12 @@ impl Origin {
         layout: Vec<http::ByteRange>,
     ) -> http::Result<std::sync::Arc<dyn RangedPlan>> {
         Ok(match self {
+            Self::Cloud(..) => unreachable!("网盘在执行前须解析为 HTTP 来源"),
             Self::Http(source) => {
                 std::sync::Arc::new(engine.plan_with_layout(source, connections, layout)?)
                     as std::sync::Arc<dyn RangedPlan>
             }
-            Self::Ftp(source) => {
-                std::sync::Arc::new(source.plan(connections, layout)?)
-            }
+            Self::Ftp(source) => std::sync::Arc::new(source.plan(connections, layout)?),
             Self::Hls(source) => std::sync::Arc::new(source.plan(engine, connections, layout)?),
         })
     }
@@ -167,6 +175,7 @@ pub(crate) fn validate(input: AddRequest) -> Result<ValidatedAdd> {
     let payload = serde_json::to_vec(&(&url, normalized, &filename, connections))
         .map_err(|_| ServiceError::new(ErrorCode::InvalidInput))?;
     Ok(ValidatedAdd {
+        cloud: None,
         key: input.submission,
         url,
         directory: input.directory,
@@ -187,7 +196,12 @@ pub(crate) async fn probe_add(
         .await
         .map_err(|_| ServiceError::new(ErrorCode::Internal))?
         .map_err(file_error)?;
-    let source = if hls::is_hls(&input.url) {
+    let source = if let Some(binding) = &input.cloud {
+        if target.identity() != &binding.target {
+            return Err(ServiceError::new(ErrorCode::IdentityConflict));
+        }
+        Origin::Cloud(binding.version, binding.bytes)
+    } else if hls::is_hls(&input.url) {
         Origin::Hls(
             hls::Source::probe(&resources.http, &input.url, &cancel)
                 .await
@@ -235,12 +249,19 @@ pub(crate) async fn probe_add(
 /// 手动继续／重试先核对来源与对象；这个准备结果不缓存文件句柄，真正开跑时再次验证。
 pub(crate) async fn verify_task(
     id: String,
+    renewal: Option<RenewRequest>,
     resources: Resources,
     cancel: CancellationToken,
-) -> Result<()> {
+) -> Result<Option<Box<metadata::SourceChange>>> {
     // 批量恢复的等待项可能在获得四路准备额度前被暂停或退出；取消后无需再读库或探测。
     cancelled(&cancel)?;
     let task = resources.metadata.task_row(id)?.resolve().await?;
+    if let Some(request) = renewal {
+        return verify_renewal(task, request, resources, cancel)
+            .await
+            .map(Box::new)
+            .map(Some);
+    }
     let (_source, target) = source_and_target(&task, &resources, &cancel).await?;
     if let Some(record) = task
         .runtime
@@ -252,17 +273,166 @@ pub(crate) async fn verify_task(
             .map_err(|_| ServiceError::new(ErrorCode::Internal))?
             .map_err(file_error)?;
     }
-    cancelled(&cancel)
+    cancelled(&cancel)?;
+    Ok(None)
 }
+
+/// 换链只做只读准备。旧地址可能已失效，所以只访问用户给出的候选地址。
+async fn verify_renewal(
+    task: metadata::TaskRow,
+    request: RenewRequest,
+    resources: Resources,
+    cancel: CancellationToken,
+) -> Result<metadata::SourceChange> {
+    if request.id != task.id
+        || request.generation != task.generation as u64
+        || !matches!(task.state.as_str(), "paused" | "failed")
+        || !metadata::plain_http(&task.source_locator)
+    {
+        return Err(ServiceError::new(ErrorCode::InvalidState));
+    }
+    let locator = http::replacement_locator(&request.url).map_err(http_error)?;
+    if !metadata::plain_http(&locator) {
+        return Err(ServiceError::new(ErrorCode::InvalidInput));
+    }
+    let source = resources
+        .http
+        .probe(&locator, &cancel)
+        .await
+        .map_err(http_error)?;
+    if source.size() != task.total {
+        return Err(ServiceError::new(ErrorCode::SourceSizeMismatch));
+    }
+    if !request.restart && !source.verifies_previous(&task.source_locator, &task.source_identity) {
+        return Err(ServiceError::new(ErrorCode::SourceChanged));
+    }
+    let version = metadata::TaskVersion {
+        task_id: task.id.clone(),
+        generation: task.generation,
+    };
+    let previous = task.source_identity;
+    let boundaries = if !request.restart && task.saved > 0 && source.identity_digest() != previous {
+        resources
+            .metadata
+            .read_ranges(task.id.clone())?
+            .resolve()
+            .await?
+    } else {
+        Vec::new()
+    };
+    let samples = tokio::task::spawn_blocking(move || {
+        let (runtime, directory) = super::disposition::context(&task)?;
+        directory
+            .ensure_target_available(&runtime.filename)
+            .map_err(file_error)?;
+        let mut samples = Vec::new();
+        if let Some(record) = &runtime.work {
+            let mut work = directory.reopen_work(record.clone()).map_err(file_error)?;
+            // 只采集已提交前缀的末尾。预分配空间和未保存的字节不能作为来源证据。
+            for range in boundaries.into_iter().filter(|range| range.saved > 0) {
+                let end = range.start as u64 + range.saved as u64;
+                let start = end - range.saved.min(4096) as u64;
+                let mut bytes = vec![0; (end - start) as usize];
+                let mut read = 0;
+                while read < bytes.len() {
+                    let n = work
+                        .read_at(start + read as u64, &mut bytes[read..])
+                        .map_err(file_error)?;
+                    if n == 0 {
+                        return Err(ServiceError::new(ErrorCode::RecoveryUnavailable));
+                    }
+                    read += n;
+                }
+                samples.push((http::ByteRange { start, end }, bytes));
+            }
+        } else if task.saved > 0 {
+            return Err(ServiceError::new(ErrorCode::RecoveryUnavailable));
+        } else if let Some(generation) = runtime.creation_generation {
+            directory
+                .confirm_uncreated(&task.id, generation)
+                .map_err(file_error)?;
+        }
+        Ok::<_, ServiceError>(samples)
+    })
+    .await
+    .map_err(|_| ServiceError::new(ErrorCode::Internal))??;
+    for (range, expected) in samples {
+        verify_boundary(&resources.http, &source, range, &expected, &cancel).await?;
+    }
+    cancelled(&cancel)?;
+    Ok(metadata::SourceChange {
+        version,
+        previous,
+        locator,
+        source,
+        restart: request.restart,
+    })
+}
+
+/// 复用正常传输的 If-Range、配额与取消检查，防止跨地址复用相同标签时混入其他内容。
+async fn verify_boundary(
+    engine: &HttpEngine,
+    source: &Source,
+    range: http::ByteRange,
+    expected: &[u8],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let request = http::TransferRequest {
+        source: source.clone(),
+        range,
+        received_prefix: 0,
+    };
+    let mut transfer = engine
+        .transfer(request, cancel.clone())
+        .map_err(http_error)?;
+    let mut buffer = [0; 4096];
+    let mut checked = 0;
+    loop {
+        match transfer.next(&mut buffer).await.map_err(http_error)? {
+            http::StreamEvent::Data { offset, length }
+                if offset == range.start + checked as u64
+                    && expected.get(checked..checked + length) == Some(&buffer[..length]) =>
+            {
+                checked += length;
+            }
+            http::StreamEvent::Complete if checked == expected.len() => return Ok(()),
+            _ => return Err(ServiceError::new(ErrorCode::SourceChanged)),
+        }
+    }
+}
+
 /// 一个活动槽位覆盖准备与运行；创建责任先入库，创建成功后无论是否取消都先登记真实身份。
 pub(crate) async fn start_task(
     id: String,
     generation: i64,
     connections: u8,
-    resources: Resources,
+    mut resources: Resources,
     cancel: CancellationToken,
 ) -> Result<PreparedDownload> {
     let task = resources.metadata.task_row(id.clone())?.resolve().await?;
+    let cloud = metadata::cloud::Binding::provider(&task.source_locator)
+        .zip(task.cloud_account.clone())
+        .map(|(service, account)| (service.name().to_owned(), account));
+    let path = task
+        .runtime
+        .as_ref()
+        .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?
+        .directory
+        .clone();
+    let mechanical = tokio::task::spawn_blocking(move || files::mechanical(&path))
+        .await
+        .unwrap_or(false);
+    if ftp::source::is_ftp(&task.source_locator) {
+        resources.ftp_pool = resources
+            .ftp_pool
+            .scoped(id.clone(), None, mechanical, task.priority);
+    } else {
+        let scoped = resources
+            .http
+            .limiter()
+            .scoped(id.clone(), cloud, mechanical, task.priority);
+        resources.http = resources.http.with_limiter(scoped);
+    }
     let (source, target) = source_and_target(&task, &resources, &cancel).await?;
     cancelled(&cancel)?;
     let upgrade = match &source {
@@ -363,7 +533,14 @@ async fn source_and_target(
         .runtime
         .as_ref()
         .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;
-    let source = if hls::is_hls(&task.source_locator) {
+    let source = if task.source_locator.starts_with("cloud-v1:") {
+        Origin::Http(
+            resources
+                .cloud
+                .source(task, &resources.http, cancel)
+                .await?,
+        )
+    } else if hls::is_hls(&task.source_locator) {
         Origin::Hls(
             hls::Source::probe(&resources.http, &task.source_locator, cancel)
                 .await

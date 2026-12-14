@@ -1,8 +1,8 @@
 // parseConnections 只接受完整整数，避免空值、分数或超界配置变成零工作或无界并发。
-export function parseConnections(value) {
+export function parseConnections(value, maximum = 32) {
   if (!/^\d+$/.test(String(value).trim())) return null;
   const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 32 ? parsed : null;
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= maximum ? parsed : null;
 }
 
 // connectionSummary 区分已保存配置、本轮捕获配置与工作分块；安全降级不误报成待生效设置。
@@ -38,6 +38,9 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
     ensure();
     target = task.id;
     revision++;
+    input.max = task.provider ? 48 : 32;
+    document.querySelector('#task-connections-max').textContent = `（1～${input.max}）`;
+    document.querySelector('#task-priority').value = task.priority ?? 1;
     input.value = task.connections ?? 8;
     input.disabled = false;
     input.removeAttribute('aria-invalid');
@@ -45,7 +48,7 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
     document.querySelector('#task-connections-error').textContent = '';
     document.querySelector('#connections-task').textContent = task.filename;
     document.querySelector('#connections-note').textContent = task.state === 'downloading'
-      ? `本轮设置 ${task.runningConnections || task.connections || 8} 路。修改将在下次开始／继续生效，当前下载不变。`
+      ? `本轮设置 ${task.runningConnections || task.connections || 8} 路，活动 ${task.activeTransfers || 0} 路。并发上限下轮生效，优先级保存后生效。`
       : '设置将在下次开始／继续生效，不改变已有分块和断点。';
     dialog.showModal();
     input.focus();
@@ -54,10 +57,10 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
   async function save(event) {
     event.preventDefault();
     if (writing || !target) return;
-    const connections = parseConnections(input.value);
+    const connections = parseConnections(input.value, Number(input.max));
     const error = document.querySelector('#task-connections-error');
     if (connections === null) {
-      error.textContent = '请输入 1～32 的整数。';
+      error.textContent = `请输入 1～${input.max} 的整数。`;
       input.setAttribute('aria-invalid', 'true');
       input.focus();
       return;
@@ -69,7 +72,7 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
     document.querySelector('#connections-save').disabled = true;
     error.textContent = '';
     try {
-      const result = await call({ id, connections });
+      const result = await call({ id, connections, priority: Number(document.querySelector('#task-priority').value) });
       if (epoch === revision && dialog.open) {
         if (result.error) { error.textContent = result.error; input.setAttribute('aria-invalid', 'true'); }
         else dialog.close();

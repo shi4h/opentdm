@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 mod bt;
+mod cloud_login;
 mod commands;
 mod desktop;
 mod native;
+mod playback;
 mod projection;
 
 /// 先独占打开任务库，再创建窗口；任务服务持有数据库，保存确认完成后才允许销毁窗口。
@@ -16,6 +18,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         user_data_home: native::data_home(),
     })?;
     let service = opentdm_app::tasks::Application::open(data_directory.clone())?;
+    let cloud = service.client().cloud;
     let bt = opentdm_app::bt::BtService::new(
         service.metadata()?,
         PathBuf::from(native::download_directory()),
@@ -26,7 +29,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     opentdm_app::prepare_runtime_directory(&webview_directory)?;
     // 命令权限按窗口划分，业务拒绝与真正的窗口能力分别交付。
     tauri::Builder::default()
-        .manage(desktop::DesktopState::new(webview_directory, service, bt))
+        .manage(desktop::DesktopState::new(
+            webview_directory,
+            service,
+            bt,
+            cloud,
+        ))
         .invoke_handler(tauri::generate_handler![
             commands::read_bootstrap_status,
             commands::add_download,
@@ -35,7 +43,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::read_hf_credential_status,
             commands::save_hf_token,
             commands::clear_hf_token,
+            commands::scheduling,
+            playback::playback,
             commands::set_task_connections,
+            commands::renew_task_source,
+            commands::cloud_panel,
+            commands::cloud_action,
+            commands::cloud_files,
             commands::read_task_list,
             commands::set_list_visibility,
             commands::pause_task,
@@ -60,6 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .setup(|app| {
             desktop::create_main(app)?;
             desktop::publish_changes(app.handle().clone());
+            desktop::maintain_cloud(app.handle().clone());
             Ok(())
         })
         .on_window_event(desktop::on_window_event)

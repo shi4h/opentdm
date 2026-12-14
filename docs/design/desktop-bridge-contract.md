@@ -45,6 +45,14 @@ P0 事实来源：[`V1/frontend/downloads.js`](../../V1/frontend/downloads.js)�
 
 动态方法集合的来源：`downloads.js` 的 `controlTask('Pause'/'Resume'/'Retry')`；`details.js` 的 `performAction('Retry'/'CopyDiagnostic')`；`add-form.js` 的 `operation()` 返回 `Add`／`AddBatch`；`hf-credentials.js` 注入三个 HF 方法。不存在前端调用的 `DownloadService.Details`，详情通过 `WindowService.CurrentDetails` 取得。
 
+### V2 主窗口换链
+
+普通 HTTP 暂停或失败任务通过 `canRenew` 开放入口。主窗口调用 `renewTaskSource({ id, generation, url, restart })`，对应 `renew_task_source`。`generation` 取打开对话框时的任务代次。回执为 `ActionResult` 加 `canRestart`，成功代表已提交换链并入队。仅首次校验遇到同大小版本冲突或证据不足时允许勾选放弃断点，再点确认重下。编辑候选地址会清除确认。列表、详情、通知与错误仅传递任务状态和固定提示，地址只通过请求传入。[窗口实现](../../frontend/renew-source.js)
+
+### V2 网盘账号与临时文件
+
+主窗口在“设置 → 管理网盘”通过 `cloudPanel({ page })` 获取已注册服务、账号和临时副本，每页最多 50 条副本。页面用服务名称与账号摘要前缀区分同名账号，按宿主的 `pending` 提示选择仅本次提交。`cloudAction(request)` 接受登录、默认账号、移除、授权、重试、指定副本重新授权和保留。登录凭据由适配器交给应用服务，前端只处理管理字段和固定错误文案。[桥接实现](../../src-tauri/src/commands.rs) · [管理窗口](../../frontend/cloud-panel.js)
+
 ### 不应误计为生产前端调用的入口
 
 | 入口 | V1 事实 | V2 处理 |
@@ -55,6 +63,20 @@ P0 事实来源：[`V1/frontend/downloads.js`](../../V1/frontend/downloads.js)�
 | `DownloadService.requestClose`／`finishClose` | Go 私有方法，由 `main.go` 的原生主窗口关闭钩子调用，不是前端公开服务 | 在 `src-tauri` 拦截主窗口关闭请求，完成确认与应用服务关闭协议；不能误以为迁移 18 个 invoke 就覆盖了退出 |
 
 如以后增加页面内退出入口，可统一到同一个 `requestAppClose()` 生命周期门面；它属于 V2 桌面适配能力，不是 V1 前端已有的第 19 个服务方法。
+
+主窗口通过 `scheduling({ config: null })` 读取调度设置，通过 `scheduling({ config })` 整体保存并返回生效配置。`automatic` 和 `mechanical` 为布尔值。全局与各协议任务数为 1～6，`service` 和 `account` 为 1～60，`host` 和 `perTask` 为 1～48。`downloadKib`、`uploadKib` 和 `writeKib` 为 0 或 16～1048576 KiB/s。0 表示不限速。
+
+主窗口通过 `cloudFiles(request)` 处理四家网盘。`login` 以 `provider` 选择服务，省略时默认夸克。夸克与阿里云盘返回本轮挑战标识与二维码点阵，轮询返回等待或成功。UC 和迅雷云盘在临时网页窗口完成登录，主窗口接收操作结果。`browse` 返回分组标识、条目标识、相对路径组件、目录标记及字节数。`submit` 只接受本轮浏览产生的文件标识，按提交顺序返回对应条目、任务标识、重复标记及错误。通信中断时使用原请求核对回执。`bind` 携带任务标识、代次、分组和账号。任务列表的 `provider` 限定可切换账号的服务，`group` 供页面汇总，同组操作仍使用 `controlTasks`。凭据和临时取链结果由宿主管理。[选文件与分组](../../frontend/cloud-files.js)
+
+### V2 播放与续播
+
+主窗口通过 `playback(request)` 管理单个播放会话。每次调用均返回 `error`。`status` 和 `choose` 返回播放器程序 `player`、当前任务 `active` 和位置回传能力 `reports`。`choose` 使用原生文件选择器。`files` 携带 `id` 和 `generation`，返回 BT 任务已选择的非空文件名与原始序号。
+
+`history` 返回最近播放的 50 个文件，每项包含 `id`、`generation`、`index`、`name` 和毫秒位置 `position`。`position` 和 `play` 通过 `id`、`generation`、`index` 定位文件。普通任务的 `index` 为 `null`，BT 任务使用原始文件序号。`play` 通过 `internal` 选择内置播放器，通过 `resume` 选择续播。重新缓冲携带 `previous` 时，宿主核对当前会话和文件身份。
+
+启动成功返回 `session` 和 `position`。内置播放的 `address` 是带随机路径的 IPv4 回环地址，仅供主窗口媒体元素使用。外部播放的 `address` 为 `null`，宿主直接将地址交给进程。mpv 支持续播参数和时间回传，其他程序从头播放并保留上次已知位置。
+
+内置播放通过 `save` 提交 `session`、递增 `sequence` 和 `position`。宿主丢弃迟到的旧序号，拒绝已结束会话的写入。`stop` 可指定会话。确认删除后先结束相关会话。收到 `downloads:shutdown` 的退出通知时，窗口用 `exiting` 提交最终位置。宿主最多等待 2 秒，超时沿用周期记录，明确写入失败进入重试保存流程。结束播放服务后再保存并停止下载。[播放命令](../../src-tauri/src/playback.rs) · [媒体读取](../reports/rust-v2/34-media-serving.md) · [播放验收](../reports/rust-v2/35-playback-lifecycle.md)
 
 ## 3. 应用事件与生命周期
 
@@ -96,7 +118,7 @@ P0 事实来源：[`V1/frontend/downloads.js`](../../V1/frontend/downloads.js)�
 | `BatchControlRequest` | `action: "Pause"\|"Resume"\|"Retry"\|"Remove"`、`ids: string[]` | 点击时固定的可见勾选集合；删除单项也使用这个入口；当前上限 10000 个不同 ID |
 | `ControlItemResult` | `id`、`error`、`notice` | `ActionResult` 在 JSON 中扁平嵌入，不能额外包一层 `actionResult` |
 | `BatchControlResult` | `items: ControlItemResult[]`、`error` | 同序逐项结果含不适用项；与列表当前选择分开解释 |
-| `ConnectionsRequest` | `id: string`、`connections: integer` | 更改下次调度偏好，不取消当前工作、不重分区间 |
+| `ConnectionsRequest` | `id: string`、`connections: integer`、可选 `priority: integer` | 普通任务 1～32，网盘 1～48，下轮生效。优先级 0 低、1 普通、2 高，保存即生效，省略则沿用原值 |
 | `CredentialStatus` | `configured: boolean`、`error: string` | 只说明本 profile 的密文可读取，不代表 Token 已联网验证或拥有模型权限 |
 
 当前输入错误位置使用 `url`、`directory`、`filename`、`connections`、`urls`、`form` 等标识；页面未知标识回退表单级提示。条目回执提供安全文件名与原因，不回显原始下载 URL。
@@ -130,6 +152,7 @@ V2-08 已交付应用批量 DTO 及与前端共用的回执样本，见[批量�
 | 生命周期 | `state`、`operation`、`removing: boolean`、`notice` | 业务状态、运行时操作、持久删除责任的展示标志、可展示提示 |
 | 内容与进度 | `size`、`downloaded`、`speed`、`remaining` | 字节、已写字节、字节／秒、秒；未知 ETA 为 `-1`，不能显示为零秒完成 |
 | 来源能力 | `ranges: boolean`、`restart: boolean` | Range 支持与是否需要安全完整重下是不同维度；有 Range 也可能缺少可信版本而 `restart=true` |
+| 优先级 | `priority` | 默认 1，范围 0～2 |
 | 并发 | `connections`、`runningConnections`、`activeTransfers`、`waitingResources` | 保存上限、本轮配置、实际工作分块、等待资源分块；不是 TCP 连接计数 |
 | 最近失败 | `error`、`errorAt`、`errorStage`、`errorChunk`、`errorAttempts`、`errorAttemptLimit` | 脱敏原因、发生时间、阶段、失败块编号及尝试事实；`errorChunk=0` 表示不适用／未记录，其他编号按界面为一基 |
 | 当前退避 | `retry: RetryStatus` | 与最近失败分开；不能让历史失败次数冒充当前退避状态 |

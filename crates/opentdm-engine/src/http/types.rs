@@ -106,6 +106,7 @@ impl Validator {
 /// 由真实 GET 探测产生，调用者不能伪造可信版本或直接替换签名地址。
 #[derive(Clone)]
 pub struct Source {
+    pub(super) cloud: Option<std::sync::Arc<super::cloud::Session>>,
     pub(super) hf: Option<std::sync::Arc<super::hf::Session>>,
     pub(super) filename: String,
     pub(super) authorization: Option<reqwest::header::HeaderValue>,
@@ -137,6 +138,9 @@ impl Source {
     pub fn identity_digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
+        if let Some(session) = &self.cloud {
+            return session.version;
+        }
         if let Some(locator) = self.hf_locator() {
             // 固定身份及范围能力绑定断点，临时签名和账号替换不会改变同一文件的身份。
             hash.update(locator.as_bytes());
@@ -167,10 +171,18 @@ impl Source {
     pub fn can_resume(&self) -> bool {
         self.ranges && self.validator.is_some()
     }
-    /// 初始最多 16 个非空逻辑区间，与本轮并发数独立；为工作窃取的拆分保留到 32 的余量，调并发不能重新切分旧断点。
+    /// 网盘按每 64 KiB 一个区间起步，最多 48 个。仅首次创建工作文件时生成布局。
     pub fn ranges(&self) -> Vec<ByteRange> {
         let count = if self.can_resume() {
-            self.size.min(INITIAL_RANGES)
+            if self.cloud.is_some() {
+                self.size.min(
+                    self.size
+                        .div_ceil(BUFFER_SIZE as u64)
+                        .clamp(INITIAL_RANGES, 48),
+                )
+            } else {
+                self.size.min(INITIAL_RANGES)
+            }
         } else {
             u64::from(self.size > 0)
         };
@@ -188,7 +200,7 @@ impl Source {
     }
 }
 
-/// 新建任务的初始逻辑区间数上限；账本最多 32 个，其余名额只能由拆分占用。
+/// 普通来源的初始逻辑区间数上限。
 pub const INITIAL_RANGES: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,5 +1,6 @@
 //! 独立 V2 元数据：专用线程独占 SQLite，通过有界业务命令访问，不向调用者暴露连接。
 mod bt;
+pub mod cloud;
 mod credentials;
 mod database;
 mod disposition;
@@ -40,7 +41,10 @@ impl<T> Pending<T> {
 
 #[derive(Clone)]
 pub struct MetadataClient {
+    pub(crate) media: crate::media::Registry,
+    pub(crate) admission: crate::tasks::scheduling::Admission,
     sender: SyncSender<Command>,
+    cloud_operations: std::sync::Arc<tokio::sync::Mutex<()>>,
     service_claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -100,7 +104,10 @@ impl MetadataStore {
         match startup.recv().map_err(|_| Error::Closed)? {
             Ok(info) => Ok(Self {
                 client: MetadataClient {
+                    media: Default::default(),
+                    admission: Default::default(),
                     sender,
+                    cloud_operations: Default::default(),
                     service_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
                 worker: Some(worker),
@@ -175,7 +182,7 @@ impl MetadataClient {
         self.enqueue(move |connection,_|{connection.execute_batch(if reject{"CREATE TEMP TRIGGER reject_progress BEFORE UPDATE OF saved ON ranges BEGIN SELECT RAISE(ABORT,'test fault'); END;"}else{"DROP TRIGGER reject_progress;"})?;Ok(())})
     }
     /// 入队前完成验证，队列满即明确拒绝；不为等待入队创建无界任务或缓冲。
-    fn enqueue<T: Send + 'static>(
+    pub(crate) fn enqueue<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection, &Path) -> Result<T> + Send + 'static,
     ) -> Result<Pending<T>> {
@@ -197,7 +204,8 @@ impl MetadataClient {
             || !types::valid_id(&input.task_id)
             || !types::valid_text(&input.source_locator, 8192)
             || !types::valid_text(&input.target_path, 32768)
-            || !(1..=32).contains(&input.connections)
+            || !(1..=48).contains(&input.connections)
+            || (input.connections > 32 && !input.source_locator.starts_with("cloud-v1:"))
         {
             return Err(Error::InvalidInput);
         }
@@ -210,7 +218,7 @@ impl MetadataClient {
             || !(0..=MAX_INTEGER).contains(&plan.expected_generation)
             || !(0..=MAX_INTEGER).contains(&plan.total_bytes)
             || !types::valid_text(&plan.work_identity, 256)
-            || plan.ranges.len() > 32
+            || plan.ranges.len() > 48
         {
             return Err(Error::InvalidInput);
         }
@@ -236,7 +244,7 @@ impl MetadataClient {
     pub fn commit_checkpoint(&self, proof: SyncedCheckpoint) -> Result<Pending<()>> {
         if !types::valid_id(&proof.task_id)
             || !types::valid_text(&proof.work_identity, 256)
-            || proof.saved_prefixes.len() > 32
+            || proof.saved_prefixes.len() > 48
         {
             return Err(Error::InvalidInput);
         }
@@ -258,7 +266,7 @@ impl MetadataClient {
     pub fn invalidate_range(&self, input: InvalidateRange) -> Result<Pending<i64>> {
         if !types::valid_id(&input.task_id)
             || !types::valid_text(&input.work_identity, 256)
-            || input.range >= 32
+            || input.range >= 48
         {
             return Err(Error::InvalidInput);
         }
@@ -269,7 +277,7 @@ impl MetadataClient {
     pub fn split_range(&self, input: SplitRange) -> Result<Pending<()>> {
         if !types::valid_id(&input.task_id)
             || !types::valid_text(&input.work_identity, 256)
-            || input.victim >= 32
+            || input.victim >= 48
         {
             return Err(Error::InvalidInput);
         }
@@ -305,7 +313,7 @@ impl MetadataClient {
         self.enqueue(move |connection, _| transactions::list(connection, &after))
     }
 
-    /// 单任务详情最多 32 个区间，不提供全库范围或回执导出接口。
+    /// 单任务详情最多 48 个区间，不提供全库范围或回执导出接口。
     pub fn read_ranges(&self, id: String) -> Result<Pending<Vec<RangeRecord>>> {
         if !types::valid_id(&id) {
             return Err(Error::InvalidInput);

@@ -132,6 +132,11 @@ impl PreparedDownload {
         }
         self.started = true;
         let stopped = cancel.child_token();
+        let registration = self.metadata.media.register(
+            &self.plan.task_id,
+            self.client.clone(),
+            self.download.clone(),
+        );
         let mut workers = FuturesUnordered::new();
         let actual = if self.resumable {
             self.download.connections() as usize
@@ -141,6 +146,7 @@ impl PreparedDownload {
         // 区间数少于并发数时，多出的 worker 从一开始就去拆分最大的剩余区间；之后每个完成的 worker 同样窃取。
         for slot in 0..self.plan.ranges.len().max(actual) {
             workers.push(drive(Drive {
+                live: registration.live.clone(),
                 download: self.download.clone(),
                 index: (slot < self.plan.ranges.len()).then_some(slot),
                 plan: self.plan.clone(),
@@ -241,6 +247,7 @@ async fn save_checkpoint(
     Ok(saved)
 }
 struct Drive {
+    live: Arc<crate::media::Live>,
     download: Arc<dyn RangedPlan>,
     index: Option<usize>,
     plan: WriterPlan,
@@ -273,6 +280,9 @@ async fn steal(context: &Drive) -> Result<Option<usize>, RunError> {
         return Ok(None);
     }
     let _guard = context.gate.lock().await;
+    if !context.download.can_steal() {
+        return Ok(None);
+    }
     let download = context.download.clone();
     let split = context
         .client
@@ -313,14 +323,39 @@ async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
         current
     };
     let budget = context.client.budget();
+    let start_offset = context.download.ranges()[index].start;
+    let mut focus = context.live.subscribe();
     'lease: loop {
-        let mut transfer = context
-            .download
-            .open_range(index, prefix, context.cancel.clone())
-            .await?;
+        // 拖动时撤回尚在排队的预约，先给目标区间一个槽。只从已 ACK 的前缀重开。
+        let yield_slot = context.live.yield_for(index, *focus.borrow_and_update());
+        let mut transfer = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return Err(RunError::Cancelled),
+            _ = focus.changed() => continue 'lease,
+            result = context.download.open_range(index, prefix, context.cancel.clone()), if !yield_slot => result?,
+        };
+        if context.live.yield_for(index, *focus.borrow()) {
+            continue 'lease;
+        }
+        let _active = context.live.entered(index);
         loop {
             let mut buffer = budget.acquire(&context.cancel).await?;
-            let event = match transfer.next(buffer.bytes_mut()).await {
+            let result = {
+                let read = transfer.next(buffer.bytes_mut());
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut read => break result,
+                        _ = focus.changed() => {
+                            if context.live.yield_for(index, *focus.borrow_and_update()) {
+                                continue 'lease;
+                            }
+                        }
+                    }
+                }
+            };
+            let event = match result {
                 Ok(event) => event,
                 Err(error) => {
                     if releases == 0
@@ -333,8 +368,7 @@ async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
                             .iter()
                             .any(|(state, _)| *state == "transferring")
                     {
-                        let start = context.download.ranges()[index].start;
-                        prefix = transfer.position().saturating_sub(start);
+                        prefix = transfer.position().saturating_sub(start_offset);
                         releases += 1;
                         continue 'lease;
                     }
@@ -343,7 +377,16 @@ async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
             };
             match event {
                 StreamEvent::Data { offset, length } => {
+                    if !context
+                        .metadata
+                        .admission
+                        .pace(length, &context.cancel)
+                        .await
+                    {
+                        return Err(RunError::Cancelled);
+                    }
                     buffer.set_length(length)?;
+                    let start = std::time::Instant::now();
                     context
                         .client
                         .write(
@@ -356,6 +399,10 @@ async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
                             &context.cancel,
                         )
                         .await?;
+                    prefix = transfer.position().saturating_sub(start_offset);
+                    if start.elapsed() >= std::time::Duration::from_millis(40) {
+                        context.download.write_pressure();
+                    }
                 }
                 StreamEvent::Restart { .. } => {
                     drop(buffer);
@@ -380,6 +427,7 @@ async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
                         })
                         .await?;
                     generation = next;
+                    prefix = 0;
                     transfer.acknowledge_restart()?;
                 }
                 StreamEvent::Complete => return Ok(()),

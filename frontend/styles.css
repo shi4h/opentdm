@@ -983,7 +983,7 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] {
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line);
 }
-.bt-select-all-label {
+.bt-select-all-label, #renew-consent:not([hidden]) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -1074,6 +1074,30 @@ td { padding: 8px 10px; border-bottom: 1px solid var(--line); }
 }
 .settings-section:first-of-type { border-top: 0; padding-top: 2px; }
 .settings-section h3 { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; }
+.cloud-entry, .cloud-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.cloud-entry { justify-content: space-between; }
+.cloud-controls:not(:empty) { margin-top: 8px; }
+.cloud-item {
+  padding: 12px;
+  margin-top: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.cloud-item select {
+  color: var(--text);
+  background: var(--surface-elevated);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px;
+}
+.cloud-item .section-note { margin-top: 4px; }
 .theme-picker {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1261,3 +1285,79 @@ progress {
   .task-icon { display: none; }
   .task-actions { grid-column: 1 / -1; justify-content: flex-end; padding-top: 4px; border-top: 1px dashed var(--line); }
 }
+
+/* 网盘选择和任务分组 */
+#cloud-scan { text-align: center; margin-top: 10px; }
+#drive-dialog .cloud-controls :is(select, input) {
+  max-width: 215px;
+  min-width: 0;
+  color: var(--text);
+  background: var(--surface-elevated);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px;
+  font-size: 13px;
+}
+#drive-account, #drive-search { flex: 1; }
+#drive-code { width: 120px; }
+#drive-rows {
+  margin: 8px 0;
+  min-height: 70px;
+  max-height: min(30vh, 280px);
+  padding: 8px;
+  overflow: auto;
+  font-size: 13px;
+  background: var(--surface-subtle);
+  border-radius: var(--radius-md);
+}
+#drive-rows label { display: flex; gap: 8px; align-items: center; padding: 5px; overflow-wrap: anywhere; }
+#drive-rows small { margin-left: auto; }
+#drive-status, #drive-directory { margin-top: 8px; overflow-wrap: anywhere; }
+.drive-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-elevated);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.drive-group span { flex: 1 1 220px; }
+
+#schedule-dialog { width: min(600px, 94vw); max-height: 94vh; overflow-y: auto; }
+#schedule-fields { border: 0; min-width: 0; padding: 0; display: grid; gap: 10px; }
+#schedule-fields > label { display: flex; gap: 8px; align-items: center; }
+#schedule-fields input[type=checkbox] { width: 16px; height: 16px; }
+#schedule-fields section > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px 16px; }
+#schedule-fields #schedule-limits { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#schedule-fields section label { color: var(--muted); font-size: 12px; display: grid; gap: 4px; }
+#schedule-fields input[type=number], #task-priority { width: 100%; min-width: 0; }
+#schedule-form .dialog-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+
+[data-player-path] { overflow-wrap: anywhere; }
+#play-file { width: 100%; color: var(--text); background: var(--surface-elevated); border: 1px solid var(--line); border-radius: 8px; padding: 9px; }
+#play-choose, #player-choose { flex-shrink: 0; }
+
+#viewer {
+  position: fixed; right: 24px; bottom: 46px; z-index: 12;
+  width: min(520px, 62vw); overflow: hidden; border: 1px solid var(--line);
+  background: var(--surface-elevated); border-radius: var(--radius-lg); box-shadow: var(--shadow-md);
+}
+#viewer .dialog-header, .viewer-footer { padding: 8px 12px; margin: 0; display: flex; align-items: center; gap: 10px; }
+#viewer .dialog-header h2, .history-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; text-align: left; }
+#viewer .dialog-header h2 { font-size: 14px; }
+#viewer-video { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 46vh; background: #111; }
+#viewer-video:fullscreen { max-height: none; }
+#viewer-video.audio { height: 74px; }
+.viewer-footer { font-size: 12px; color: var(--muted); }
+#viewer-status { flex: 1; }
+.viewer-footer button { padding: 5px 9px; font-size: 12px; }
+#play-resume { display: flex; align-items: center; gap: 6px; margin: 12px 0; }
+#play-dialog .settings-section { margin-top: 14px; }
+#history-list { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); color: var(--muted); }
+#history-list button { width: 100%; justify-content: space-between; gap: 12px; padding: 12px; }
+#history-list time { color: var(--accent); font-variant-numeric: tabular-nums; }
+body:has(#viewer:not([hidden])) .toast-region { left: 18px; right: auto; }

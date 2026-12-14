@@ -51,11 +51,20 @@ function taskView(value, detail = false) {
   for (const key of ['id', 'filename', 'directory', 'state', 'operation', 'notice', 'error', 'errorStage']) text(task[key]);
   if (!task.id || !['queued', 'downloading', 'paused', 'finalizing', 'completed', 'failed'].includes(task.state)) throw new BridgeError();
   for (const key of ['removing', 'ranges', 'restart']) boolean(task[key]);
+  if (task.provider != null && !['quark', 'uc', 'aliyun', 'xunlei'].includes(task.provider)) throw new BridgeError();
+  if (task.group != null && !/^[0-9a-f]{32}$/.test(text(task.group))) throw new BridgeError();
+  if (task.canRenew !== undefined) {
+    boolean(task.canRenew);
+    task.generation = safeInteger(task.generation);
+    if (task.canRenew && (task.removing || !['paused', 'failed'].includes(task.state))) throw new BridgeError();
+  }
   // 字节与计数逐字段归一化，未来后端可用十进制字符串而不改变页面计算规则。
   for (const key of ['size', 'downloaded', 'speed', 'errorChunk', 'errorAttempts', 'errorAttemptLimit']) task[key] = safeInteger(task[key]);
   task.remaining = safeInteger(task.remaining, -1);
-  task.connections = safeInteger(task.connections, 1, 32);
-  for (const key of ['runningConnections', 'activeTransfers', 'waitingResources']) task[key] = safeInteger(task[key], 0, 32);
+  const maximum = task.provider ? 48 : 32;
+  task.priority = safeInteger(task.priority ?? 1, 0, 2);
+  task.connections = safeInteger(task.connections, 1, maximum);
+  for (const key of ['runningConnections', 'activeTransfers', 'waitingResources']) task[key] = safeInteger(task[key], 0, maximum);
   time(task.errorAt);
   task.retry = { ...record(task.retry) };
   for (const key of ['waiting', 'attempt', 'limit']) task.retry[key] = safeInteger(task.retry[key]);
@@ -95,6 +104,83 @@ export function currentDetails(value) {
 
 /** 已知动作结果只通过规范回执返回，缺失 error 不等于成功。 */
 export function actionResult(value) { record(value); text(value.error); text(value.notice); return value; }
+
+export function playback(value, request = {}) {
+  record(value);
+  const error = text(value.error);
+  if (error || ['stop', 'save'].includes(request.action)) return { error };
+  if (request.action === 'play') {
+    const address = value.address;
+    if (request.internal) {
+      const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/[a-f0-9]{32}$/.exec(text(address));
+      if (!match || Number(match[1]) > 65535) throw new BridgeError();
+    } else if (address !== null) throw new BridgeError();
+    return { error, address, session: safeInteger(value.session, 1), position: safeInteger(value.position) };
+  }
+  if (request.action === 'position') return { error, position: safeInteger(value.position) };
+  if (request.action === 'history') {
+    if (!Array.isArray(value.history) || value.history.length > 50) throw new BridgeError();
+    return { error, history: value.history.map(item => ({
+      id: text(record(item).id), name: text(item.name), generation: safeInteger(item.generation),
+      position: safeInteger(item.position), index: item.index === null ? null : safeInteger(item.index, 0, 99999),
+    })) };
+  }
+  if (Array.isArray(value.files)) {
+    const files = value.files.map(file => ({ name: text(record(file).name), index: safeInteger(file.index) }));
+    return { files, error };
+  }
+  const status = { error, player: text(value.player), active: value.active === null ? null : text(value.active) };
+  if (value.reports !== undefined) status.reports = boolean(value.reports);
+  return status;
+}
+
+export function scheduling(value) {
+  record(value);
+  const result = { automatic: boolean(value.automatic), mechanical: boolean(value.mechanical) };
+  for (const key of ['tasks', 'httpTasks', 'ftpTasks', 'hlsTasks', 'btTasks', 'cloudTasks']) {
+    result[key] = safeInteger(value[key], 1, 6);
+  }
+  for (const key of ['service', 'account', 'host', 'perTask']) {
+    result[key] = safeInteger(value[key], 1, ['host', 'perTask'].includes(key) ? 48 : 60);
+  }
+  for (const key of ['downloadKib', 'uploadKib', 'writeKib']) {
+    result[key] = safeInteger(value[key], 0, 1048576);
+    if (result[key] && result[key] < 16) throw new BridgeError();
+  }
+  return result;
+}
+
+export function cloudPanel(value) {
+  const { providers, accounts, copies, more } = record(value);
+  if (![providers, accounts, copies].every(Array.isArray) || copies.length > 50) throw new BridgeError();
+  function provider(name) {
+    if (!['quark', 'uc', 'aliyun', 'xunlei'].includes(name)) throw new BridgeError();
+    return name;
+  }
+  function accountKey(key) {
+    if (!/^[0-9a-f]{64}$/.test(text(key))) throw new BridgeError();
+    return key;
+  }
+  // 只将管理所需的字段交给页面，拒绝未知状态和缺少归属的副本。
+  const accountRows = accounts.map(row => {
+    const { id, name, isDefault, expired, policy, pending } = record(row);
+    if (pending !== null && !/^[A-Za-z0-9_-]{1,128}$/.test(text(pending))) throw new BridgeError();
+    if (!['ask', 'submission', 'session', 'always', 'direct'].includes(policy)) throw new BridgeError();
+    return { id: accountKey(id), provider: provider(row.provider), name: text(name), isDefault: boolean(isDefault), expired: boolean(expired), policy, pending };
+  });
+  const copyRows = copies.map(row => {
+    const { id, account, directory, bytes, state, released, retained } = record(row);
+    if (!/^[0-9a-f]{32}$/.test(text(id)) || !['review', 'login', 'consent', 'failed', 'checking', 'pending', 'paused', 'active'].includes(state)) throw new BridgeError();
+    return { id, provider: provider(row.provider), account: accountKey(account), bytes: safeInteger(bytes), directory: text(directory), state, released: boolean(released), retained: boolean(retained) };
+  });
+  return { providers: providers.map(provider), accounts: accountRows, copies: copyRows, more: boolean(more) };
+}
+/** 重下确认只在校验失败且宿主明确允许时显示。 */
+export function renewResult(value, request) {
+  actionResult(value);
+  if (boolean(value.canRestart) && (!value.error || request.restart)) throw new BridgeError();
+  return value;
+}
 /** 新增成功必须有任务 ID，已知拒绝必须有明确错误；不补造身份。 */
 export function addResult(value) {
   record(value); text(value.id); text(value.field); text(value.error);
@@ -231,4 +317,32 @@ export function btTrackersResult(value) {
     if (!/^(?:https?|udp):\/\/[^/@?#\s]+$/.test(text(label))) throw new BridgeError();
   }
   return { labels, error: text(error) };
+}
+
+export function cloudFiles(value, request) {
+  record(value);
+  if (value.error) return { error: text(value.error) };
+  const hash = id => {
+    if (!/^[0-9a-f]{64}$/.test(text(id))) throw new BridgeError();
+    return id;
+  };
+  if (request.action === 'login' || request.action === 'bind') {
+    if (value.state === 'done' || (request.action === 'login' && value.state === 'waiting')) return { state: value.state };
+    if (value.state !== 'scan' || !/^[a-f0-9]{32}$/.test(text(value.id)) || !/^[01]{441,31329}$/.test(text(value.bits)) || !Number.isInteger(Math.sqrt(value.bits.length))) throw new BridgeError();
+    return { state: value.state, id: value.id, bits: value.bits };
+  }
+  if (!Array.isArray(value.items)) throw new BridgeError();
+  if (request.action === 'browse') {
+    if (!/^[a-f0-9]{32}$/.test(text(value.group))) throw new BridgeError();
+    const items = value.items.map(item => {
+      if (!Array.isArray(record(item).path) || !item.path.length) throw new BridgeError();
+      return { id: hash(item.id), folder: boolean(item.folder), path: item.path.map(text), bytes: safeInteger(item.bytes) };
+    });
+    return { group: value.group, items };
+  }
+  if (request.action !== 'submit' || value.items.length !== request.ids.length) throw new BridgeError();
+  return { items: value.items.map((item, i) => {
+    if (hash(record(item).item) !== request.ids[i] || (text(item.error) ? item.task !== null : !text(item.task))) throw new BridgeError();
+    return { item: item.item, task: item.task, duplicate: boolean(item.duplicate), error: item.error };
+  }) };
 }

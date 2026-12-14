@@ -875,6 +875,62 @@ fn legacy_submission(connection: &Connection, id: &str) {
         .unwrap();
 }
 
+#[test]
+fn schema_five_backup_and_saved_ranges_survive_cloud_upgrade() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data-v2");
+    fs::create_dir(&root).unwrap();
+    let old = Connection::open(root.join("metadata.sqlite3")).unwrap();
+    for sql in [
+        database::SCHEMA,
+        database::UPGRADE_V2,
+        database::UPGRADE_V3,
+        include_str!("schema-v4.sql"),
+        include_str!("schema-v5.sql"),
+    ] {
+        old.execute_batch(sql).unwrap();
+    }
+    legacy_submission(&old, "retained");
+    old.execute_batch(
+        "UPDATE tasks SET generation=1,total_bytes=8 WHERE id='retained';
+         INSERT INTO ranges VALUES('retained',0,1,0,8,3);",
+    )
+    .unwrap();
+    drop(old);
+    let store = MetadataStore::open(root.clone()).unwrap();
+    assert_eq!(store.info().schema_version, database::SCHEMA_VERSION);
+    let ranges = store
+        .client()
+        .read_ranges("retained".into())
+        .unwrap()
+        .blocking_wait()
+        .unwrap();
+    assert_eq!(ranges[0].saved, 3);
+    let backup = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("backup-schema-5-")
+        })
+        .unwrap();
+    let backup = Connection::open(backup).unwrap();
+    assert_eq!(
+        backup
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        backup
+            .query_row("SELECT saved FROM ranges", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+
 /// 已知 schema 1 升级前创建一致备份，所有任务、前缀、回执和数据空间身份均保持原值。
 #[test]
 fn schema_one_upgrade_preserves_existing_v2_data_and_backup() {
@@ -1041,4 +1097,127 @@ fn schema_two_upgrades_to_three_keeping_tasks_and_adding_bt_tables() {
         assert_eq!(count(&format!("SELECT count(*) FROM {table}")), 0);
     }
     assert_eq!(count("PRAGMA user_version"), database::SCHEMA_VERSION);
+}
+
+#[test]
+fn scheduling_schema_six_keeps_full_layout_and_bindings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data-v2");
+    fs::create_dir(&root).unwrap();
+    let old = Connection::open(root.join("metadata.sqlite3")).unwrap();
+    for sql in [
+        database::SCHEMA,
+        database::UPGRADE_V2,
+        database::UPGRADE_V3,
+        include_str!("schema-v4.sql"),
+        include_str!("schema-v5.sql"),
+        include_str!("schema-v6.sql"),
+    ] {
+        old.execute_batch(sql).unwrap();
+    }
+    legacy_submission(&old, "old");
+    old.execute_batch("UPDATE tasks SET source_locator='cloud-v1:uc:old', generation=1,total_bytes=1024,connections=32 WHERE id='old';
+        INSERT INTO task_runtime(task_id,directory_path,final_name,target_key,directory_record,phase) VALUES('old','dir','old',hex(zeroblob(32)),'{}','registered');
+        INSERT INTO cloud_bindings(task_id,account,submission) VALUES('old',hex(zeroblob(32)),'submission');
+        WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<31)
+        INSERT INTO ranges SELECT 'old',x,1,32*x,32*x+32,x FROM n;").unwrap();
+    drop(old);
+    let store = MetadataStore::open(root.clone()).unwrap();
+    let client = store.client();
+    let ranges = client
+        .read_ranges("old".into())
+        .unwrap()
+        .blocking_wait()
+        .unwrap();
+    assert_eq!(ranges.len(), 32);
+    for (i, r) in ranges.iter().enumerate() {
+        let i = i as i64;
+        assert_eq!((r.start, r.end, r.saved), (32 * i, 32 * i + 32, i));
+    }
+    client.enqueue(|db,_|{
+        let row=db.query_row("SELECT t.connections,t.priority FROM tasks t JOIN task_runtime r ON r.task_id=t.id JOIN cloud_bindings c ON c.task_id=t.id JOIN submissions s ON s.task_id=t.id WHERE t.id='old'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+        assert_eq!(row,(32,1));
+        assert!(db.execute_batch("UPDATE tasks SET connections=49").is_err());
+        assert!(db.execute_batch("UPDATE tasks SET priority=3").is_err());
+        assert!(db.execute_batch("UPDATE ranges SET ordinal=48 WHERE ordinal=31").is_err());
+        assert_eq!(db.query_row("PRAGMA foreign_keys",[],|row|row.get::<_,i64>(0))?,1);
+        Ok(())
+    }).unwrap().blocking_wait().unwrap();
+    assert!(fs::read_dir(root).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("backup-schema-6-")));
+}
+
+#[tokio::test]
+async fn media_schema_seven_preserves_settings_and_player_across_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data-v2");
+    fs::create_dir(&root).unwrap();
+    let old = Connection::open(root.join("metadata.sqlite3")).unwrap();
+    for sql in [
+        database::SCHEMA,
+        database::UPGRADE_V2,
+        database::UPGRADE_V3,
+        include_str!("schema-v4.sql"),
+        include_str!("schema-v5.sql"),
+        include_str!("schema-v6.sql"),
+        include_str!("schema-v7.sql"),
+    ] {
+        old.execute_batch(sql).unwrap();
+    }
+    let config = crate::tasks::Scheduling {
+        host: 19,
+        ..Default::default()
+    };
+    old.execute(
+        "INSERT INTO scheduling VALUES(1, ?1)",
+        [serde_json::to_string(&config).unwrap()],
+    )
+    .unwrap();
+    drop(old);
+    let store = MetadataStore::open(root.clone()).unwrap();
+    let player = temp.path().join("my player").to_string_lossy().into_owned();
+    let client = store.client();
+    assert_eq!(
+        client.scheduling(None).unwrap().resolve().await.unwrap(),
+        config
+    );
+    assert_eq!(client.external_player(None).await.unwrap(), None);
+    client.external_player(Some(player.clone())).await.unwrap();
+    store.close().unwrap();
+    let store = MetadataStore::open(root).unwrap();
+    assert_eq!(
+        store.client().external_player(None).await.unwrap(),
+        Some(player)
+    );
+}
+
+#[tokio::test]
+async fn media_schema_eight_upgrades_with_player_and_empty_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data-v2");
+    fs::create_dir(&root).unwrap();
+    let old = Connection::open(root.join("metadata.sqlite3")).unwrap();
+    for sql in [
+        database::SCHEMA,
+        database::UPGRADE_V2,
+        database::UPGRADE_V3,
+        include_str!("schema-v4.sql"),
+        include_str!("schema-v5.sql"),
+        include_str!("schema-v6.sql"),
+        include_str!("schema-v7.sql"),
+        database::UPGRADE_V8,
+    ] {
+        old.execute_batch(sql).unwrap();
+    }
+    let player = temp.path().join("mpv").to_string_lossy().into_owned();
+    old.execute("INSERT INTO external_player VALUES(1,?1)", [&player])
+        .unwrap();
+    drop(old);
+    let store = MetadataStore::open(root).unwrap();
+    let db = store.client();
+    assert_eq!(db.external_player(None).await.unwrap(), Some(player));
+    assert!(db.playback_history().await.unwrap().is_empty());
 }

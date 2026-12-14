@@ -1,4 +1,4 @@
-use super::{actor::Actor, batch::*, prepare::Resources, types::*};
+use super::{actor::Actor, batch::*, prepare::Resources, types::*, Scheduling};
 use crate::metadata::MetadataClient;
 use opentdm_engine::{
     http::{limit::RequestLimiter, CancellationToken, HttpEngine},
@@ -36,10 +36,13 @@ impl<T> Reply<T> {
 pub(crate) enum Command {
     AddBatch(BatchAddRequest, Reply<BatchAddResult>),
     ControlBatch(BatchControlRequest, Reply<BatchControlResult>),
+    Cloud(Box<super::prepare::ValidatedAdd>, Reply<AddResult>),
     Add(AddRequest, Reply<AddResult>),
     Pause(String, Reply<()>),
     Resume(String, bool, Reply<()>),
-    Connections(String, u8, Reply<()>),
+    Renew(RenewRequest, Reply<()>),
+    Connections(String, u8, Option<u8>, Reply<()>),
+    Scheduling(Option<Scheduling>, Reply<Scheduling>),
     List(Reply<TaskSnapshot>),
     Details(String, Reply<TaskDetails>),
     Resources(Reply<ResourceSnapshot>),
@@ -48,6 +51,7 @@ pub(crate) enum Command {
 }
 #[derive(Clone)]
 pub struct TaskClient {
+    pub cloud: crate::metadata::cloud::CloudService,
     sender: tokio::sync::mpsc::Sender<Command>,
     slots: Arc<Semaphore>,
     stop_slot: Arc<Semaphore>,
@@ -72,6 +76,15 @@ impl TaskService {
         limiter: RequestLimiter,
         http: HttpEngine,
     ) -> Result<Self> {
+        let cloud = crate::metadata::cloud::CloudService::desktop(metadata.clone());
+        Self::open_with_cloud(metadata, limiter, http, cloud)
+    }
+    pub(crate) fn open_with_cloud(
+        metadata: MetadataClient,
+        limiter: RequestLimiter,
+        http: HttpEngine,
+        cloud: crate::metadata::cloud::CloudService,
+    ) -> Result<Self> {
         let lease = metadata.claim_service()?;
         let credentials = metadata.clone();
         // 逐跳读取当前数据空间的小型密文，变更设置不产生调度命令。
@@ -87,10 +100,13 @@ impl TaskService {
             })
         }));
         let resources = Resources {
+            cloud: cloud.clone(),
             metadata,
             http,
             ftp_pool: Default::default(),
-            budget: BufferBudget::standard(),
+            // 每份工作最多占用一个缓冲，排队者也计入，避免持有响应的任务等待排队者归还缓冲。
+            budget: BufferBudget::new(6 * 48, opentdm_engine::http::BUFFER_SIZE)
+                .map_err(|_| ServiceError::new(ErrorCode::Internal))?,
         };
         let (sender, receiver) = tokio::sync::mpsc::channel(65);
         let (revisions, revision) = watch::channel(1);
@@ -131,6 +147,7 @@ impl TaskService {
         match startup.recv() {
             Ok(Ok(())) => Ok(Self {
                 client: TaskClient {
+                    cloud,
                     sender,
                     slots: Arc::new(Semaphore::new(64)),
                     stop_slot: Arc::new(Semaphore::new(1)),
@@ -223,6 +240,10 @@ impl TaskClient {
             .map_err(|_| ServiceError::new(ErrorCode::ResultUnknown))?
     }
     /// 可靠接收只表示任务已持久登记；重复 key 必须携带相同的规范化输入。
+    pub(crate) async fn add_cloud(&self, input: super::prepare::ValidatedAdd) -> Result<AddResult> {
+        self.call(|reply| Command::Cloud(Box::new(input), reply))
+            .await
+    }
     pub async fn add(&self, request: AddRequest) -> Result<AddResult> {
         self.call(|reply| Command::Add(request, reply)).await
     }
@@ -247,16 +268,34 @@ impl TaskClient {
     pub async fn retry(&self, id: String) -> Result<()> {
         self.call(|reply| Command::Resume(id, true, reply)).await
     }
+    /// 核验新地址并原子切换到下一轮下载。仅显式确认重下时可放弃原断点。
+    pub async fn renew_source(&self, request: RenewRequest) -> Result<()> {
+        if request.url.len() > 8192 || request.id.len() > 128 {
+            return Err(ServiceError::new(ErrorCode::InvalidInput));
+        }
+        self.call(|reply| Command::Renew(request, reply)).await
+    }
     /// 设置下一轮偏好，正在执行的连接数与逻辑区间不受影响。
     pub async fn set_connections(&self, id: String, connections: u8) -> Result<()> {
-        self.call(|reply| Command::Connections(id, connections, reply))
+        self.set_preferences(id, connections, None).await
+    }
+    pub async fn scheduling(&self, config: Option<Scheduling>) -> Result<Scheduling> {
+        self.call(|reply| Command::Scheduling(config, reply)).await
+    }
+    pub async fn set_preferences(
+        &self,
+        id: String,
+        connections: u8,
+        priority: Option<u8>,
+    ) -> Result<()> {
+        self.call(|reply| Command::Connections(id, connections, priority, reply))
             .await
     }
     /// 轻量列表与变更通知使用同一 revision，快照不包含原始来源、认证信息和工作记录。
     pub async fn list(&self) -> Result<TaskSnapshot> {
         self.call(Command::List).await
     }
-    /// 单任务详情至多 32 个区间，不扫描所有工作文件或全量历史回执。
+    /// 单任务详情至多 48 个区间，不扫描所有工作文件或全量历史回执。
     pub async fn details(&self, id: String) -> Result<TaskDetails> {
         self.call(|reply| Command::Details(id, reply)).await
     }

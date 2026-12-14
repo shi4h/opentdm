@@ -10,10 +10,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -138,6 +135,7 @@ impl Hub {
     ) -> Result<Identity> {
         let url = file.endpoint(&self.origin, revision, true);
         let spec = RequestSpec {
+            referer: None,
             quota_wait: None,
             url,
             authorization: None,
@@ -220,51 +218,14 @@ fn metadata_error() -> Error {
 }
 pub(super) struct Session {
     pub identity: Identity,
-    generation: AtomicU8,
-    refresh: tokio::sync::Mutex<Option<Error>>,
+    refresh: RefreshGate,
 }
 impl Session {
-    /// 调度独享刷新预算，所有区间共享同一代次和最终失败。
+    /// 各轮调度独立持有刷新预算。
     fn new(identity: Identity) -> Self {
         Self {
             identity,
-            generation: AtomicU8::new(0),
-            refresh: Default::default(),
-        }
-    }
-    /// 过期时只有首个等待者核对固定提交；普通区间无须持有网络锁。
-    async fn refresh(
-        &self,
-        engine: &HttpEngine,
-        previous: u8,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let mut failure = tokio::select! {
-            biased;
-            _=cancel.cancelled()=>return Err(Error::new(Stage::Headers,Failure::Cancelled)),
-            lock=self.refresh.lock()=>lock
-        };
-        if let Some(err) = failure.as_ref() {
-            return Err(err.clone());
-        }
-        if self.generation.load(Ordering::Acquire) != previous {
-            return Ok(());
-        }
-        if previous >= 3 {
-            return Err(Error::new(Stage::Headers, Failure::AddressExpired));
-        }
-        // 失败结果留给同代等待者，防止权限被撤销后并发触发大量身份请求。
-        match engine.revalidate(&self.identity, cancel).await {
-            Ok(()) => {
-                self.generation.store(previous + 1, Ordering::Release);
-                Ok(())
-            }
-            Err(err) => {
-                if err.failure != Failure::Cancelled {
-                    *failure = Some(err.clone());
-                }
-                Err(err)
-            }
+            refresh: RefreshGate::default(),
         }
     }
     /// 每个实际 Range 都到固定提交取得匹配的地址，刷新后仅重发一次原 Range。
@@ -274,10 +235,7 @@ impl Session {
         spec: RequestSpec,
         cancel: &CancellationToken,
     ) -> std::result::Result<OpenResponse, RequestFailure> {
-        if let Some(err) = self.refresh.try_lock().ok().and_then(|state| state.clone()) {
-            return Err(err.into());
-        }
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.refresh.current()?;
         let response = self.follow(engine, spec.clone(), generation, cancel).await;
         if !response
             .as_ref()
@@ -286,14 +244,13 @@ impl Session {
             return response;
         }
         // 重发只使用完成核验后的代次；第二次过期直接交给用户。
-        self.refresh(engine, generation, cancel).await?;
-        self.follow(
-            engine,
-            spec,
-            self.generation.load(Ordering::Acquire),
-            cancel,
-        )
-        .await
+        let renewed = self
+            .refresh
+            .renew(generation, cancel, || {
+                engine.revalidate(&self.identity, cancel)
+            })
+            .await?;
+        self.follow(engine, spec, renewed, cancel).await
     }
     /// 每次跳转从固定提交开始，为已刷新的请求添加一次性查询值，避免命中旧签名缓存。
     async fn follow(

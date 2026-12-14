@@ -86,6 +86,7 @@ impl HttpEngine {
         cancel: &CancellationToken,
     ) -> std::result::Result<(u64, bool, Option<[u8; 32]>), RequestFailure> {
         let spec = RequestSpec {
+            referer: None,
             quota_wait: None,
             authorization: None,
             url: parse_url(raw)?,
@@ -122,6 +123,7 @@ impl HttpEngine {
         cancel: &CancellationToken,
     ) -> std::result::Result<Fetched, RequestFailure> {
         let spec = RequestSpec {
+            referer: None,
             quota_wait: None,
             authorization: None,
             url: parse_url(raw)?,

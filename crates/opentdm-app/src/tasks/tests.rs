@@ -1,4 +1,5 @@
 mod hf;
+mod media;
 use super::*;
 use crate::{
     download::FileTarget,
@@ -25,9 +26,11 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 mod batches;
+mod cloud;
 mod disposition;
 mod ftp;
 mod hls;
+mod renewal;
 
 #[derive(Clone)]
 struct SourceControl {
@@ -35,6 +38,7 @@ struct SourceControl {
     version: Arc<AtomicUsize>,
     requests: Arc<AtomicUsize>,
     body_requests: Arc<AtomicUsize>,
+    held_hosts: Arc<[AtomicUsize; 2]>,
     fail_data: Arc<AtomicBool>,
     hold_probe: Arc<AtomicBool>,
     probe_gate: Arc<Semaphore>,
@@ -54,13 +58,20 @@ impl Drop for Server {
 }
 /// 动态回环端口提供真实 HTTP，门闩分别控制探测和正文，便于观测四准备／三活动边界。
 async fn server(hold_body: bool) -> Server {
+    sized_server(hold_body, 65536).await
+}
+async fn sized_server(hold_body: bool, size: usize) -> Server {
+    payload_server(hold_body, (0..size).map(|n| (n % 251) as u8).collect()).await
+}
+async fn payload_server(hold_body: bool, data: Vec<u8>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/payload?signature=synthetic-secret",
         listener.local_addr().unwrap()
     );
     let control = SourceControl {
-        data: Arc::new((0..65536).map(|n| (n % 251) as u8).collect()),
+        held_hosts: Default::default(),
+        data: Arc::new(data),
         version: Arc::new(AtomicUsize::new(1)),
         requests: Arc::new(AtomicUsize::new(0)),
         body_requests: Arc::new(AtomicUsize::new(0)),
@@ -116,12 +127,25 @@ async fn serve(mut socket: TcpStream, control: SourceControl) {
         })
         .unwrap_or((0, control.data.len()));
     let probe = start == 0 && end == 1;
+    let second = request.starts_with("GET /second ");
+    if request.starts_with("GET /multi ") && !probe && (start / 65536) % 2 == 1 {
+        let port = socket.local_addr().unwrap().port();
+        let redirect=format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = socket.write_all(redirect.as_bytes()).await;
+        return;
+    }
     if probe && control.hold_probe.load(Ordering::SeqCst) {
         let mut closed = [0; 1];
         tokio::select! {_=control.probe_gate.acquire()=>{},_=socket.read(&mut closed)=>{return;}}
     }
     if !probe {
         control.body_requests.fetch_add(1, Ordering::SeqCst);
+    }
+    if !probe && request.starts_with("GET /payload?signature=expired ") {
+        let _ = socket
+            .write_all(b"HTTP/1.1 403 Expired\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
     }
     if !probe && control.fail_data.load(Ordering::SeqCst) {
         let _ = socket
@@ -130,18 +154,43 @@ async fn serve(mut socket: TcpStream, control: SourceControl) {
         return;
     }
     let version = control.version.load(Ordering::SeqCst);
-    let head=format!("HTTP/1.1 206 OK\r\nConnection: close\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"v{version}\"\r\nContent-Disposition: attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95.bin\r\n\r\n",end-start,start,end-1,control.data.len());
+    let total = if request.starts_with("GET /payload?signature=shorter ") {
+        control.data.len() - 1
+    } else {
+        control.data.len()
+    };
+    let head = format!(
+        "HTTP/1.1 206 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
+         Content-Range: bytes {}-{}/{total}\r\nETag: \"v{version}\"\r\n\
+         Content-Disposition: attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95.bin\r\n\r\n",
+        end - start,
+        start,
+        end - 1
+    );
     if socket.write_all(head.as_bytes()).await.is_err() {
         return;
     }
-    let body = &control.data[start..end];
-    if control.hold_body && !probe {
+    let replacement;
+    let body = if request.starts_with("GET /payload?signature=replacement ") {
+        replacement = vec![42; end - start];
+        replacement.as_slice()
+    } else {
+        &control.data[start..end]
+    };
+    if control.hold_body && body.len() > 64 {
         let prefix = body.len().min(64);
         if socket.write_all(&body[..prefix]).await.is_err() {
             return;
         }
         let mut closed = [0; 1];
-        tokio::select! {_=control.body_gate.acquire()=>{},_=socket.read(&mut closed)=>{return;}}
+        let held = &control.held_hosts[usize::from(second)];
+        held.fetch_add(1, Ordering::SeqCst);
+        let cancelled =
+            tokio::select! {_=control.body_gate.acquire()=>false,_=socket.read(&mut closed)=>true};
+        held.fetch_sub(1, Ordering::SeqCst);
+        if cancelled {
+            return;
+        }
         let _ = socket.write_all(&body[prefix..]).await;
     } else {
         let _ = socket.write_all(body).await;
@@ -263,6 +312,49 @@ async fn lost_add_reply_does_not_cancel_acceptance() {
         .unwrap();
     assert_eq!(client.list().await.unwrap().tasks.len(), 1);
     client.pause(accepted.id).await.unwrap();
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduling_queued_priority_takes_next_slot_and_preserves_fifo_turn() {
+    let server = server(true).await;
+    let temp = tempfile::tempdir().unwrap();
+    let (_store, mut service, directory) = setup(temp.path());
+    let client = service.client();
+    client
+        .scheduling(Some(Scheduling {
+            tasks: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for key in ["first", "normal", "high-a", "high-b", "high-c"] {
+        ids.push(
+            client
+                .add(request(&server, &directory, key))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    wait_task(&client, &ids[0], |task| task.written_bytes > 0).await;
+    for id in &ids[2..] {
+        assert_eq!(
+            client.details(id.clone()).await.unwrap().task.operation,
+            Some(Operation::Waiting)
+        );
+        client
+            .set_preferences(id.clone(), 8, Some(2))
+            .await
+            .unwrap();
+    }
+    // 第四次分配让最早入队的普通任务取得进展。
+    for (running, next) in [(0, 2), (2, 3), (3, 1), (1, 4)] {
+        client.pause(ids[running].clone()).await.unwrap();
+        wait_task(&client, &ids[next], |task| task.written_bytes > 0).await;
+        assert_eq!(client.resources().await.unwrap().active, 1);
+    }
     service.stop().await.unwrap();
 }
 
@@ -725,6 +817,7 @@ async fn interrupted_creation_keeps_unknown_work_file() {
     store
         .client()
         .register_task(crate::metadata::Registration {
+            cloud: None,
             hls_segments: None,
             submission: Submission {
                 key: "crash".into(),

@@ -17,10 +17,12 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with((0..32_768u32).map(|i| (i % 13) as u8).collect()).await
+}
+async fn fixture_with(first: Vec<u8>) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let content = temp.path().join("album");
     std::fs::create_dir_all(content.join("sub")).unwrap();
-    let first: Vec<u8> = (0..32_768u32).map(|i| (i % 13) as u8).collect();
     let second: Vec<u8> = (0..32_768u32).map(|i| (i % 7) as u8).collect();
     std::fs::write(content.join("a.bin"), &first).unwrap();
     std::fs::write(content.join("sub").join("b.bin"), &second).unwrap();
@@ -591,4 +593,100 @@ async fn magnet_trackers_survive_edit_and_restart_without_reannouncing_removed_u
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_bt_selected_piece_verified_before_and_after_download() {
+    use crate::media::{Media, Session};
+    let fixture = fixture_with(crate::media::wave(32_768)).await;
+    let service = &fixture.service;
+    let preview = service
+        .preview(&BtSource::Torrent(fixture.torrent.clone()))
+        .await
+        .unwrap();
+    let index = preview
+        .files
+        .iter()
+        .position(|f| f.path == "a.bin")
+        .unwrap();
+    let (_, row) = service
+        .add(request(&fixture, "media-bt", Some(vec![index])))
+        .await
+        .unwrap();
+    let open = |generation, file| Media::torrent(service.clone(), row.id.clone(), generation, file);
+    assert!(open(row.generation, 1 - index).await.is_err());
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .unwrap();
+    let empty = Session::open(open(row.generation, index).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        http.get(empty.address()).send().await.unwrap().status(),
+        503
+    );
+    empty.close().await;
+    let running = service.start(&row.id).await.unwrap();
+    let live = Session::open(open(running.generation, index).await.unwrap())
+        .await
+        .unwrap();
+    let bytes = http
+        .get(live.address())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), fixture.first.as_slice());
+    live.close().await;
+    let done = finished(service, &row.id).await;
+    let published = Session::open(open(done.generation, index).await.unwrap())
+        .await
+        .unwrap();
+    let range = || {
+        http.get(published.address())
+            .header("Range", "bytes=16383-16385")
+    };
+    assert_eq!(
+        range()
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        &fixture.first[16383..16386]
+    );
+    std::fs::write(fixture.downloads.join("album/a.bin"), vec![0; 32768]).unwrap();
+    assert_eq!(range().send().await.unwrap().status(), 503);
+    published.close().await;
+}
+
+#[tokio::test]
+async fn media_history_tracks_each_selected_torrent_file() {
+    let fixture = fixture().await;
+    let (_, row) = fixture
+        .service
+        .add(request(&fixture, "media-bt-history", None))
+        .await
+        .unwrap();
+    let db = fixture._store.client();
+    let bookmark = |index| db.bookmark(row.id.clone(), row.generation, Some(index));
+    let first = bookmark(0).await.unwrap();
+    let second = bookmark(1).await.unwrap();
+    assert!(!first.same_file(&second));
+    assert!(bookmark(2).await.is_err());
+    first.save(1000).await.unwrap();
+    second.save(2500).await.unwrap();
+    let items = db.playback_history().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!((items[0].index, items[0].position), (Some(1), 2500));
+    assert_eq!(bookmark(0).await.unwrap().position, 1000);
+    fixture.service.delete(&row.id).await.unwrap();
+    assert!(first.save(3000).await.is_err());
+    assert!(db.playback_history().await.unwrap().is_empty());
 }

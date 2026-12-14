@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { parseConnections, connectionSummary } from '../frontend/connections.js';
 
 test('并发输入限定完整整数，拒绝空值、分数、指数和越界', () => {
+  assert.equal(parseConnections('48', 48), 48);
+  assert.equal(parseConnections('49', 48), null);
   for (const value of ['1', '8', '16', '32']) assert.equal(parseConnections(value), Number(value));
   for (const value of ['', ' ', '0', '-1', '33', '2.5', '1e1', 'Infinity', '8x']) assert.equal(parseConnections(value), null);
 });

@@ -47,6 +47,7 @@ export function installBatchControls({ call, refresh, changed }) {
     element('remove-consequence').textContent = removal.unfinished > 0
       ? `其中 ${removal.unfinished} 项尚未完成，删除后将清理临时分块与断点；已完成的最终文件会保留。`
       : '仅删除任务记录，已下载完成的最终文件会保留在原目录。';
+    element('remove-consequence').textContent += ' 相关播放会话将结束。';
     const names = removal.targets.slice(0, 10).map(task => task.filename).join('、');
     element('remove-targets').textContent = names + (removal.targets.length > 10 ? ` 等 ${removal.targets.length} 项` : '');
     confirmation.showModal();

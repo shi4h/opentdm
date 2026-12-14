@@ -30,6 +30,9 @@ impl WriteTarget for FileTarget {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), IoFailure> {
         self.work.write_at(offset, bytes).map_err(map_error)
     }
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<usize, IoFailure> {
+        self.work.read_at(offset, bytes).map_err(map_error)
+    }
     /// 同步调用完成后引擎才能生成 SyncProof，错误只保留受控系统类别。
     fn sync_all(&mut self) -> Result<(), IoFailure> {
         self.work.sync_all().map_err(map_error)

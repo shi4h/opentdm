@@ -17,7 +17,13 @@ pub struct WriteRequest {
     pub offset: u64,
     pub buffer: BufferLease,
 }
+/// 读取已写入的连续字节，同时定位前方第一个未写入的区间。
+pub struct ReadBlock {
+    pub bytes: Vec<u8>,
+    pub next_gap: Option<(usize, u64)>,
+}
 enum Command {
+    Read(u64, u64, usize, oneshot::Sender<Result<ReadBlock>>),
     Write(WriteRequest, oneshot::Sender<Result<WriteAck>>),
     Sync(oneshot::Sender<Result<SyncProof>>),
     Reset(ResetRange, oneshot::Sender<Result<()>>),
@@ -100,7 +106,11 @@ impl<T: WriteTarget> Writer<T> {
                         if matches!(envelope.command, Command::Shutdown) {
                             break;
                         }
+                        let reading = matches!(envelope.command, Command::Read(..));
                         handle(&mut target, &mut state, envelope.command, &worker_gate);
+                        if reading {
+                            continue;
+                        }
                         status.send_replace(WriteSnapshot {
                             generation: state.plan.generation,
                             written: total(&state.plan),
@@ -220,6 +230,21 @@ impl WriterClient {
         }
         result.await.map_err(|_| Error::ResultUnknown)?
     }
+    /// 读取与写入同队列，按读取时的代次与区间进度裁剪请求。
+    pub async fn read_written(
+        &self,
+        generation: u64,
+        offset: u64,
+        length: usize,
+    ) -> Result<ReadBlock> {
+        if !(1..=crate::http::BUFFER_SIZE).contains(&length) {
+            return Err(Error::Bounds);
+        }
+        let (reply, result) = oneshot::channel();
+        self.control(Command::Read(generation, offset, length, reply))
+            .await?;
+        result.await.map_err(|_| Error::Closed)?
+    }
     /// 同步命令与写入同队列，成功证明恰好涵盖此前已完成的数据，不持 SQL 事务等待磁盘。
     pub async fn checkpoint(&self) -> Result<SyncProof> {
         let (reply, result) = oneshot::channel();
@@ -288,6 +313,39 @@ impl Pace {
 /// 分开裁决数据、同步和代次重置；写入失败锁存，防止继续修改磁盘后再伪造完整检查点。
 fn handle<T: WriteTarget>(target: &mut T, state: &mut State, command: Command, gate: &Mutex<Gate>) {
     match command {
+        Command::Read(generation, offset, length, reply) => {
+            let result = (|| {
+                if state.plan.generation != generation {
+                    return Err(Error::StaleGeneration);
+                }
+                if offset >= state.plan.total_size {
+                    return Err(Error::Bounds);
+                }
+                // 拆分产生的区间按序号追加，按字节位置寻找最近的缺口。
+                let next_gap = state
+                    .plan
+                    .ranges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, progress)| {
+                        let first = offset.max(progress.range.start + progress.written);
+                        (first < progress.range.end).then_some((index, first - offset))
+                    })
+                    .min_by_key(|(_, distance)| *distance);
+                let available =
+                    next_gap.map_or(state.plan.total_size - offset, |(_, distance)| distance);
+                let mut bytes = vec![0; available.min(length as u64) as usize];
+                if !bytes.is_empty() {
+                    let read = target.read_at(offset, &mut bytes).map_err(Error::Inspect)?;
+                    if read == 0 {
+                        return Err(Error::Bounds);
+                    }
+                    bytes.truncate(read);
+                }
+                Ok(ReadBlock { bytes, next_gap })
+            })();
+            let _ = reply.send(result);
+        }
         Command::Write(request, reply) => {
             let result = write(target, state, request);
             if let Err(error @ Error::Write(_)) = &result {
@@ -320,7 +378,7 @@ fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::trans
     if let Some(error) = &state.fatal {
         return Err(error.clone());
     }
-    if state.plan.ranges.len() >= 32 {
+    if state.plan.ranges.len() >= 48 {
         return Ok(None);
     }
     let remaining =

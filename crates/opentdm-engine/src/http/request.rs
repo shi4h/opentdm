@@ -17,6 +17,7 @@ pub(super) struct Transport {
 }
 #[derive(Clone)]
 pub(super) struct RequestSpec {
+    pub referer: Option<&'static str>,
     pub quota_wait: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub authorization: Option<reqwest::header::HeaderValue>,
     pub url: Url,
@@ -31,7 +32,7 @@ pub(super) struct OpenResponse {
 }
 pub(super) struct Body {
     reader: Pin<Box<dyn AsyncRead + Send>>,
-    _permit: Permit,
+    pub(super) permit: Permit,
 }
 pub(super) struct RequestFailure {
     pub error: Error,
@@ -124,6 +125,9 @@ impl Transport {
                 .client
                 .get(url.clone())
                 .header("Accept-Encoding", "identity");
+            if let Some(referer) = spec.referer {
+                request = request.header("Referer", referer);
+            }
             let trusted = policy.is_some_and(|p| p.trusted(&url));
             let mut authenticated = false;
             if let Some(p) = policy {
@@ -196,6 +200,11 @@ impl Transport {
             let status = response.status().as_u16();
             if !matches!(status, 200 | 206 | 416) {
                 let retry_after = protocol::retry_delay(response.headers())?;
+                if matches!(status, 429 | 503) {
+                    if let Some(wait) = retry_after {
+                        permit.backoff(wait);
+                    }
+                }
                 return Err(RequestFailure {
                     error: Error::new(
                         Stage::Headers,
@@ -229,7 +238,7 @@ impl OpenResponse {
             .map_err(|_| io::Error::other("响应体读取失败"));
         Body {
             reader: Box::pin(StreamReader::new(stream)),
-            _permit: self.permit,
+            permit: self.permit,
         }
     }
 }

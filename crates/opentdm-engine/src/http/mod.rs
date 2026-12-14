@@ -1,12 +1,16 @@
 //! 普通 HTTP(S) 的可信来源、严格范围响应、有界重试和拉取式正文；不写磁盘或提交检查点。
-mod hf;
+mod cloud;
+pub use cloud::{CloudLink, CloudResolver};
 mod fetch;
+mod hf;
 pub use fetch::Fetched;
 pub use hf::{verify_publish_digest, HfTokenReader};
 pub mod limit;
 mod plan;
 mod protocol;
+mod renewal;
 mod request;
+pub use renewal::{replacement_locator, RefreshGate};
 pub(crate) mod retry;
 mod transfer;
 mod types;
@@ -28,7 +32,14 @@ pub struct HttpEngine {
     retry_base: Duration,
 }
 impl HttpEngine {
-    /// 本轮并发配置固定为 1～32，逻辑区间与并发独立；三任务调度仍由应用层负责。
+    pub fn with_limiter(mut self, limiter: RequestLimiter) -> Self {
+        self.transport.limiter = limiter;
+        self
+    }
+    pub fn limiter(&self) -> &RequestLimiter {
+        &self.transport.limiter
+    }
+    /// 执行计划固定本轮上限，实际请求由共享额度调度。
     pub fn plan(&self, source: Source, connections: u8) -> Result<DownloadPlan> {
         let layout = source.ranges();
         DownloadPlan::new(self.clone(), source, connections, layout)
@@ -71,7 +82,7 @@ impl HttpEngine {
         let mut retry = RetryState::new(0);
         loop {
             retry.attempts += 1;
-            match self.probe_once(url.clone(), session, cancel).await {
+            match self.probe_once(url.clone(), session, None, cancel).await {
                 Ok(source) => return Ok(source),
                 Err(failure) => {
                     if !retry::retryable(failure.error.failure) {
@@ -94,9 +105,11 @@ impl HttpEngine {
         &self,
         url: reqwest::Url,
         session: Option<&hf::Session>,
+        cloud: Option<&cloud::Session>,
         cancel: &CancellationToken,
     ) -> std::result::Result<Source, RequestFailure> {
         let spec = RequestSpec {
+            referer: None,
             quota_wait: None,
             authorization: None,
             url,
@@ -104,9 +117,10 @@ impl HttpEngine {
             validator: None,
             class: RequestClass::Control,
         };
-        let opened = match session {
-            Some(session) => session.send(self, spec, cancel).await?,
-            None => self.transport.send(spec, cancel).await?,
+        let opened = match (session, cloud) {
+            (Some(session), _) => session.send(self, spec, cancel).await?,
+            (_, Some(session)) => session.send(self, spec, cancel).await?,
+            _ => self.transport.send(spec, cancel).await?,
         };
         let headers = opened.response.headers();
         protocol::identity_encoding(headers)?;
@@ -136,6 +150,7 @@ impl HttpEngine {
         };
         let source = Source {
             hf: None,
+            cloud: None,
             filename: protocol::filename(headers, opened.response.url())?,
             authorization: opened.authorization.clone(),
             url: opened.response.url().clone(),

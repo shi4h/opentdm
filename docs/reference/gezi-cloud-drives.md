@@ -1,5 +1,15 @@
 # GeZi 四网盘下载调研
 
+## v2.4.5 核对（2026-12-13）
+
+GeZi 是面向 Windows x64 的四网盘下载器，采用 WPF 和 .NET Framework 4.8。上游于 2026-12-06 发布 v2.4.5，提供 ZIP 和 SHA-256 校验文件。以下结论来自发布说明与提交 `3fbdc86` 的静态核对，未登录真实账号或实测速度。[发布页](https://github.com/huaotem-bot/GeZi-downloader/releases/tag/v2.4.5) · [项目说明](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/README.md#L1-L8)
+
+- **免转存范围。** README 仅将夸克、UC 列为支持免转存。阿里先尝试转存，取不到地址再尝试分享直链。迅雷客户端新增了复用有效直链的分支，但常规分享取链入口在转换文件条目时丢失 `DirectUrl`，这条路径仍会走临时转存。[功能表](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/README.md#L47-L55) · [阿里](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.Providers/Aliyun/AliyunClient.cs#L938-L992) · [迅雷](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.Providers/Xunlei/XunleiClient.cs#L555-L631) · [分享入口](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.Providers/Shared/LinkFetchGateway.cs#L95-L96) · [条目转换](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.Providers/Shared/PanEntryMapper.cs#L70-L96)
+- **并发与连接数。** 夸克、UC、阿里、迅雷的默认并发基准依次为 512、256、64、16。每家共享池上限均为 4096，调度器还会按同网盘的任务数和全局余量分配额度。默认启用的 HTTP/2 会在一条连接上复用多条流，每个主机的连接上限默认为 48。[默认值](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.DownloadEngine/Planning/DownloadPolicy.cs#L142-L155) · [共享池](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.Core/Support/PanConnBudget.cs#L48-L95) · [调度](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.DownloadEngine/Scheduling/DownloadScheduler.cs#L577-L649) · [HTTP/2 连接池](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.DownloadEngine/Transport/H2ChunkTransport.cs#L263-L277)
+- **续传快照。** 多个分片共写同一文件时，引擎先记录各分片的位置，再请求排空写入队列。若排空失败或超时，引擎保留上一份快照，避免重启后跳过已入队但尚未写出的字节。[快照保存顺序](https://github.com/huaotem-bot/GeZi-downloader/blob/3fbdc862637c6de8da2e3d5fd22b66d237721ec8/src/GeZi.DownloadEngine/Framework/DownloadService.cs#L2089-L2185)
+
+## 早期版本记录（`b6ff5f3`）
+
 2026-12-04 核对上游提交 `b6ff5f3`。以下记录来自静态阅读，未使用真实网盘账号验证分享、下载或限流。上游按 AGPL-3.0 发布。[项目说明](https://github.com/huaotem-bot/GeZi-downloader/blob/b6ff5f3bb0b08cdce0ba9d0414713ab609b69149/README.md) · [许可证](https://github.com/huaotem-bot/GeZi-downloader/blob/b6ff5f3bb0b08cdce0ba9d0414713ab609b69149/LICENSE)
 
 ## 分享链接与取链
