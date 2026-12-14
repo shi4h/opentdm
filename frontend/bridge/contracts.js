@@ -151,12 +151,15 @@ export function scheduling(value) {
 }
 
 export function cloudPanel(value) {
-  const { providers, accounts, copies, more } = record(value);
-  if (![providers, accounts, copies].every(Array.isArray) || copies.length > 50) throw new BridgeError();
+  const { providers, loginUnavailable, accounts, copies, more } = record(value);
+  if (![providers, loginUnavailable, accounts, copies].every(Array.isArray) || copies.length > 50) throw new BridgeError();
   function provider(name) {
     if (!['quark', 'uc', 'aliyun', 'xunlei'].includes(name)) throw new BridgeError();
     return name;
   }
+  const services = providers.map(provider);
+  const unavailable = loginUnavailable.map(provider);
+  if (unavailable.some(name => !services.includes(name))) throw new BridgeError();
   function accountKey(key) {
     if (!/^[0-9a-f]{64}$/.test(text(key))) throw new BridgeError();
     return key;
@@ -173,7 +176,7 @@ export function cloudPanel(value) {
     if (!/^[0-9a-f]{32}$/.test(text(id)) || !['review', 'login', 'consent', 'failed', 'checking', 'pending', 'paused', 'active'].includes(state)) throw new BridgeError();
     return { id, provider: provider(row.provider), account: accountKey(account), bytes: safeInteger(bytes), directory: text(directory), state, released: boolean(released), retained: boolean(retained) };
   });
-  return { providers: providers.map(provider), accounts: accountRows, copies: copyRows, more: boolean(more) };
+  return { providers: services, loginUnavailable: unavailable, accounts: accountRows, copies: copyRows, more: boolean(more) };
 }
 /** 重下确认只在校验失败且宿主明确允许时显示。 */
 export function renewResult(value, request) {
@@ -326,9 +329,19 @@ export function cloudFiles(value, request) {
     if (!/^[0-9a-f]{64}$/.test(text(id))) throw new BridgeError();
     return id;
   };
-  if (request.action === 'login' || request.action === 'bind') {
-    if (value.state === 'done' || (request.action === 'login' && value.state === 'waiting')) return { state: value.state };
-    if (value.state !== 'scan' || !/^[a-f0-9]{32}$/.test(text(value.id)) || !/^[01]{441,31329}$/.test(text(value.bits)) || !Number.isInteger(Math.sqrt(value.bits.length))) throw new BridgeError();
+  if (request.action === 'bind') {
+    if (value.state !== 'done') throw new BridgeError();
+    return { state: value.state };
+  }
+  if (request.action === 'login') {
+    if (value.state === 'done' || value.state === 'waiting') return { state: value.state };
+    if (value.state !== 'scan' || !/^[a-f0-9]{32}$/.test(text(value.id))) throw new BridgeError();
+    if (request.provider === 'aliyun') {
+      const jpeg = text(value.jpeg);
+      if (jpeg.length > 174764 || jpeg.length % 4 || !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(jpeg)) throw new BridgeError();
+      return { state: value.state, id: value.id, jpeg };
+    }
+    if (!/^[01]{441,31329}$/.test(text(value.bits)) || !Number.isInteger(Math.sqrt(value.bits.length))) throw new BridgeError();
     return { state: value.state, id: value.id, bits: value.bits };
   }
   if (!Array.isArray(value.items)) throw new BridgeError();

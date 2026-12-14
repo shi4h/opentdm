@@ -129,8 +129,13 @@ export function installDrive(desktop, manage) {
       for (const account of availableAccounts(data.accounts, service)) {
         select.add(new Option(`${account.name} · ${account.id.slice(0, 8)}`, account.id, false, account.isDefault));
       }
-      if (!select.value) status(`请先在“管理账号”中登录${cloudNames[service]}。`);
-      else if (!options.task) await load();
+      if (select.value) {
+        if (!options.task) await load();
+      } else if (data.loginUnavailable.includes(service)) {
+        status(`${cloudNames[service]}登录暂未开放。`);
+      } else {
+        status(`请先在“管理账号”中登录${cloudNames[service]}。`);
+      }
     } catch {
       if (request !== accountRequest || !dialog.open) return;
       status('读取网盘账号失败。');

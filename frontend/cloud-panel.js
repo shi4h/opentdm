@@ -27,6 +27,31 @@ export function installCloudPanel(desktop, closing) {
     scan++;
     get('scan').hidden = true;
     get('qr').width = 0;
+    get('qr-image').removeAttribute('src');
+  }
+
+  function showScan(result) {
+    const canvas = get('qr');
+    const image = get('qr-image');
+    canvas.hidden = Boolean(result.jpeg);
+    image.hidden = !result.jpeg;
+    if (result.jpeg) {
+      image.src = `data:image/jpeg;base64,${result.jpeg}`;
+      get('scan-note').textContent = '用阿里云盘 App 或微信扫码并确认授权';
+    } else {
+      const width = Math.sqrt(result.bits.length);
+      const scale = Math.max(2, Math.floor(256 / (width + 8)));
+      canvas.width = canvas.height = (width + 8) * scale;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'black';
+      for (let i = 0; i < result.bits.length; i++) {
+        if (result.bits[i] === '1') ctx.fillRect((4 + i % width) * scale, (4 + Math.floor(i / width)) * scale, scale, scale);
+      }
+      get('scan-note').textContent = '用夸克 App 扫码并确认登录';
+    }
+    get('scan').hidden = false;
   }
 
   function setBusy(value) {
@@ -55,18 +80,7 @@ export function installCloudPanel(desktop, closing) {
         if (result.state === 'done') { stopScan(); await load(); return; }
         if (result.state === 'scan') {
           challenge = result.id;
-          const canvas = get('qr');
-          const width = Math.sqrt(result.bits.length);
-          const scale = Math.max(2, Math.floor(256 / (width + 8)));
-          canvas.width = canvas.height = (width + 8) * scale;
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = 'white';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.fillStyle = 'black';
-          for (let i = 0; i < result.bits.length; i++) {
-            if (result.bits[i] === '1') ctx.fillRect((4 + i % width) * scale, (4 + Math.floor(i / width)) * scale, scale, scale);
-          }
-          get('scan').hidden = false;
+          showScan(result);
           get('error').textContent = '';
         }
         await new Promise(resolve => setTimeout(resolve, 2000));
@@ -140,10 +154,13 @@ export function installCloudPanel(desktop, closing) {
     return item;
   }
 
-  function render({ providers, accounts, copies, more }) {
-    get('logins').replaceChildren(...providers.map(provider => action(`登录${services[provider]}`, { action: 'login', provider })));
+  function render({ providers, loginUnavailable, accounts, copies, more }) {
+    const available = providers.filter(provider => !loginUnavailable.includes(provider));
+    get('logins').replaceChildren(...available.map(provider => action(`登录${services[provider]}`, { action: 'login', provider })));
     get('accounts').replaceChildren(...accounts.map(accountItem));
-    if (!accounts.length) get('accounts').append(node('p', providers.length ? '登录后可为每个账号设置转存授权。' : '当前版本暂未接入网盘登录。', 'section-note'));
+    if (!accounts.length && available.length) get('accounts').append(node('p', '登录后可为每个账号设置转存授权。', 'section-note'));
+    if (!providers.length) get('logins').append(node('p', '当前版本暂未接入网盘登录。', 'section-note'));
+    for (const provider of loginUnavailable) get('logins').append(node('span', `${services[provider]}登录暂未开放`, 'section-note'));
     get('copies').replaceChildren(...copies.map(copyItem));
     if (!copies.length) get('copies').append(node('p', '暂无临时副本', 'status-callout'));
     get('prev').hidden = page === 0;

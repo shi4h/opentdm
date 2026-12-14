@@ -47,7 +47,7 @@ test('服务参数、回执及宿主登记一致', async () => {
     scheduling: [{ config: null }, scheduleDefaults],
     setTaskConnections: [{ id: 'task-a', connections: 32 }, action], readTaskList: [undefined, { revision: '1', view: { tasks: [task()], defaultDirectory: '', storageError: '', closing: false } }],
     renewTaskSource: [{ id: 'task-a', generation: 2, url: 'https://example.test/file', restart: false }, { ...action, canRestart: false }],
-    cloudPanel: [{ page: 0 }, { accounts: [], copies: [], providers: [], more: false }],
+    cloudPanel: [{ page: 0 }, { accounts: [], copies: [], providers: [], loginUnavailable: [], more: false }],
     cloudFiles: [{ action: 'login', challenge: null }, { error: '无法登录' }],
     cloudAction: [{ action: 'policy', id: 'a'.repeat(64), policy: 'direct' }, action],
     setListVisibility: [{ hidden: true }, null], pauseTask: [{ id: 'task-a' }, action], resumeTask: [{ id: 'task-a' }, action], retryTask: [{ id: 'task-a' }, action],
@@ -86,10 +86,14 @@ test('换链校验只接受有效代次和明确的重下回执', () => {
 test('网盘面板只投影账号与副本管理字段，拒绝未知清理状态和无效归属', () => {
   const account = { id: 'a'.repeat(64), provider: 'quark', name: '账号', isDefault: true, expired: false, policy: 'session', pending: null, cipher: 'fixture-private' };
   const copy = { id: 'b'.repeat(32), account: account.id, provider: account.provider, directory: 'OpenTDM', state: 'review', bytes: '100', released: true, retained: false, token: 'fixture-private' };
-  const fixture = { accounts: [account], copies: [copy], providers: ['quark'], more: false };
+  const fixture = { accounts: [account], copies: [copy], providers: ['quark', 'aliyun'], loginUnavailable: ['aliyun'], more: false };
   const restored = contracts.cloudPanel(fixture);
+  assert.deepEqual(restored.loginUnavailable, ['aliyun']);
   assert.equal(restored.copies[0].bytes, 100);
   assert.ok(!JSON.stringify(restored).includes('fixture-private'));
+  for (const loginUnavailable of [['other'], ['xunlei'], 'aliyun']) {
+    assert.throws(() => contracts.cloudPanel({ ...fixture, loginUnavailable }), contracts.BridgeError);
+  }
   for (const fields of [{ state: 'unknown' }, { account: '' }, { released: 'false' }, { bytes: -1 }]) {
     assert.throws(() => contracts.cloudPanel({ ...fixture, copies: [{ ...copy, ...fields }] }), contracts.BridgeError);
   }
@@ -223,7 +227,7 @@ test('三家分享识别、同名账号过滤和目录检索', async () => {
   const accounts = services.map((provider, i) => ({
     id: String(i).repeat(64), provider, name: '同名', isDefault: true, expired: false, policy: 'ask', pending: null,
   }));
-  const panel = contracts.cloudPanel({ providers: services, accounts, copies: [], more: false });
+  const panel = contracts.cloudPanel({ providers: services, loginUnavailable: [], accounts, copies: [], more: false });
   for (const [host, provider] of [['drive.uc.cn', 'uc'], ['www.alipan.com', 'aliyun'], ['aliyundrive.com', 'aliyun'], ['pan.xunlei.com', 'xunlei']]) {
     assert.equal(detectInputSource(`分享\nhttps://${host}/s/example\n提取码：abc1`).kind, provider);
     assert.equal(detectInputSource(`https://${host}.invalid/s/example`).kind, 'single');
@@ -243,4 +247,17 @@ test('播放命令只投影已选文件和播放器状态，拒绝无效文件�
   assert.throws(() => contracts.playback({ error: '', files: [{ index: -1, name: 'clip.mp4' }] }), contracts.BridgeError);
   assert.deepEqual(contracts.playback({ error: '', active: 'a', player: 'mpv', token: 'private' }),
     { error: '', active: 'a', player: 'mpv' });
+});
+
+test('扫码桥接按网盘投影二维码并拒绝外部图片地址', () => {
+  const id = 'a'.repeat(32);
+  const jpeg = '/9j//9k=';
+  const bits = '0'.repeat(441);
+  const aliyun = { action: 'login', provider: 'aliyun' };
+  const scan = { state: 'scan', id };
+  assert.deepEqual(contracts.cloudFiles({ ...scan, jpeg, token: 'fixture-private' }, aliyun), { ...scan, jpeg });
+  assert.deepEqual(contracts.cloudFiles({ ...scan, bits }, { action: 'login', provider: 'quark' }), { ...scan, bits });
+  for (const invalid of [undefined, 'https://example.invalid/qr.jpg', '/9j?abcd', '/9j/' + 'A'.repeat(180000)]) {
+    assert.throws(() => contracts.cloudFiles({ ...scan, jpeg: invalid }, aliyun), contracts.BridgeError);
+  }
 });

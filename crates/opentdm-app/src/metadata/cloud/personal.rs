@@ -9,9 +9,10 @@ use std::collections::HashSet;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Session {
     pub access: String,
-    pub refresh: String,
     pub drive: String,
     pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 impl Session {
     pub fn login(&self, uid: String, name: String) -> Outcome<Login> {
@@ -165,7 +166,12 @@ pub(super) struct Api {
 }
 impl Api {
     fn new(provider: Provider, token: &[u8]) -> Outcome<Self> {
-        let session = serde_json::from_slice(token).map_err(|_| CloudError::LoginRequired)?;
+        let session: Session = serde_json::from_slice(token).map_err(|_| CloudError::LoginRequired)?;
+        if let Some(deadline) = session.expires_at {
+            if aliyun::unix_seconds().ok_or(CloudError::Retry)? >= deadline {
+                return Err(CloudError::LoginRequired);
+            }
+        }
         Ok(Self {
             provider,
             session,
@@ -306,15 +312,8 @@ impl Drive for Personal {
     fn login(&self) -> Remote<'_, Login> {
         Box::pin(async { Err(CloudError::LoginRequired) })
     }
-    fn renew<'a>(&'a self, token: &'a [u8]) -> Remote<'a, Login> {
-        Box::pin(async move {
-            let api = Api::new(self.provider, token)?;
-            if self.provider == Provider::Aliyun {
-                aliyun::renew(&api.session.refresh).await
-            } else {
-                Err(CloudError::LoginRequired)
-            }
-        })
+    fn renew<'a>(&'a self, _: &'a [u8]) -> Remote<'a, Login> {
+        Box::pin(async { Err(CloudError::LoginRequired) })
     }
     fn list<'a>(&'a self, token: &'a [u8], folder: &'a str) -> Remote<'a, Vec<CloudItem>> {
         Box::pin(async move {

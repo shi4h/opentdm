@@ -53,6 +53,8 @@ P0 事实来源：[`V1/frontend/downloads.js`](../../V1/frontend/downloads.js)�
 
 主窗口在“设置 → 管理网盘”通过 `cloudPanel({ page })` 获取已注册服务、账号和临时副本，每页最多 50 条副本。页面用服务名称与账号摘要前缀区分同名账号，按宿主的 `pending` 提示选择仅本次提交。`cloudAction(request)` 接受登录、默认账号、移除、授权、重试、指定副本重新授权和保留。登录凭据由适配器交给应用服务，前端只处理管理字段和固定错误文案。[桥接实现](../../src-tauri/src/commands.rs) · [管理窗口](../../frontend/cloud-panel.js)
 
+`cloudPanel` 的 `loginUnavailable` 列出已注册但暂未开放新登录的服务。管理网盘显示这些服务的状态并收起对应登录按钮。分享与个人网盘入口使用同一状态提示，仍可查看已有账号和副本记录。
+
 ### 不应误计为生产前端调用的入口
 
 | 入口 | V1 事实 | V2 处理 |
@@ -66,7 +68,7 @@ P0 事实来源：[`V1/frontend/downloads.js`](../../V1/frontend/downloads.js)�
 
 主窗口通过 `scheduling({ config: null })` 读取调度设置，通过 `scheduling({ config })` 整体保存并返回生效配置。`automatic` 和 `mechanical` 为布尔值。全局与各协议任务数为 1～6，`service` 和 `account` 为 1～60，`host` 和 `perTask` 为 1～48。`downloadKib`、`uploadKib` 和 `writeKib` 为 0 或 16～1048576 KiB/s。0 表示不限速。
 
-主窗口通过 `cloudFiles(request)` 处理四家网盘。`login` 以 `provider` 选择服务，省略时默认夸克。夸克与阿里云盘返回本轮挑战标识与二维码点阵，轮询返回等待或成功。UC 和迅雷云盘在临时网页窗口完成登录，主窗口接收操作结果。`browse` 返回分组标识、条目标识、相对路径组件、目录标记及字节数。`submit` 只接受本轮浏览产生的文件标识，按提交顺序返回对应条目、任务标识、重复标记及错误。通信中断时使用原请求核对回执。`bind` 携带任务标识、代次、分组和账号。任务列表的 `provider` 限定可切换账号的服务，`group` 供页面汇总，同组操作仍使用 `controlTasks`。凭据和临时取链结果由宿主管理。[选文件与分组](../../frontend/cloud-files.js)
+主窗口通过 `cloudFiles(request)` 处理四家网盘。`login` 以 `provider` 选择服务，省略时默认夸克。夸克返回挑战标识与二维码点阵，阿里云盘返回挑战标识与 JPEG 二维码的 Base64 字符串，轮询返回等待或成功。UC 和迅雷云盘在临时网页窗口完成登录，主窗口接收操作结果。`browse` 返回分组标识、条目标识、相对路径组件、目录标记及字节数。`submit` 只接受本轮浏览产生的文件标识，按提交顺序返回对应条目、任务标识、重复标记及错误。通信中断时使用原请求核对回执。`bind` 携带任务标识、代次、分组和账号。任务列表的 `provider` 限定可切换账号的服务，`group` 供页面汇总，同组操作仍使用 `controlTasks`。凭据和临时取链结果由宿主管理。[选文件与分组](../../frontend/cloud-files.js)
 
 ### V2 播放与续播
 

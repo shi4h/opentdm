@@ -19,7 +19,7 @@ OpenTDM `2.0.0-dev`，基于 `0e7b6ed8c855f29dc806ca9f08c33ec4ef1c4a43` 加本�
 | --- | --- | --- | --- |
 | 夸克 | 双入口、版本复核、换链、路径与空间拒绝、101 项跨批通过 | `quark.png`、`personal.png` | 前票已显示官方二维码，待持有人扫码联调 |
 | UC | 双入口、直下与转存、换链、权限失败恢复、101 项跨批通过 | `uc.png`、`personal-uc.png` | 前票打开官方网页登录窗口，待授权联调 |
-| 阿里云盘 | 双入口、直下与转存、换链、权限失败恢复、101 项跨批通过 | `aliyun.png`、`personal-aliyun.png` | 待配置 `OPENTDM_ALIPAN_CLIENT_ID`、`OPENTDM_ALIPAN_CLIENT_SECRET` 并扫码联调 |
+| 阿里云盘 | 双入口、直下与转存、换链、权限失败恢复、101 项跨批通过 | `aliyun.png`、`personal-aliyun.png` | 待使用发布方获批的公开客户端 App ID 扫码联调 |
 | 迅雷云盘 | 双入口、直下与转存、换链、权限失败恢复、101 项跨批通过 | `xunlei.png`、`personal-xunlei.png` | 前票打开官方网页登录窗口，待授权联调 |
 
 每家第 101 项与已有文件冲突。移开冲突文件再提交，100 项复用原回执，补交 1 项。两个批次各抽一项传输，暂停重启后核对同组 101 项及写入进度。恢复首项后逐字节比对，核对受控清理次数，删除分组后保留已发布文件。[夸克 A31](31-quark-groups.md) · [其余三家 A32](32-cloud-providers.md)

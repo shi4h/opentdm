@@ -10,8 +10,8 @@ impl CloudService {
         let session = Session {
             access,
             device,
-            refresh: String::new(),
             drive: String::new(),
+            expires_at: None,
         };
         let api = Api {
             provider: Provider::Xunlei,

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct Panel {
     pub providers: Vec<&'static str>,
+    pub login_unavailable: Vec<&'static str>,
     pub accounts: Vec<AccountView>,
     pub copies: Vec<CopyView>,
     pub more: bool,
@@ -84,6 +85,11 @@ impl CloudService {
         .map(Provider::name)
         .filter(|p| self.drives.contains_key(p))
         .collect();
+        let login_unavailable = if self.aliyun.as_ref().is_some_and(|drive| !drive.configured()) {
+            vec![Provider::Aliyun.name()]
+        } else {
+            Vec::new()
+        };
         self.query(move |db| {
             let mut stmt = db.prepare(
                 "SELECT a.id,provider,name,is_default,expired,
@@ -129,7 +135,7 @@ impl CloudService {
             }))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let more = copies.len() > 50;
             copies.truncate(50);
-            Ok(Panel { providers, accounts, copies, more })
+            Ok(Panel { providers, login_unavailable, accounts, copies, more })
         }).await
     }
 }

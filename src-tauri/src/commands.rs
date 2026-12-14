@@ -532,7 +532,7 @@ pub async fn cloud_files(
             "无法访问系统凭据存储。"
         }
         Err(CloudError::Storage(_)) => "请核对分享链接、文件选择和保存目录。",
-        Err(CloudError::Configuration)=>"阿里云盘需配置开放平台应用 ID 和密钥，请设置 OPENTDM_ALIPAN_CLIENT_ID 和 OPENTDM_ALIPAN_CLIENT_SECRET 后重新启动。",
+        Err(CloudError::Configuration) => "阿里云盘登录暂未开放。",
         Err(_) => "访问网盘失败，请稍后重试。",
     };
     Ok(json!({"error":message}))

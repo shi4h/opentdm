@@ -1,15 +1,25 @@
 //! 在请求组装完毕后回放控制面响应。每个测试的脚本限定在当前异步任务。
 use super::*;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::VecDeque};
+use std::{cell::RefCell, collections::VecDeque, future::Future};
 
 type Step = (&'static str, u16, Value);
-tokio::task_local! {static SCRIPT:RefCell<VecDeque<Step>>;}
+type Handler = Box<dyn FnMut(reqwest::Request) -> reqwest::Response>;
+tokio::task_local! {
+    static SCRIPT: RefCell<VecDeque<Step>>;
+    static HANDLER: RefCell<Handler>;
+}
 pub(super) fn active() -> bool {
-    SCRIPT.try_with(|_| ()).is_ok()
+    HANDLER.try_with(|_| ()).is_ok() || SCRIPT.try_with(|_| ()).is_ok()
+}
+pub(super) async fn with_handler<T>(handler: Handler, test: impl Future<Output = T>) -> T {
+    HANDLER.scope(RefCell::new(handler), test).await
 }
 pub(super) fn respond(builder: reqwest::RequestBuilder) -> Outcome<reqwest::Response> {
     let request = builder.build().unwrap();
+    if HANDLER.try_with(|_| ()).is_ok() {
+        return Ok(HANDLER.with(|handler| handler.borrow_mut()(request)));
+    }
     let (path, status, body) =
         SCRIPT.with(|script| script.borrow_mut().pop_front().expect("unexpected request"));
     assert_eq!(request.url().scheme(), "https");

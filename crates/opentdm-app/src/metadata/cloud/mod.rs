@@ -169,7 +169,7 @@ impl CloudService {
     }
     pub(crate) fn desktop(db: MetadataClient) -> Self {
         let quark = Arc::new(quark::Quark::default());
-        let aliyun = Arc::new(aliyun::Aliyun::default());
+        let aliyun = Arc::new(aliyun::Aliyun::desktop());
         let mut service = Self::new(
             db,
             vec![
