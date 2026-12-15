@@ -109,7 +109,9 @@ async fn exchange(http: &reqwest::Client, id: &str, code: &str, verifier: &str) 
     .await?;
     let session = Session {
         access,
-        drive: text(&info["default_drive_id"])?,
+        drive: text(&info["default_drive_id"])
+            .or_else(|_| text(&info["resource_drive_id"]))
+            .or_else(|_| text(&info["backup_drive_id"]))?,
         device: String::new(),
         expires_at: Some(expires_at),
     };

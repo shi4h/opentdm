@@ -136,6 +136,8 @@ impl Hub {
         let url = file.endpoint(&self.origin, revision, true);
         let spec = RequestSpec {
             referer: None,
+            user_agent: None,
+            cookie: None,
             quota_wait: None,
             url,
             authorization: None,

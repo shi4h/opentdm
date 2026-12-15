@@ -112,6 +112,8 @@ impl HttpEngine {
     ) -> std::result::Result<Source, RequestFailure> {
         let spec = RequestSpec {
             referer: None,
+            user_agent: None,
+            cookie: None,
             quota_wait: None,
             authorization: None,
             url,

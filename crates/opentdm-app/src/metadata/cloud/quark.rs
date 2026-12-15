@@ -1,6 +1,7 @@
 //! 夸克、UC 控制面。只向固定的官方接口发送账号 Cookie，下载面只接收短期签名地址。
 use super::locator::Locator;
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Instant};
@@ -9,6 +10,8 @@ const PAN: &str = "https://pan.quark.cn/";
 const API: &str = "https://drive-pc.quark.cn/1/clouddrive/";
 const CAS: &str = "https://uop.quark.cn/cas/ajax/";
 const UC: &str = "https://drive.uc.cn/";
+const QUARK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
+const UC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 #[derive(Default)]
 pub(super) struct Quark {
     uc: bool,
@@ -38,21 +41,43 @@ fn string(v: &Value) -> Outcome<String> {
 fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
 }
+fn account_uid(obj: &Value) -> Option<String> {
+    ["id", "account_id", "uid", "user_id", "uc_id"]
+        .iter()
+        .find_map(|key| string(&obj[*key]).ok())
+}
 fn version(uc: bool, item: &Value) -> Option<[u8; 32]> {
     for (algorithm, len) in [("md5", 32), ("sha1", 40), ("sha256", 64)] {
         for key in [algorithm, &format!("file_{algorithm}")] {
-            let Some(hash) = item[key].as_str() else {
+            let Some(hash) = item[key].as_str().map(str::trim) else {
                 continue;
             };
-            if hash.len() == len
+            let normalized = if hash.len() == len
                 && hash.bytes().all(|b| b.is_ascii_hexdigit())
                 && !hash.bytes().all(|b| b == b'0')
             {
+                Some(hash.to_ascii_lowercase())
+            } else if algorithm == "md5" && hash.len() == 24 {
+                STANDARD
+                    .decode(hash)
+                    .ok()
+                    .filter(|raw| raw.len() == 16 && raw.iter().any(|&b| b != 0))
+                    .map(|raw| {
+                        let mut hex = String::with_capacity(32);
+                        for byte in raw {
+                            use std::fmt::Write;
+                            let _ = write!(&mut hex, "{byte:02x}");
+                        }
+                        hex
+                    })
+            } else {
+                None
+            };
+            if let Some(hex) = normalized {
                 return Some(
                     Sha256::digest(format!(
-                        "{}:{algorithm}:{}",
+                        "{}:{algorithm}:{hex}",
                         if uc { "uc" } else { "quark" },
-                        hash.to_ascii_lowercase()
                     ))
                     .into(),
                 );
@@ -71,7 +96,7 @@ impl Api {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
-            .user_agent("OpenTDM/2")
+            .user_agent(if uc { UC_UA } else { QUARK_UA })
             .build()
             .map_err(|_| CloudError::Retry)?;
         let cookies = if token.is_empty() {
@@ -85,6 +110,14 @@ impl Api {
             cookies,
         })
     }
+    fn download_cookie(&self, url: &str) -> Option<String> {
+        // 夸克/UC 下载节点仅接受短期 __puus，不向下载面传递长期登录凭据。
+        let puus = self.cookies.get("__puus").filter(|v| !v.is_empty())?;
+        let parsed = Url::parse(url).ok()?;
+        let host = parsed.domain()?.trim_end_matches('.').to_ascii_lowercase();
+        let suffix = if self.uc { "uc.cn" } else { "quark.cn" };
+        (host == suffix || host.ends_with(&format!(".{suffix}"))).then(|| format!("__puus={puus}"))
+    }
     async fn send(&mut self, request: reqwest::RequestBuilder) -> Outcome<Value> {
         let cookie = self
             .cookies
@@ -92,7 +125,12 @@ impl Api {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ");
-        let mut request = request.header("Referer", if self.uc { UC } else { PAN });
+        let mut request = request
+            .header("Referer", if self.uc { UC } else { PAN })
+            .header(
+                reqwest::header::USER_AGENT,
+                if self.uc { UC_UA } else { QUARK_UA },
+            );
         if self.uc {
             if let Some(csrf) = self
                 .cookies
@@ -102,9 +140,12 @@ impl Api {
                 request = request.header("x-csrf-token", csrf);
             }
         }
-        let mut response = super::send_request(request.header("Cookie", cookie)).await?;
+        if !cookie.is_empty() {
+            request = request.header("Cookie", cookie);
+        }
+        let mut response = super::send_request(request).await?;
         match response.status().as_u16() {
-            200 => (),
+            200 | 400 => (),
             401 | 412 => return Err(CloudError::LoginRequired),
             403 => return Err(CloudError::Permission),
             _ => return Err(CloudError::Retry),
@@ -115,18 +156,21 @@ impl Api {
                 .ok()
                 .and_then(|s| s.split(';').next()?.split_once('='))
             {
-                if matches!(
-                    key,
-                    "__pus"
-                        | "__puus"
-                        | "__kp"
-                        | "__kps"
-                        | "__ktd"
-                        | "__uid"
-                        | "__sid"
-                        | "ctoken"
-                        | "csrf"
-                ) {
+                let (key, v) = (key.trim(), v.trim());
+                if !v.is_empty()
+                    && matches!(
+                        key,
+                        "__pus"
+                            | "__puus"
+                            | "__kp"
+                            | "__kps"
+                            | "__ktd"
+                            | "__uid"
+                            | "__sid"
+                            | "ctoken"
+                            | "csrf"
+                    )
+                {
                     self.cookies.insert(key.into(), v.into());
                 }
             }
@@ -156,6 +200,14 @@ impl Api {
             Some(v) => self
                 .client
                 .post(url)
+                .header(
+                    "Origin",
+                    if self.uc {
+                        "https://drive.uc.cn"
+                    } else {
+                        "https://pan.quark.cn"
+                    },
+                )
                 .header("Content-Type", "application/json")
                 .body(v.to_string()),
             None => self.client.get(url),
@@ -166,13 +218,14 @@ impl Api {
                     .query(&[
                         ("pr", if self.uc { "UCBrowser" } else { "ucpro" }),
                         ("fr", "pc"),
+                        ("sys", "win32"),
                         ("uc_param_str", ""),
                     ])
                     .query(params),
             )
             .await?;
         match (number(&result["status"]), number(&result["code"])) {
-            (Some(401 | 412), _) => Err(CloudError::LoginRequired),
+            (Some(401 | 412), _) | (_, Some(31001)) => Err(CloudError::LoginRequired),
             (_, Some(32003)) => Err(CloudError::Space),
             (Some(200), Some(0) | None) if !result["data"].is_null() => Ok(result["data"].take()),
             (Some(429 | 500..=599), _) => Err(CloudError::Retry),
@@ -189,18 +242,37 @@ impl Api {
         }
         let info = self.send(request).await?;
         let data = &info["data"];
-        let uid = ["id", "account_id", "uid", "user_id", "uc_id"]
-            .iter()
-            .find_map(|key| string(&data[*key]).ok())
-            .ok_or(CloudError::LoginRequired)?;
-        if ticket.is_some() || self.uc {
-            self.call("member", &[], None).await?;
+        if self.cookies.get("__pus").is_none_or(String::is_empty) {
+            return Err(CloudError::LoginRequired);
         }
+        if self.cookies.get("__puus").is_none_or(String::is_empty) {
+            // 扫码或仅拿到 __pus 后，先通过 config 换取/刷新 drive 接口所需的 __puus。
+            self.call("config", &[], None).await?;
+        }
+        let member = if ticket.is_some() || self.uc {
+            Some(self.call("member", &[], None).await?)
+        } else {
+            None
+        };
         if self.cookies.get("__pus").is_none_or(String::is_empty)
             || (self.uc && self.cookies.get("__puus").is_none_or(String::is_empty))
         {
             return Err(CloudError::LoginRequired);
         }
+        // account/info 的 data 常只含昵称与头像，回退使用 Set-Cookie 中的 __uid 与 member 字段。
+        let uid = account_uid(data)
+            .or_else(|| self.cookies.get("__uid").filter(|v| !v.is_empty()).cloned())
+            .or_else(|| member.as_ref().and_then(account_uid));
+        let uid = match uid {
+            Some(id) => id,
+            None if member.is_none() => {
+                let fetched = self.call("member", &[], None).await?;
+                account_uid(&fetched)
+                    .or_else(|| self.cookies.get("__uid").filter(|v| !v.is_empty()).cloned())
+                    .ok_or(CloudError::LoginRequired)?
+            }
+            None => return Err(CloudError::LoginRequired),
+        };
         Ok(Login {
             uid,
             name: string(&data["nickname"]).unwrap_or_else(|_| "网盘用户".into()),
@@ -321,10 +393,12 @@ impl Api {
             (raw, version(self.uc, item), number(&item["size"]))
         {
             return Ok(CloudLink {
+                cookie: self.download_cookie(&url),
                 url,
                 version,
                 size,
                 referer: if self.uc { UC } else { PAN },
+                user_agent: Some(if self.uc { UC_UA } else { QUARK_UA }),
             });
         }
         if !loc.share.is_empty() && item["share_fid_token"].as_str().is_none_or(str::is_empty) {
@@ -337,9 +411,9 @@ impl Api {
         };
         let data = self.call("file/download", &[], Some(body)).await?;
         let mut link = Self::parse_download(self.uc, loc, item, &data)?;
-        if self.uc {
-            link.referer = UC;
-        }
+        link.referer = if self.uc { UC } else { PAN };
+        link.user_agent = Some(if self.uc { UC_UA } else { QUARK_UA });
+        link.cookie = self.download_cookie(&link.url);
         Ok(link)
     }
 
@@ -374,6 +448,8 @@ impl Api {
             version: stable,
             size,
             referer: PAN,
+            user_agent: None,
+            cookie: None,
         })
     }
     async fn copy(&mut self, intent: &CopyIntent, expected: &str) -> Outcome<CopyReceipt> {
@@ -643,29 +719,28 @@ impl CloudService {
                 .client
                 .get(format!("{CAS}getServiceTicketByQrcodeToken"))
                 .query(&params)
-                .query(&[("token", &current.token)]);
+                .query(&[("token", &current.token), ("request_id", &current.id)]);
             let status = tokio::time::timeout(Duration::from_secs(30), api.send(request))
                 .await
                 .map_err(|_| CloudError::Retry)??;
-            if number(&status["status"]) == Some(50004001) {
+            // 50004001 为未扫码，50004003 为已扫码待手机端确认，均应继续轮询。
+            if matches!(number(&status["status"]), Some(50004001 | 50004003)) {
                 return Ok(json!({"state":"waiting"}));
             }
-            if matches!(number(&status["status"]), Some(50004002 | 50004003)) {
+            if number(&status["status"]) == Some(50004002) {
                 *pending = None;
                 return Err(CloudError::LoginRequired);
             }
             if number(&status["status"]) != Some(2000000) {
                 return Err(CloudError::Retry);
             }
-            if status["data"]["members"]["service_ticket"].is_null() {
+            let Ok(ticket) = string(&status["data"]["members"]["service_ticket"]) else {
                 return Ok(json!({"state":"waiting"}));
-            }
-            let ticket = string(&status["data"]["members"]["service_ticket"])?;
+            };
             *pending = None;
-            let login =
-                tokio::time::timeout(Duration::from_secs(30), api.account(Some(&ticket)))
-                    .await
-                    .map_err(|_| CloudError::Retry)??;
+            let login = tokio::time::timeout(Duration::from_secs(30), api.account(Some(&ticket)))
+                .await
+                .map_err(|_| CloudError::Retry)??;
             let _guard = self.operations.lock().await;
             self.save_login(Provider::Quark, login).await?;
             return Ok(json!({"state":"done"}));
@@ -757,5 +832,192 @@ mod tests {
             Api::parse_download(false, &loc, &file, &file),
             Err(CloudError::Changed)
         ));
+    }
+
+    #[tokio::test]
+    async fn quark_scan_waits_on_scanned_state_and_uses_uid_cookie_fallback() {
+        use crate::metadata::MetadataStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetadataStore::open(dir.path().join("data-v2")).unwrap();
+        let service = CloudService::desktop(store.client());
+        let mut polls = 0u8;
+        provider_tests::with_handler(
+            Box::new(move |request| {
+                let mut response = http::Response::builder().status(200);
+                let body = match (request.url().host_str(), request.url().path()) {
+                    (Some("uop.quark.cn"), "/cas/ajax/getTokenForQrcodeLogin") => {
+                        json!({"status": 2000000, "data": {"members": {"token": "qr-tok"}}})
+                    }
+                    (Some("uop.quark.cn"), "/cas/ajax/getServiceTicketByQrcodeToken") => {
+                        polls += 1;
+                        match polls {
+                            1 => json!({"status": 50004001, "message": "Query result is empty"}),
+                            2 => json!({"status": 50004003, "message": "Scanned waiting confirm"}),
+                            3 => json!({"status": 2000000, "data": {"members": {"service_ticket": "st-1"}}}),
+                            4 => json!({"status": 50004002, "message": "Token Not Found"}),
+                            _ => panic!("unexpected poll"),
+                        }
+                    }
+                    (Some("pan.quark.cn"), "/account/info") => {
+                        if request.url().query().unwrap_or_default().contains("st=st-1") {
+                            response = response
+                                .header("set-cookie", "__pus=pus-1; Path=/; Domain=.quark.cn; HttpOnly")
+                                .header("set-cookie", "__uid=uid-42; Path=/; Domain=.quark.cn");
+                        }
+                        // 真实夸克 account/info 的 data 常只含昵称和头像，不含 id/uid 字段。
+                        json!({"success": true, "code": "OK", "data": {"nickname": "夸克测试", "avatarUri": "https://example.invalid/a.png"}})
+                    }
+                    (Some("drive-pc.quark.cn"), "/1/clouddrive/config") => {
+                        assert!(request.headers()["cookie"].to_str().unwrap().contains("__pus=pus-1"));
+                        response = response
+                            .header("set-cookie", "__puus=puus-1; Path=/; Domain=.quark.cn; HttpOnly");
+                        json!({"status": 200, "code": 0, "data": {"ok": true}})
+                    }
+                    (Some("drive-pc.quark.cn"), "/1/clouddrive/member") => {
+                        let cookie = request.headers()["cookie"].to_str().unwrap();
+                        assert!(cookie.contains("__pus=pus-1") && cookie.contains("__puus=puus-1"));
+                        json!({"status": 200, "code": 0, "data": {"total_capacity": 100, "use_capacity": 10}})
+                    }
+                    _ => panic!("unexpected request: {}", request.url()),
+                };
+                response.body(body.to_string().into_bytes()).unwrap().into()
+            }),
+            async {
+                let scan = service.quark_login(None).await.unwrap();
+                let id = string(&scan["id"]).unwrap();
+                assert_eq!(scan["state"], "scan");
+                assert_eq!(service.quark_login(Some(id.clone())).await.unwrap(), json!({"state": "waiting"}));
+                assert_eq!(service.quark_login(Some(id.clone())).await.unwrap(), json!({"state": "waiting"}));
+                assert_eq!(service.quark_login(Some(id.clone())).await.unwrap(), json!({"state": "done"}));
+                assert_eq!(service.quark_login(Some(id)).await, Err(CloudError::LoginRequired));
+
+                let panel = service.panel(0).await.unwrap();
+                assert_eq!(panel.accounts.len(), 1);
+                assert_eq!(panel.accounts[0].id, Provider::Quark.account("uid-42"));
+                assert_eq!(panel.accounts[0].name, "夸克测试");
+
+                // 续期后 uid 必须保持与初次登录完全一致。
+                let token = json!({"__pus": "pus-1", "__uid": "uid-42", "__puus": "old"}).to_string();
+                let renewed = Quark::default().renew(token.as_bytes()).await.unwrap();
+                assert_eq!(renewed.uid, "uid-42");
+
+                // 50004002 过期应清空会话并返回 LoginRequired。
+                let second = service.quark_login(None).await.unwrap();
+                let id2 = string(&second["id"]).unwrap();
+                assert_eq!(service.quark_login(Some(id2.clone())).await, Err(CloudError::LoginRequired));
+                assert_eq!(service.quark_login(Some(id2)).await, Err(CloudError::LoginRequired));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn uc_login_fetches_puus_via_config_and_uses_uid_cookie() {
+        use crate::metadata::MetadataStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetadataStore::open(dir.path().join("data-v2")).unwrap();
+        let service = CloudService::desktop(store.client());
+        provider_tests::with_handler(
+            Box::new(move |request| {
+                let mut response = http::Response::builder().status(200);
+                let body = match (request.url().host_str(), request.url().path()) {
+                    (Some("drive.uc.cn"), "/account/info") => {
+                        json!({"success": true, "code": "OK", "data": {"nickname": "UC测试"}})
+                    }
+                    (Some("pc-api.uc.cn"), "/1/clouddrive/config") => {
+                        response = response
+                            .header("set-cookie", "__puus=uc-puus-1; Path=/; Domain=.uc.cn; HttpOnly");
+                        json!({"status": 200, "code": 0, "data": {"ok": true}})
+                    }
+                    (Some("pc-api.uc.cn"), "/1/clouddrive/member") => {
+                        let cookie = request.headers()["cookie"].to_str().unwrap();
+                        assert!(cookie.contains("__pus=uc-pus-1") && cookie.contains("__puus=uc-puus-1"));
+                        json!({"status": 200, "code": 0, "data": {"total_capacity": 100, "use_capacity": 5}})
+                    }
+                    _ => panic!("unexpected request: {}", request.url()),
+                };
+                response.body(body.to_string().into_bytes()).unwrap().into()
+            }),
+            async {
+                let cookies = BTreeMap::from([
+                    ("__pus".into(), "uc-pus-1".into()),
+                    ("__uid".into(), "uc-uid-9".into()),
+                ]);
+                service.uc_login(cookies).await.unwrap();
+                let panel = service.panel(0).await.unwrap();
+                assert_eq!(panel.accounts.len(), 1);
+                assert_eq!(panel.accounts[0].id, Provider::Uc.account("uc-uid-9"));
+                assert_eq!(panel.accounts[0].name, "UC测试");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn quark_download_uses_desktop_ua_base64_md5_and_scoped_puus_cookie() {
+        let hex_md5 = "0123456789abcdef0123456789abcdef";
+        let raw_md5: Vec<u8> = (0..16)
+            .map(|i| u8::from_str_radix(&hex_md5[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let b64_md5 = STANDARD.encode(raw_md5);
+        assert_eq!(
+            version(false, &json!({"md5": b64_md5})),
+            version(false, &json!({"md5": hex_md5}))
+        );
+
+        let token = json!({"__pus": "secret-pus", "__puus": "short-puus"}).to_string();
+        let locator = Locator {
+            share: String::new(),
+            code: String::new(),
+            parent: "dir-1".into(),
+            fid: "fid-1".into(),
+        }
+        .encode(Provider::Quark)
+        .unwrap();
+        let drive = Quark::default();
+        provider_tests::with_handler(
+            Box::new(move |request| {
+                assert_eq!(request.headers()["user-agent"], QUARK_UA);
+                let body = match request.url().path() {
+                    "/1/clouddrive/file/sort" => json!({
+                        "status": 200,
+                        "code": 0,
+                        "data": {"list": [{"fid": "fid-1", "file_name": "big.mkv", "dir": false, "size": 4_724_464_025u64}]}
+                    }),
+                    "/1/clouddrive/file/download" => {
+                        assert_eq!(request.headers()["origin"], "https://pan.quark.cn");
+                        json!({
+                            "status": 200,
+                            "code": 0,
+                            "data": [{
+                                "fid": "fid-1",
+                                "size": 4_724_464_025u64,
+                                "md5": b64_md5,
+                                "download_url": "https://dl-pc-zb.pds.quark.cn/download/big.mkv"
+                            }]
+                        })
+                    }
+                    other => panic!("unexpected path: {other}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(body.to_string().into_bytes())
+                    .unwrap()
+                    .into()
+            }),
+            async {
+                let link = drive
+                    .link(token.as_bytes(), &locator, &Route::Direct)
+                    .await
+                    .unwrap();
+                assert_eq!(link.user_agent, Some(QUARK_UA));
+                assert_eq!(link.cookie.as_deref(), Some("__puus=short-puus"));
+                assert_eq!(link.referer, PAN);
+                assert_eq!(Some(link.version), version(false, &json!({"md5": hex_md5})));
+            },
+        )
+        .await;
     }
 }

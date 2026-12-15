@@ -89,6 +89,8 @@ impl Drive for Fixture {
             Ok(CloudLink {
                 url,
                 referer: "https://pan.quark.cn/",
+                user_agent: None,
+                cookie: None,
                 version: [7; 32],
                 size: self.size,
             })

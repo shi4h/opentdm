@@ -87,6 +87,8 @@ impl HttpEngine {
     ) -> std::result::Result<(u64, bool, Option<[u8; 32]>), RequestFailure> {
         let spec = RequestSpec {
             referer: None,
+            user_agent: None,
+            cookie: None,
             quota_wait: None,
             authorization: None,
             url: parse_url(raw)?,
@@ -124,6 +126,8 @@ impl HttpEngine {
     ) -> std::result::Result<Fetched, RequestFailure> {
         let spec = RequestSpec {
             referer: None,
+            user_agent: None,
+            cookie: None,
             quota_wait: None,
             authorization: None,
             url: parse_url(raw)?,

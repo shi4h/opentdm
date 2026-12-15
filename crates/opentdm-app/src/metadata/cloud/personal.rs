@@ -174,7 +174,8 @@ pub(super) struct Api {
 }
 impl Api {
     fn new(provider: Provider, token: &[u8]) -> Outcome<Self> {
-        let session: Session = serde_json::from_slice(token).map_err(|_| CloudError::LoginRequired)?;
+        let session: Session =
+            serde_json::from_slice(token).map_err(|_| CloudError::LoginRequired)?;
         if let Some(deadline) = session.expires_at {
             if aliyun::unix_seconds().ok_or(CloudError::Retry)? >= deadline {
                 return Err(CloudError::LoginRequired);
@@ -435,6 +436,8 @@ impl Drive for Personal {
                 } else {
                     xunlei::WEB
                 },
+                user_agent: None,
+                cookie: None,
                 size: file.bytes,
                 version: file.version.ok_or(CloudError::Changed)?,
             })

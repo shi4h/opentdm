@@ -18,12 +18,34 @@ pub(super) struct Transport {
 #[derive(Clone)]
 pub(super) struct RequestSpec {
     pub referer: Option<&'static str>,
+    pub user_agent: Option<&'static str>,
+    pub cookie: Option<reqwest::header::HeaderValue>,
     pub quota_wait: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub authorization: Option<reqwest::header::HeaderValue>,
     pub url: Url,
     pub range: Option<ByteRange>,
     pub validator: Option<Validator>,
     pub class: RequestClass,
+}
+
+fn same_cookie_scope(initial: &Url, current: &Url) -> bool {
+    if initial.origin() == current.origin() {
+        return true;
+    }
+    if initial.scheme() != "https" || current.scheme() != "https" || current.port().is_some() {
+        return false;
+    }
+    let (Some(a), Some(b)) = (initial.domain(), current.domain()) else {
+        return false;
+    };
+    let (a, b) = (
+        a.trim_end_matches('.').to_ascii_lowercase(),
+        b.trim_end_matches('.').to_ascii_lowercase(),
+    );
+    ["quark.cn", "uc.cn"].iter().any(|suffix| {
+        let dot = format!(".{suffix}");
+        (a == *suffix || a.ends_with(&dot)) && (b == *suffix || b.ends_with(&dot))
+    })
 }
 pub(super) struct OpenResponse {
     pub authorization: Option<reqwest::header::HeaderValue>,
@@ -106,7 +128,8 @@ impl Transport {
                 .get(reqwest::header::AUTHORIZATION)
                 .cloned()
         });
-        let mut url = initial.url().clone();
+        let initial_url = initial.url().clone();
+        let mut url = initial_url.clone();
         let authenticated_origin = url.origin();
         for hop in 0..=10 {
             // 仅在实际主机配额等待期间显示等待资源。重定向每一跳重新登记。
@@ -128,6 +151,9 @@ impl Transport {
             if let Some(referer) = spec.referer {
                 request = request.header("Referer", referer);
             }
+            if let Some(user_agent) = spec.user_agent {
+                request = request.header(reqwest::header::USER_AGENT, user_agent);
+            }
             let trusted = policy.is_some_and(|p| p.trusted(&url));
             let mut authenticated = false;
             if let Some(p) = policy {
@@ -140,9 +166,16 @@ impl Transport {
                         request = request.header(reqwest::header::AUTHORIZATION, value);
                     }
                 }
-            } else if url.origin() == authenticated_origin {
-                if let Some(value) = &authorization {
-                    request = request.header(reqwest::header::AUTHORIZATION, value.clone());
+            } else {
+                if url.origin() == authenticated_origin {
+                    if let Some(value) = &authorization {
+                        request = request.header(reqwest::header::AUTHORIZATION, value.clone());
+                    }
+                }
+                if same_cookie_scope(&initial_url, &url) {
+                    if let Some(value) = &spec.cookie {
+                        request = request.header(reqwest::header::COOKIE, value.clone());
+                    }
                 }
             }
             if let Some(range) = spec.range {
@@ -272,5 +305,31 @@ impl Body {
                 Ok(Ok(length)) => Ok(length),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_cookie_scope_matches_official_subdomains_only() {
+        let initial = Url::parse("https://dl-pc-zb.pds.quark.cn/a").unwrap();
+        assert!(same_cookie_scope(
+            &initial,
+            &Url::parse("https://dl-pc-sh.pds.quark.cn/b").unwrap()
+        ));
+        assert!(!same_cookie_scope(
+            &initial,
+            &Url::parse("https://evil.example.com/b").unwrap()
+        ));
+        assert!(!same_cookie_scope(
+            &initial,
+            &Url::parse("http://dl-pc-sh.pds.quark.cn/b").unwrap()
+        ));
+        assert!(!same_cookie_scope(
+            &initial,
+            &Url::parse("https://dl.uc.cn/b").unwrap()
+        ));
     }
 }

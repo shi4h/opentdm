@@ -5,11 +5,38 @@ use serde_json::{json, Value};
 
 pub(super) const WEB: &str = "https://pan.xunlei.com/";
 const BASE: &str = "https://api-pan.xunlei.com/drive/v1";
+
+fn normalize_device(device: &str) -> String {
+    let trimmed = device.trim();
+    if trimmed.len() > 32 && trimmed.contains('.') {
+        if let Some(part) = trimmed.split('.').nth(1) {
+            let prefix: String = part.chars().take(32).collect();
+            if !prefix.is_empty() {
+                return prefix;
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn normalize_access(access: &str) -> Outcome<String> {
+    let trimmed = access.trim();
+    let token = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .unwrap_or(trimmed)
+        .trim();
+    if token.is_empty() {
+        return Err(CloudError::LoginRequired);
+    }
+    Ok(token.to_owned())
+}
+
 impl CloudService {
     pub async fn xunlei_login(&self, access: String, device: String) -> Outcome<()> {
         let session = Session {
-            access,
-            device,
+            access: normalize_access(&access)?,
+            device: normalize_device(&device),
             drive: String::new(),
             expires_at: None,
         };
@@ -57,11 +84,13 @@ impl Api {
         } else {
             self.http.get(url)
         };
-        let request = request
+        let mut request = request
             .query(query)
             .header("Referer", WEB)
-            .bearer_auth(&self.session.access)
-            .header("X-Device-Id", &self.session.device);
+            .bearer_auth(&self.session.access);
+        if !self.session.device.is_empty() {
+            request = request.header("X-Device-Id", &self.session.device);
+        }
         send(request, body).await
     }
     pub(super) async fn xl_share(&self, loc: &Locator) -> Outcome<String> {
@@ -147,5 +176,68 @@ impl Api {
             .or_else(|_| text(&result["file_id"]))
             .map_err(|_| CloudError::Review)?;
         Ok(format!("{parent}:{fid}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_xunlei_device_id_and_bearer_token() {
+        assert_eq!(
+            normalize_device("wdi10.0123456789abcdef0123456789abcdef.extra"),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(normalize_device("plain-device-id"), "plain-device-id");
+        assert_eq!(normalize_access("Bearer tok-1").unwrap(), "tok-1");
+        assert_eq!(
+            normalize_access("  ").unwrap_err(),
+            CloudError::LoginRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn xunlei_login_normalizes_device_and_extracts_jwt_uid() {
+        use crate::metadata::MetadataStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetadataStore::open(dir.path().join("data-v2")).unwrap();
+        let service = CloudService::desktop(store.client());
+        let claims = URL_SAFE_NO_PAD.encode(br#"{"sub":"xl-user-7"}"#);
+        let jwt = format!("header.{claims}.sig");
+        let expected_auth = format!("Bearer {jwt}");
+        provider_tests::with_handler(
+            Box::new(move |request| {
+                assert_eq!(request.url().path(), "/drive/v1/about");
+                assert_eq!(request.headers()["authorization"], expected_auth);
+                assert_eq!(
+                    request.headers()["x-device-id"],
+                    "0123456789abcdef0123456789abcdef"
+                );
+                http::Response::builder()
+                    .status(200)
+                    .body(
+                        json!({"quota": {"limit": 100, "usage": 10}})
+                            .to_string()
+                            .into_bytes(),
+                    )
+                    .unwrap()
+                    .into()
+            }),
+            async {
+                service
+                    .xunlei_login(
+                        format!("Bearer {jwt}"),
+                        "wdi10.0123456789abcdef0123456789abcdef.suffix".into(),
+                    )
+                    .await
+                    .unwrap();
+                let panel = service.panel(0).await.unwrap();
+                assert_eq!(panel.accounts.len(), 1);
+                assert_eq!(panel.accounts[0].id, Provider::Xunlei.account("xl-user-7"));
+            },
+        )
+        .await;
     }
 }

@@ -9,6 +9,8 @@ use std::sync::Arc;
 pub struct CloudLink {
     pub url: String,
     pub referer: &'static str,
+    pub user_agent: Option<&'static str>,
+    pub cookie: Option<String>,
     pub version: [u8; 32],
     pub size: u64,
 }
@@ -46,9 +48,7 @@ impl HttpEngine {
             resolve,
             link: tokio::sync::RwLock::new(link),
         });
-        let mut source = self
-            .probe_with(url, None, Some(&session), cancel)
-            .await?;
+        let mut source = self.probe_with(url, None, Some(&session), cancel).await?;
         if source.size != size
             || (size > 0
                 && (!source.ranges || !matches!(source.validator, Some(Validator::Etag(_)))))
@@ -75,6 +75,11 @@ impl Session {
                     return Err(Error::new(Stage::Input, Failure::InvalidInput).into());
                 }
                 spec.referer = Some(link.referer);
+                spec.user_agent = link.user_agent;
+                spec.cookie = link
+                    .cookie
+                    .as_deref()
+                    .and_then(|v| reqwest::header::HeaderValue::from_str(v).ok());
             }
             match engine.transport.send(spec.clone(), cancel).await {
                 Err(e) if matches!(e.error.failure, Failure::HttpStatus(401 | 403 | 410)) => {

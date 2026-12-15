@@ -272,6 +272,8 @@ impl Transfer {
         self.body_end = expected.end;
         let spec = RequestSpec {
             referer: None,
+            user_agent: None,
+            cookie: None,
             quota_wait: Some(self.quota_wait.clone()),
             authorization: self.source.authorization.clone(),
             url: self.source.url.clone(),
