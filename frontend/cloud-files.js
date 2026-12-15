@@ -33,7 +33,8 @@ export function installDrive(desktop, manage) {
 
   function controls() {
     const locked = busy || retry || Boolean(unconfirmed);
-    for (const id of ['provider', 'account', 'manage', 'code', 'load', 'strategy']) get(id).disabled = locked;
+    for (const id of ['provider', 'account', 'code', 'load', 'strategy']) get(id).disabled = locked;
+    get('manage').disabled = busy;
     get('browser').inert = busy || Boolean(unconfirmed);
     get('close').disabled = busy;
     get('back').disabled = locked || !folders.length;
@@ -176,7 +177,7 @@ export function installDrive(desktop, manage) {
     if (cloudDialog?.open) {
       manageListener = () => {
         clearManageListener();
-        if (dialog.open) accounts();
+        if (dialog.open && !unconfirmed && !retry) accounts();
       };
       cloudDialog.addEventListener('close', manageListener, { once: true });
     }

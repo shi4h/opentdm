@@ -107,7 +107,14 @@ pub(super) async fn track(mut pipe: ChildStdout, bookmark: Bookmark) {
         };
         let (count, done) = match result {
             Ok(n) => (n, n == 0),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (0, false),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                (0, false)
+            }
             Err(_) => (0, true),
         };
         for byte in &buffer[..count] {

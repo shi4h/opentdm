@@ -369,11 +369,22 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
     while at < req.end {
         let len = (req.end - at).min(BUFFER_SIZE as u64) as usize;
         let read = async {
+            let mut finalizing_since: Option<Instant> = None;
             loop {
                 match endpoint.media.read(at, len, &guard).await {
-                    Ok(bytes) if bytes.is_empty() => sleep(Duration::from_millis(80)).await,
-                    // 同一读取位置共享外部播放器的 15 秒预算，发布轮询不能重置计时。
-                    Err(Error::Finalizing) => sleep(Duration::from_millis(80)).await,
+                    Ok(bytes) if bytes.is_empty() => {
+                        finalizing_since = None;
+                        sleep(Duration::from_millis(80)).await;
+                    }
+                    // 同一读取位置共享 15 秒预算：外部播放器由外层 WAIT 限制，内置播放器在此避免异常流无限空转。
+                    Err(Error::Finalizing) => {
+                        if endpoint.embedded
+                            && finalizing_since.get_or_insert_with(Instant::now).elapsed() >= WAIT
+                        {
+                            return Err(Error::Unavailable);
+                        }
+                        sleep(Duration::from_millis(80)).await;
+                    }
                     // WebKit 会预读远端范围。遇到已暂停文件的缺口时保留可解码前缀，
                     // 超出上限时驱逐最早挂起连接，避免耗尽全部并发槽。
                     Err(Error::Gap) if endpoint.embedded => {

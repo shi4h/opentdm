@@ -199,12 +199,18 @@ impl Standard {
             return Ok(block.bytes);
         }
         if row.state == "finalizing" {
+            if row.runtime.as_ref().is_some_and(|r| r.error.is_some()) {
+                return Err(Error::Unavailable);
+            }
             return Err(Error::Finalizing);
         }
         // 排队期间可能已恢复写入。重新核验代次后把读锁交给实际持有文件的线程。
         let reading = self.db.media.files(&self.id).read_owned().await;
         let row = self.row().await?;
         if row.state == "finalizing" {
+            if row.runtime.as_ref().is_some_and(|r| r.error.is_some()) {
+                return Err(Error::Unavailable);
+            }
             return Err(Error::Finalizing);
         }
         let completed = row.state == "completed";
