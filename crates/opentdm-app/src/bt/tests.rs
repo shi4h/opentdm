@@ -902,3 +902,53 @@ async fn retry_stop_preserves_failed_state_when_start_could_not_be_saved() {
     assert_eq!(saved.state, "failed");
     assert_eq!(saved.error.as_deref(), Some("engine-start"));
 }
+
+/// 模拟停机提交在返回 ResultUnknown 后实际已落库，验证残留的旧代次快照不会卡死暂停、重新下载监控或退出。
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_pending_stop_does_not_block_pause_start_monitor_or_stop() {
+    let f = fixture().await;
+    let (_, row) = f
+        .service
+        .add(request(&f, "stale-pending", None))
+        .await
+        .unwrap();
+    // 模拟上一轮下载（generation=0 或更早）已落库为 paused，但旧快照滞留在 pending_stops。
+    let running = f.service.start(&row.id).await.unwrap();
+    let paused = f.service.pause(&row.id).await.unwrap();
+    assert_eq!(paused.state, "paused");
+    f.service
+        .inject_stale_pending_stop_for_test(&row.id, running.generation);
+    assert!(f.service.has_active_work());
+
+    // 再次暂停应自动清理过期快照并返回已暂停状态，而不是报 StaleGeneration。
+    let still_paused = f.service.pause(&row.id).await.unwrap();
+    assert_eq!(still_paused.state, "paused");
+    assert!(!f.service.has_active_work());
+
+    // 再次注入过期快照后直接重新 start，监控线程和后续 stop 均应正常工作并完成下载。
+    f.service
+        .inject_stale_pending_stop_for_test(&row.id, running.generation);
+    f.service.start(&row.id).await.unwrap();
+    let done = finished(&f.service, &row.id).await;
+    assert_eq!(done.state, "completed");
+    f.service.stop().await.unwrap();
+    assert!(!f.service.has_active_work());
+}
+
+/// 长耗时操作持有 operations 锁期间，rows() 仍应立即返回而不阻塞列表刷新或关闭确认。
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_does_not_block_while_operations_lock_is_held() {
+    let f = fixture().await;
+    let (_, row) = f
+        .service
+        .add(request(&f, "nonblocking-rows", None))
+        .await
+        .unwrap();
+    let _held = f.service.hold_operations_for_test().await;
+    let rows = tokio::time::timeout(Duration::from_secs(1), f.service.rows())
+        .await
+        .expect("rows() blocked on operations lock")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, row.id);
+}

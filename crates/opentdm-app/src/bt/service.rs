@@ -89,7 +89,24 @@ struct Inner {
     list_done: tokio::sync::Notify,
     live: Mutex<HashMap<String, Live>>,
     pending_stops: Mutex<HashMap<String, PendingStop>>,
+    /// 记录当前新增预约中的瞬态任务 ID，配合版本号无锁过滤，避免 rows() 争抢长耗时操作锁。
+    reserving: Mutex<std::collections::HashSet<String>>,
+    reserving_epoch: std::sync::atomic::AtomicU64,
     peer_pool: Arc<tokio::sync::Semaphore>,
+}
+
+/// 跟踪新增预约周期；结束时递增版本号，确保并发 rows() 不会返回过时的预约快照。
+struct ReserveGuard {
+    inner: Arc<Inner>,
+    id: String,
+}
+impl Drop for ReserveGuard {
+    fn drop(&mut self) {
+        self.inner.reserving.lock().unwrap().remove(&self.id);
+        self.inner
+            .reserving_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// 跟踪正在进行的元数据解析数量，便于保存退出时取消并等待联网请求收尾。
@@ -213,6 +230,8 @@ impl BtService {
             list_done: tokio::sync::Notify::new(),
             live: Mutex::new(HashMap::new()),
             pending_stops: Mutex::new(HashMap::new()),
+            reserving: Mutex::new(std::collections::HashSet::new()),
+            reserving_epoch: Default::default(),
             peer_pool: Arc::new(tokio::sync::Semaphore::new(256)),
         }))
     }
@@ -251,9 +270,27 @@ impl BtService {
     }
 
     pub async fn rows(&self) -> Result<Vec<BtSummary>> {
-        // 新增占用操作锁时，预约行还不能作为待删除任务交给前端。
-        let _guard = self.0.operations.lock().await;
-        Ok(self.0.meta.bt_list()?.resolve().await?)
+        // 不持有 operations 长锁，通过预约集合与完成版本号无锁过滤进行中的新增预约行。
+        loop {
+            let epoch = self
+                .0
+                .reserving_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut rows = self.0.meta.bt_list()?.resolve().await?;
+            let reserving = self.0.reserving.lock().unwrap();
+            let current = self
+                .0
+                .reserving_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            if current != epoch {
+                drop(reserving);
+                continue;
+            }
+            if !reserving.is_empty() {
+                rows.retain(|row| !reserving.contains(&row.id));
+            }
+            return Ok(rows);
+        }
     }
 
     pub async fn receipt(
@@ -429,6 +466,12 @@ impl BtService {
             files,
         };
         let _guard = self.operation().await?;
+        let reserved_id = registration.id.clone();
+        self.0.reserving.lock().unwrap().insert(reserved_id.clone());
+        let _reserving = ReserveGuard {
+            inner: self.0.clone(),
+            id: reserved_id,
+        };
         let (acceptance, mut row) = self.0.meta.bt_reserve(registration)?.resolve().await?;
         if let BtAcceptance::Accepted(_) = acceptance {
             let creating = row.clone();
@@ -689,6 +732,8 @@ impl BtService {
     pub async fn start(&self, id: &str) -> Result<BtRow> {
         let _guard = self.operation().await?;
         let row = self.row(id).await?;
+        // 若上一轮停机提交在返回 ResultUnknown 后实际已落库，清除已过期的快照避免阻断新监控或暂停。
+        self.clear_stale_pending_stop(id, row.generation, &row.state);
         match row.state.as_str() {
             "paused" | "failed" => {}
             "downloading" if self.monitored(id, row.generation) => return Ok(row),
@@ -767,12 +812,19 @@ impl BtService {
                 let _guard = service.0.operations.lock().await;
                 // 已移出会话后不能再采样旧句柄。删除、手动暂停或新代次会接管保存责任。
                 if let Some(pending) = service.pending_stop(&id) {
-                    if pending.generation != generation
-                        || service.commit_stop(&id, pending).await.is_ok()
-                    {
+                    if pending.generation == generation {
+                        if service.commit_stop(&id, pending).await.is_ok()
+                            || service.pending_stop(&id).is_none()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    if pending.generation > generation {
                         return;
                     }
-                    continue;
+                    // 低于当前监控代次的快照已过时，清理后继续监控本轮下载。
+                    service.remove_pending_stop(&id, pending.generation);
                 }
                 if !service.monitored(&id, generation) {
                     return;
@@ -808,8 +860,43 @@ impl BtService {
         self.0.pending_stops.lock().unwrap().get(id).copied()
     }
 
+    fn remove_pending_stop(&self, id: &str, generation: i64) {
+        let mut stops = self.0.pending_stops.lock().unwrap();
+        if stops.get(id).is_some_and(|item| item.generation == generation) {
+            stops.remove(id);
+        }
+    }
+
+    fn clear_stale_pending_stop(&self, id: &str, generation: i64, state: &str) {
+        let mut stops = self.0.pending_stops.lock().unwrap();
+        if stops
+            .get(id)
+            .is_some_and(|item| item.generation != generation || state != "downloading")
+        {
+            stops.remove(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_stale_pending_stop_for_test(&self, id: &str, generation: i64) {
+        self.0.pending_stops.lock().unwrap().insert(
+            id.into(),
+            PendingStop {
+                generation,
+                saved: Some(0),
+                state: "paused",
+                error: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hold_operations_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.operations.lock().await
+    }
+
     async fn commit_stop(&self, id: &str, snapshot: PendingStop) -> Result<BtRow> {
-        let row = self
+        let result = self
             .0
             .meta
             .bt_transition_with_progress(
@@ -820,9 +907,22 @@ impl BtService {
                 snapshot.saved,
             )?
             .resolve()
-            .await?;
-        self.0.pending_stops.lock().unwrap().remove(id);
-        Ok(row)
+            .await;
+        match result {
+            Ok(row) => {
+                self.remove_pending_stop(id, snapshot.generation);
+                Ok(row)
+            }
+            Err(
+                error @ (crate::metadata::Error::StaleGeneration
+                | crate::metadata::Error::NotFound),
+            ) => {
+                // 代次已推进或任务已不存在，旧快照不可能再提交，立即清理以防卡死暂停与退出。
+                self.remove_pending_stop(id, snapshot.generation);
+                Err(error.into())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn detach_and_save(&self, id: &str, snapshot: PendingStop) -> Result<BtRow> {
@@ -894,10 +994,21 @@ impl BtService {
     }
     /// 持有操作锁时暂停指定任务，返回落库后的任务行；保存退出也复用此流程。
     async fn pause_locked(&self, id: &str) -> Result<BtRow> {
+        let row = match self.row(id).await {
+            Ok(row) => row,
+            Err(Error::Metadata(crate::metadata::Error::NotFound)) => {
+                self.0.pending_stops.lock().unwrap().remove(id);
+                return Err(Error::Metadata(crate::metadata::Error::NotFound));
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(snapshot) = self.pending_stop(id) {
-            return self.commit_stop(id, snapshot).await;
+            if snapshot.generation == row.generation && row.state == "downloading" {
+                return self.commit_stop(id, snapshot).await;
+            }
+            // 上一轮 ResultUnknown 实际已提交时，清除过期快照并按当前库状态继续处理。
+            self.remove_pending_stop(id, snapshot.generation);
         }
-        let row = self.row(id).await?;
         self.cancel_monitor(id);
         if row.state != "downloading" {
             self.detach(id).await?;
