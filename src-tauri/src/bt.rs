@@ -96,6 +96,7 @@ fn source(magnet: &str, use_file: bool, state: &DesktopState) -> Result<BtSource
 
 fn preview_json(preview: &opentdm_app::bt::BtPreview) -> Value {
     json!({"name":preview.name,"infoHash":hex(&preview.info_hash),"total":preview.total,
+        "trackersTruncated":preview.trackers_truncated,
         "files":preview.files.iter().enumerate().map(|(index,file)|json!({"index":index,"path":file.path,"size":file.size})).collect::<Vec<_>>()})
 }
 
@@ -210,7 +211,11 @@ pub async fn bt_control(
     let id = request.id;
     let outcome: Result<Value, Error> = match request.action.as_str() {
         "start" => state.bt.start(&id).await.map(|_| json!({"kept":0})),
-        "pause" => state.bt.pause(&id).await.map(|_| json!({"kept":0})),
+        "pause" => state
+            .bt
+            .pause(&id)
+            .await
+            .map(|row| pause_feedback(&row.state)),
         "seed" => state
             .bt
             .set_seed(&id, true)
@@ -234,11 +239,29 @@ pub async fn bt_control(
     let _ = app.emit_to("main", "bt:changed", ());
     Ok(match outcome {
         Ok(mut value) => {
-            value["error"] = json!("");
+            if value.get("error").is_none() {
+                value["error"] = json!("");
+            }
             value
         }
         Err(error) => json!({"error":message(&error),"kept":0}),
     })
+}
+
+fn pause_feedback(state: &str) -> Value {
+    let error = match state {
+        "paused" => "",
+        "failed" => "BT 下载已失败，请检查任务后重试。",
+        _ => "任务状态已变化，请刷新列表。",
+    };
+    json!({"error":error,"kept":0})
+}
+
+#[test]
+fn only_paused_is_a_successful_pause() {
+    assert_eq!(pause_feedback("paused")["error"], "");
+    assert_ne!(pause_feedback("failed")["error"], "");
+    assert_ne!(pause_feedback("completed")["error"], "");
 }
 
 #[derive(serde::Deserialize)]

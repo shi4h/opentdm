@@ -115,7 +115,14 @@ fn read(connection: &Connection, id: &str) -> Result<BtRow> {
     Ok(row)
 }
 
-fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcceptance, BtRow)> {
+// 先预约容量、提交键与清理责任，文件归属提交后才允许启动。
+const REGISTERING: &str = "registration-pending";
+
+fn register(
+    connection: &mut Connection,
+    input: BtRegistration,
+    reserve: bool,
+) -> Result<(BtAcceptance, BtRow)> {
     let transaction = connection.transaction()?;
     let existing: Option<(String, Vec<u8>)> = transaction
         .query_row(
@@ -128,7 +135,11 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
         if fingerprint != input.fingerprint {
             return Err(Error::IdentityConflict);
         }
-        return Ok((BtAcceptance::Existing(id.clone()), read(&transaction, &id)?));
+        let row = read(&transaction, &id)?;
+        if row.state == "removing" {
+            return Err(Error::InvalidState);
+        }
+        return Ok((BtAcceptance::Existing(id), row));
     }
     if let Some(fingerprint) = transaction
         .query_row(
@@ -154,7 +165,7 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
     }
     super::transactions::require_capacity(&transaction)?;
     transaction.execute(
-        "INSERT INTO bt_tasks(id,source_identity,info_hash,magnet,torrent,directory_path,directory_record,folder_name,target_key,state,total_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'paused',?10)",
+        "INSERT INTO bt_tasks(id,source_identity,info_hash,magnet,torrent,directory_path,directory_record,folder_name,target_key,state,total_bytes,last_error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             input.id,
             input.source_identity.as_slice(),
@@ -165,7 +176,9 @@ fn register(connection: &mut Connection, input: BtRegistration) -> Result<(BtAcc
             input.directory_record,
             input.folder_name,
             input.target_key,
-            input.total as i64
+            if reserve { "removing" } else { "paused" },
+            input.total as i64,
+            reserve.then_some(REGISTERING)
         ],
     )?;
     for (ordinal, file) in input.files.iter().enumerate() {
@@ -205,6 +218,7 @@ fn transition(
     generation: i64,
     state: &'static str,
     error: Option<String>,
+    saved: Option<u64>,
 ) -> Result<BtRow> {
     let transaction = connection.transaction()?;
     let row = read(&transaction, id)?;
@@ -216,8 +230,16 @@ fn transition(
         .filter(|value| *value <= MAX_INTEGER)
         .ok_or(Error::StaleGeneration)?;
     transaction.execute(
-        "UPDATE bt_tasks SET state=?2,generation=?3,last_error=?4 WHERE id=?1",
-        params![id, state, next, error],
+        "UPDATE bt_tasks SET state=?2,generation=?3,last_error=?4,
+         saved_bytes=CASE WHEN ?5 IS NULL THEN saved_bytes ELSE min(?5,coalesce(total_bytes,?5)) END
+         WHERE id=?1",
+        params![
+            id,
+            state,
+            next,
+            error,
+            saved.map(|n| n.min(MAX_INTEGER as u64) as i64)
+        ],
     )?;
     let row = read(&transaction, id)?;
     transaction.commit()?;
@@ -226,13 +248,31 @@ fn transition(
 
 impl MetadataClient {
     pub fn bt_register(&self, input: BtRegistration) -> Result<Pending<(BtAcceptance, BtRow)>> {
+        self.register_bt(input, false)
+    }
+
+    pub(crate) fn bt_reserve(
+        &self,
+        input: BtRegistration,
+    ) -> Result<Pending<(BtAcceptance, BtRow)>> {
+        self.register_bt(input, true)
+    }
+
+    fn register_bt(
+        &self,
+        input: BtRegistration,
+        reserve: bool,
+    ) -> Result<Pending<(BtAcceptance, BtRow)>> {
         bad(!super::types::valid_id(&input.key) || !super::types::valid_id(&input.id))?;
         bad(input.magnet.is_none() && input.torrent.is_none())?;
         bad(input.folder_name.is_empty() || input.folder_name.contains(['/', '\\']))?;
         bad(input.target_key.len() != 64 || input.files.is_empty() || input.files.len() > 100_000)?;
         bad(input.total > MAX_INTEGER as u64
-            || input.files.iter().any(|file| file.size > MAX_INTEGER as u64))?;
-        self.enqueue(move |connection, _| register(connection, input))
+            || input
+                .files
+                .iter()
+                .any(|file| file.size > MAX_INTEGER as u64))?;
+        self.enqueue(move |connection, _| register(connection, input, reserve))
     }
 
     /// 撤销尚未启动且未保留磁盘对象的新增登记，不写入删除回执，避免污染同一提交键的后续确认。
@@ -241,8 +281,8 @@ impl MetadataClient {
         self.enqueue(move |db, _| {
             let tx = db.transaction()?;
             let changed = tx.execute(
-                "DELETE FROM bt_tasks WHERE id=?1 AND generation=0 AND state='paused'",
-                [&id],
+                "DELETE FROM bt_tasks WHERE id=?1 AND generation=0 AND state='removing' AND last_error=?2",
+                params![id, REGISTERING],
             )?;
             if changed != 1 {
                 return Err(Error::InvalidState);
@@ -288,12 +328,33 @@ impl MetadataClient {
         })
     }
 
-    pub(crate) fn bt_bind_objects(&self, id: String, manifest: String) -> Result<Pending<()>> {
+    /// 部分创建时也保留归属清单，便于重启后继续限定清理。
+    pub(crate) fn bt_bind_objects(
+        &self,
+        id: String,
+        manifest: String,
+        complete: bool,
+    ) -> Result<Pending<()>> {
         self.enqueue(move |db, _| {
-            db.execute(
+            let tx = db.transaction()?;
+            if tx.execute(
+                "UPDATE bt_tasks SET state=?3,last_error=?4
+                 WHERE id=?1 AND state='removing' AND generation=0 AND last_error=?2",
+                params![
+                    id,
+                    REGISTERING,
+                    if complete { "paused" } else { "removing" },
+                    (!complete).then_some(REGISTERING)
+                ],
+            )? != 1
+            {
+                return Err(Error::InvalidState);
+            }
+            tx.execute(
                 "INSERT INTO bt_ownership(task_id,manifest) VALUES(?1,?2)",
                 params![id, manifest],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -347,12 +408,25 @@ impl MetadataClient {
         state: &'static str,
         error: Option<String>,
     ) -> Result<Pending<BtRow>> {
+        self.bt_transition_with_progress(id, generation, state, error, None)
+    }
+
+    pub(crate) fn bt_transition_with_progress(
+        &self,
+        id: String,
+        generation: i64,
+        state: &'static str,
+        error: Option<String>,
+        saved: Option<u64>,
+    ) -> Result<Pending<BtRow>> {
         bad(!matches!(
             state,
             "paused" | "downloading" | "completed" | "failed"
         ))?;
         bad(error.as_ref().is_some_and(|text| text.len() > 64))?;
-        self.enqueue(move |connection, _| transition(connection, &id, generation, state, error))
+        self.enqueue(move |connection, _| {
+            transition(connection, &id, generation, state, error, saved)
+        })
     }
 
     pub fn bt_save_progress(&self, id: String, generation: i64, saved: u64) -> Result<Pending<()>> {
@@ -425,7 +499,10 @@ impl MetadataClient {
             if row.state != "removing" || row.generation != generation {
                 return Err(Error::InvalidState);
             }
-            if transaction.execute("INSERT INTO bt_deletion_receipts SELECT key,fingerprint,task_id FROM bt_submissions WHERE task_id=?1", [&id])? != 1 { return Err(Error::CorruptDatabase); }
+            let rollback = generation == 0 && row.error.as_deref() == Some(REGISTERING);
+            if !rollback && transaction.execute("INSERT INTO bt_deletion_receipts SELECT key,fingerprint,task_id FROM bt_submissions WHERE task_id=?1", [&id])? != 1 {
+                return Err(Error::CorruptDatabase);
+            }
             transaction.execute("DELETE FROM bt_tasks WHERE id=?1", [&id])?;
             transaction.commit()?;
             Ok(())

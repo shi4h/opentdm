@@ -319,8 +319,15 @@ fn extract_caps_large_tracker_list_at_128_without_rejecting() {
     raw.extend_from_slice(info);
     raw.push(b'e');
 
-    let urls = trackers::extract(&raw).unwrap();
+    let (mut urls, truncated) = trackers::extract_with_limit(&raw).unwrap();
+    assert!(truncated);
     assert_eq!(urls.len(), 128);
     assert_eq!(urls[0], "http://tracker-0.example:8080/announce");
     assert_eq!(urls[127], "http://tracker-127.example:8080/announce");
+    urls.push(urls[0].clone());
+    urls.push("invalid".into());
+    let exact = trackers::replace(&raw, &urls).unwrap();
+    let (urls, truncated) = trackers::extract_with_limit(&exact).unwrap();
+    assert_eq!(urls.len(), 128);
+    assert!(!truncated);
 }

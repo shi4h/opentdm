@@ -107,6 +107,15 @@ test('BT 契约拒绝未知状态、重复 ID、缺预览和越界整数', () =>
   assert.equal(contracts.btControlResult({ error: '不支持的操作。' }).kept, 0);
 });
 
+test('种子和磁力预览只接受布尔型 Tracker 截断标记，兼容旧预览', () => {
+  const result = { cancelled: false, error: '', preview: samplePreview() };
+  assert.equal(contracts.btPreviewResult(result).preview.trackersTruncated, false);
+  result.preview.trackersTruncated = true;
+  assert.equal(contracts.btChooseTorrentResult(result).preview.trackersTruncated, true);
+  result.preview.trackersTruncated = 'false';
+  assert.throws(() => contracts.btPreviewResult(result), contracts.BridgeError);
+});
+
 test('BT 事件 bt:changed 订阅与注销正常工作', async () => {
   const events = new Map();
   let released = 0;

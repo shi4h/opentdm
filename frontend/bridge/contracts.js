@@ -234,6 +234,7 @@ export function stringResult(value) { return text(value); }
 function btPreview(value) {
   const preview = { ...record(value) };
   text(preview.name); text(preview.infoHash);
+  preview.trackersTruncated = preview.trackersTruncated === undefined ? false : boolean(preview.trackersTruncated);
   preview.total = safeInteger(preview.total);
   if (!Array.isArray(preview.files)) throw new BridgeError();
   preview.files = preview.files.map(item => {

@@ -1,6 +1,8 @@
 //! Preserve the raw info dictionary. Its exact bencoded bytes determine the info hash.
 use reqwest::Url;
 
+pub const MAX_TRACKERS: usize = 128;
+
 pub fn address(input: &str) -> Option<Url> {
     if input.len() > 2048 || input.chars().any(char::is_control) {
         return None;
@@ -23,6 +25,11 @@ pub fn label(input: &str) -> Option<String> {
 }
 
 pub fn extract(torrent: &[u8]) -> Option<Vec<String>> {
+    extract_with_limit(torrent).map(|(urls, _)| urls)
+}
+
+/// 只有遇到额外的有效且不同的地址，预览才提示截断。
+pub fn extract_with_limit(torrent: &[u8]) -> Option<(Vec<String>, bool)> {
     let parsed = librqbit::torrent_from_bytes(torrent).ok()?;
     let mut urls = Vec::new();
     for raw in parsed.iter_announce() {
@@ -31,14 +38,13 @@ pub fn extract(torrent: &[u8]) -> Option<Vec<String>> {
         };
         let url = url.to_string();
         if !urls.contains(&url) {
-            urls.push(url);
-            // 公共种子可能附带数百条 Tracker，保留去重后的前 128 条而不是整份拒绝。
-            if urls.len() == 128 {
-                break;
+            if urls.len() == MAX_TRACKERS {
+                return Some((urls, true));
             }
+            urls.push(url);
         }
     }
-    Some(urls)
+    Some((urls, false))
 }
 
 pub fn replace(torrent: &[u8], urls: &[String]) -> Option<Vec<u8>> {

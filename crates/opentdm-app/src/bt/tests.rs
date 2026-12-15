@@ -760,30 +760,145 @@ async fn directory_conflict_abort_does_not_write_deletion_receipt() {
 /// 保存退出时应立即取消正在等待对端的磁力元数据解析，不拖延退出。
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_cancels_inflight_magnet_preview_immediately() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let f = fixture().await;
     // 用本机接受连接但不回包的监听端口模拟慢 Tracker，确保解析停在联网等待态。
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let _hold = tokio::spawn(async move {
-        let mut sockets = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
-            sockets.push(socket);
-        }
-    });
     let service = f.service.clone();
     let missing = BtSource::Magnet(format!(
         "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=http://{addr}/announce"
     ));
     let task = tokio::spawn(async move { service.preview(&missing).await });
+    let mut reader = tokio::time::timeout(Duration::from_secs(3), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GET /announce?"));
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        }
+        reader
+    })
+    .await
+    .expect("tracker did not receive the request");
+    assert!(f.service.has_active_work());
+    assert!(f.service.reserve_peers(256).is_err());
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !f.service.has_active_work() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        f.service.stop().await.unwrap();
+        assert_eq!(task.await.unwrap().err(), Some(Error::Engine));
+        assert!(!f.service.has_active_work());
+        assert!(f.service.reserve_peers(256).is_ok());
+        match reader.read(&mut [0; 1]).await {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected tracker disconnect, got {result:?}"),
         }
     })
     .await
-    .expect("preview did not become active");
-    let started = std::time::Instant::now();
+    .expect("tracker connection remained open");
+}
+
+async fn fault_sql(f: &Fixture, sql: &'static str) {
+    f._store
+        .client()
+        .enqueue(move |db, _| {
+            db.execute_batch(sql)?;
+            Ok(())
+        })
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_registration_stays_removing_until_rollback_commits() {
+    let f = fixture().await;
+    fault_sql(
+        &f,
+        "CREATE TEMP TRIGGER reject_bind BEFORE INSERT ON bt_ownership
+        BEGIN SELECT RAISE(ABORT,'bind fault'); END;
+        CREATE TEMP TRIGGER reject_abort BEFORE DELETE ON bt_tasks
+        BEGIN SELECT RAISE(ABORT,'rollback fault'); END;",
+    )
+    .await;
+    let add = || f.service.add(request(&f, "rollback", None));
+    assert!(add().await.is_err());
+    assert!(!f.downloads.join("album").exists());
+    fault_sql(&f, "DROP TRIGGER reject_bind; DROP TRIGGER reject_abort;").await;
+    f.service.recover().await.unwrap();
+    let rows = f.service.rows().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "removing");
+    assert!(f.service.start(&rows[0].id).await.is_err());
+    assert!(add().await.is_err());
+    f.service.delete(&rows[0].id).await.unwrap();
+    assert!(matches!(add().await.unwrap().0, BtAcceptance::Accepted(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_stop_commits_the_verified_progress_after_detach() {
+    let f = fixture().await;
+    let client = loopback_client(&f._temp.path().join("no-peers")).await;
+    let service = BtService::with_client(f._store.client(), f.downloads.clone(), client, vec![]);
+    let (_, row) = service.add(request(&f, "retry-stop", None)).await.unwrap();
+    std::fs::write(f.downloads.join("album/a.bin"), &f.first).unwrap();
+    let running = service.start(&row.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.row(&row.id).await.unwrap().saved != 32_768 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial verification did not find the existing pieces");
+
+    // 回退库内统计并拒绝所有后续进度写入，迫使退出重试依赖移出会话前的快照。
+    fault_sql(
+        &f,
+        "UPDATE bt_tasks SET saved_bytes=0;
+        CREATE TEMP TRIGGER reject_save BEFORE UPDATE OF saved_bytes ON bt_tasks
+        BEGIN SELECT RAISE(ABORT,'save fault'); END;",
+    )
+    .await;
+    assert!(service.stop().await.is_err());
+    assert_eq!(service.live_count(), 0);
+    assert!(service.has_active_work());
+    let pending = service.row(&row.id).await.unwrap();
+    assert_eq!(pending.state, "downloading");
+    assert_eq!(pending.generation, running.generation);
+    assert_eq!(pending.saved, 0);
+    fault_sql(&f, "DROP TRIGGER reject_save;").await;
+    service.stop().await.unwrap();
+    let saved = service.row(&row.id).await.unwrap();
+    assert_eq!(saved.state, "paused");
+    assert_eq!(saved.saved, 32_768);
+    assert_eq!(saved.generation, running.generation + 1);
+    assert!(!service.has_active_work());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_stop_preserves_failed_state_when_start_could_not_be_saved() {
+    let f = fixture().await;
+    let (_, row) = f
+        .service
+        .add(request(&f, "retry-failure", None))
+        .await
+        .unwrap();
+    std::fs::remove_file(f.downloads.join("album/a.bin")).unwrap();
+    fault_sql(
+        &f,
+        "CREATE TEMP TRIGGER reject_failure BEFORE UPDATE OF state ON bt_tasks
+        WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'state fault'); END;",
+    )
+    .await;
+    assert!(f.service.start(&row.id).await.is_err());
+    assert!(f.service.stop().await.is_err());
+    fault_sql(&f, "DROP TRIGGER reject_failure;").await;
     f.service.stop().await.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(task.await.unwrap().err(), Some(Error::Engine));
+    let saved = f.service.row(&row.id).await.unwrap();
+    assert_eq!(saved.state, "failed");
+    assert_eq!(saved.error.as_deref(), Some("engine-start"));
 }

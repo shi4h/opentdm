@@ -8,4 +8,4 @@
 
 使用两个本地 Tracker 和合成 passkey，验证新增、暂停编辑、移除、重启后实际 announce 的目标。核对日志、错误和页面只出现脱敏值。在仅允许 uTP 的回环对端完成小文件互传并核对内容，再检查 TCP 仍可连接。实际窗口走一次编辑及保存流程。
 
-Tracker 编辑在暂停任务上生效。schema 5 保存加密列表，Linux 由 Secret Service 保护数据空间密钥，Windows 使用 DPAPI。移除旧地址后以原始 info 字节重建种子信封。默认同时监听 TCP 和 uTP，UDP 监听失败时库保留 TCP。私有种子使用库的私有发现规则及首个 Tracker。旧库按需读取原种子，编辑后使用清理过的信封。[候选验收报告](../../reports/rust-v2/28-platform-closeout.md)
+暂停和失败任务均可编辑 Tracker，保存后下次启动生效。`.torrent` 和磁力的预览按解析顺序过滤无效地址并去重，遇到第 129 个有效地址时提示用户只保存前 128 个。提示只包含限额信息。schema 5 保存加密列表，Linux 由 Secret Service 保护数据空间密钥，Windows 使用 DPAPI。移除旧地址后以原始 info 字节重建种子信封。默认同时监听 TCP 和 uTP，UDP 监听失败时库保留 TCP。私有种子使用库的私有发现规则及首个 Tracker。旧库按需读取原种子，编辑后使用清理过的信封。[候选验收报告](../../reports/rust-v2/28-platform-closeout.md)

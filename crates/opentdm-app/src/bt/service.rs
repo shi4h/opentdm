@@ -36,6 +36,7 @@ impl BtSource {
 
 #[derive(Clone, Debug)]
 pub struct BtPreview {
+    pub trackers_truncated: bool,
     pub info_hash: [u8; 20],
     pub name: String,
     pub files: Vec<BtFile>,
@@ -56,10 +57,20 @@ pub struct BtDeleteReport {
 }
 
 struct Live {
+    generation: i64,
     slot: Option<crate::tasks::scheduling::Slot>,
     torrent: Torrent,
     _peers: tokio::sync::OwnedSemaphorePermit,
     monitor: Option<JoinHandle<()>>,
+}
+
+/// 文件已停写并移出引擎，保留同一代次的最后快照直到事务提交。
+#[derive(Clone, Copy)]
+struct PendingStop {
+    generation: i64,
+    saved: Option<u64>,
+    state: &'static str,
+    error: Option<&'static str>,
 }
 
 struct Inner {
@@ -77,6 +88,7 @@ struct Inner {
     inflight_lists: std::sync::atomic::AtomicUsize,
     list_done: tokio::sync::Notify,
     live: Mutex<HashMap<String, Live>>,
+    pending_stops: Mutex<HashMap<String, PendingStop>>,
     peer_pool: Arc<tokio::sync::Semaphore>,
 }
 
@@ -200,6 +212,7 @@ impl BtService {
             inflight_lists: Default::default(),
             list_done: tokio::sync::Notify::new(),
             live: Mutex::new(HashMap::new()),
+            pending_stops: Mutex::new(HashMap::new()),
             peer_pool: Arc::new(tokio::sync::Semaphore::new(256)),
         }))
     }
@@ -207,6 +220,7 @@ impl BtService {
     /// 返回当前是否存在实时运行中的下载、做种或在途磁力解析，供关闭确认精确判断。
     pub fn has_active_work(&self) -> bool {
         !self.0.live.lock().unwrap().is_empty()
+            || !self.0.pending_stops.lock().unwrap().is_empty()
             || self
                 .0
                 .inflight_lists
@@ -237,6 +251,8 @@ impl BtService {
     }
 
     pub async fn rows(&self) -> Result<Vec<BtSummary>> {
+        // 新增占用操作锁时，预约行还不能作为待删除任务交给前端。
+        let _guard = self.0.operations.lock().await;
         Ok(self.0.meta.bt_list()?.resolve().await?)
     }
 
@@ -305,6 +321,9 @@ impl BtService {
         let listing = self.list(source).await?;
         let (name, files, total) = describe(&listing)?;
         let info_hash = listing.info_hash;
+        let (_, trackers_truncated) =
+            opentdm_engine::bt::trackers::extract_with_limit(&listing.torrent)
+                .ok_or(Error::Source)?;
         // 预览和确认之间节点可能离线。仅在清单通过路径检查后暂存，避免提交时再次发现。
         *self.0.preview.lock().map_err(|_| Error::Engine)? = match source {
             BtSource::Magnet(link) => Some(MagnetPreview {
@@ -314,6 +333,7 @@ impl BtService {
             BtSource::Torrent(_) => None,
         };
         Ok(BtPreview {
+            trackers_truncated,
             info_hash,
             name,
             files,
@@ -409,7 +429,7 @@ impl BtService {
             files,
         };
         let _guard = self.operation().await?;
-        let (acceptance, row) = self.0.meta.bt_register(registration)?.resolve().await?;
+        let (acceptance, mut row) = self.0.meta.bt_reserve(registration)?.resolve().await?;
         if let BtAcceptance::Accepted(_) = acceptance {
             let creating = row.clone();
             let (objects, created) = tokio::task::spawn_blocking(move || {
@@ -419,44 +439,27 @@ impl BtService {
             })
             .await
             .map_err(|_| Error::Directory)?;
-            let bound = if objects.owns_root() {
-                match serde_json::to_string(&objects).map_err(|_| Error::Directory) {
-                    Ok(encoded) => self
-                        .0
-                        .meta
-                        .bt_bind_objects(row.id.clone(), encoded)?
-                        .resolve()
-                        .await
-                        .map_err(Error::from),
-                    Err(error) => Err(error),
+            let bound = self.bind_objects(&row.id, &objects, created.is_ok()).await;
+            if let Err(error) = created.and(bound) {
+                // 预约事务已持久化 removing，入队失败与执行失败都用本次创建证明清理。
+                // 未知提交结果可能已使任务可启动，需等重开数据库核实，不能据此删文件。
+                if matches!(
+                    error,
+                    Error::Metadata(crate::metadata::Error::ResultUnknown)
+                ) {
+                    return Err(error);
                 }
-            } else {
-                Ok(())
-            };
-            let failure = created.err().or_else(|| bound.err());
-            if let Some(error) = failure {
+                let id = row.id.clone();
                 if objects.owns_root() {
-                    let deleting = row.clone();
-                    let cleaned = tokio::task::spawn_blocking(move || {
-                        Manifest::cleanup(&deleting, Some(objects))
-                    })
-                    .await
-                    .map_err(|_| Error::Directory)
-                    .and_then(|res| res);
-                    if cleaned.is_err() {
-                        // 已创建的子对象未能安全清理时保留 removing 责任，由用户重试删除。
-                        let _ = self.0.meta.bt_begin_delete(row.id.clone())?.resolve().await;
-                        return Err(error);
-                    }
+                    tokio::task::spawn_blocking(move || Manifest::cleanup(&row, Some(objects)))
+                        .await
+                        .map_err(|_| Error::Directory)??;
                 }
-                // 未创建目录或已彻底清理时直接撤销登记，不写删除回执，避免污染同一 key 重试。
-                self.0
-                    .meta
-                    .bt_abort_register(row.id.clone())?
-                    .resolve()
-                    .await?;
+                self.0.meta.bt_abort_register(id)?.resolve().await?;
                 return Err(error);
             }
+            row.state = "paused".into();
+            row.error = None;
         }
         // 登记期间可能已产生另一份预览，只释放本次使用的对象，清理失败不改变已接收的结果。
         if let Ok(mut preview) = self.0.preview.lock() {
@@ -464,6 +467,19 @@ impl BtService {
         }
         Ok((acceptance, row))
     }
+    async fn bind_objects(&self, id: &str, objects: &Manifest, complete: bool) -> Result<()> {
+        if !objects.owns_root() {
+            return Err(Error::Directory);
+        }
+        let encoded = serde_json::to_string(objects).map_err(|_| Error::Directory)?;
+        self.0
+            .meta
+            .bt_bind_objects(id.into(), encoded, complete)?
+            .resolve()
+            .await?;
+        Ok(())
+    }
+
     async fn operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.0.operations.lock().await;
         if self.0.stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -518,7 +534,7 @@ impl BtService {
         let row = self.row(id).await?;
         if row.generation != generation
             || !matches!(row.state.as_str(), "paused" | "failed")
-            || keep.len().saturating_add(add.len()) > 128
+            || keep.len().saturating_add(add.len()) > opentdm_engine::bt::trackers::MAX_TRACKERS
         {
             return Err(Error::Metadata(crate::metadata::Error::InvalidState));
         }
@@ -669,23 +685,13 @@ impl BtService {
         Path::new(&row.directory).join(&row.folder_name)
     }
 
-    async fn fail(&self, id: &str, generation: i64, reason: &'static str) -> Result<()> {
-        let _ = self
-            .0
-            .meta
-            .bt_transition(id.to_owned(), generation, "failed", Some(reason.into()))?
-            .resolve()
-            .await?;
-        Ok(())
-    }
-
     /// 开始或继续；重启后会话中没有该种子，按保存的种子字节重新加入并由引擎校验已有数据。
     pub async fn start(&self, id: &str) -> Result<BtRow> {
         let _guard = self.operation().await?;
         let row = self.row(id).await?;
         match row.state.as_str() {
             "paused" | "failed" => {}
-            "downloading" if self.monitored(id) => return Ok(row),
+            "downloading" if self.monitored(id, row.generation) => return Ok(row),
             _ => return Err(Error::Metadata(crate::metadata::Error::InvalidState)),
         }
         let slot = self
@@ -704,7 +710,16 @@ impl BtService {
         let torrent = match self.attach(&running).await {
             Ok(torrent) => torrent,
             Err(error) => {
-                self.fail(id, running.generation, "engine-start").await?;
+                self.detach_and_save(
+                    id,
+                    PendingStop {
+                        generation: running.generation,
+                        state: "failed",
+                        error: Some("engine-start"),
+                        saved: None,
+                    },
+                )
+                .await?;
                 return Err(error);
             }
         };
@@ -712,6 +727,7 @@ impl BtService {
         self.0.live.lock().unwrap().insert(
             id.to_owned(),
             Live {
+                generation: running.generation,
                 torrent,
                 _peers: peers,
                 slot: Some(slot),
@@ -726,13 +742,13 @@ impl BtService {
         self.0.live.lock().unwrap().len()
     }
 
-    fn monitored(&self, id: &str) -> bool {
+    fn monitored(&self, id: &str, generation: i64) -> bool {
         self.0
             .live
             .lock()
             .unwrap()
             .get(id)
-            .is_some_and(|live| live.monitor.is_some())
+            .is_some_and(|live| live.generation == generation && live.monitor.is_some())
     }
 
     /// 按任务代次轮询同一引擎句柄，直到终态落库或暂停操作取消监控。
@@ -749,6 +765,18 @@ impl BtService {
                 let service = BtService(inner);
                 // 与暂停、删除串行采样，避免旧快照覆盖新状态。
                 let _guard = service.0.operations.lock().await;
+                // 已移出会话后不能再采样旧句柄。删除、手动暂停或新代次会接管保存责任。
+                if let Some(pending) = service.pending_stop(&id) {
+                    if pending.generation != generation
+                        || service.commit_stop(&id, pending).await.is_ok()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                if !service.monitored(&id, generation) {
+                    return;
+                }
                 let progress = torrent.progress();
                 if service.persist(&id, generation, &progress).await.is_err() {
                     // 暂时写入失败时保留监控，下轮重新采样并提交。
@@ -776,35 +804,60 @@ impl BtService {
         Ok(())
     }
 
-    /// 先保存本轮可用的分片量，再处理失败或完成，确保终态不会早于进度提交。
+    fn pending_stop(&self, id: &str) -> Option<PendingStop> {
+        self.0.pending_stops.lock().unwrap().get(id).copied()
+    }
+
+    async fn commit_stop(&self, id: &str, snapshot: PendingStop) -> Result<BtRow> {
+        let row = self
+            .0
+            .meta
+            .bt_transition_with_progress(
+                id.into(),
+                snapshot.generation,
+                snapshot.state,
+                snapshot.error.map(String::from),
+                snapshot.saved,
+            )?
+            .resolve()
+            .await?;
+        self.0.pending_stops.lock().unwrap().remove(id);
+        Ok(row)
+    }
+
+    async fn detach_and_save(&self, id: &str, snapshot: PendingStop) -> Result<BtRow> {
+        self.detach(id).await?;
+        self.0
+            .pending_stops
+            .lock()
+            .unwrap()
+            .insert(id.into(), snapshot);
+        self.commit_stop(id, snapshot).await
+    }
+
     async fn persist(
         &self,
         id: &str,
         generation: i64,
         progress: &opentdm_engine::bt::Progress,
     ) -> Result<()> {
-        self.save_progress(id, generation, progress.saved).await?;
-        // 引擎失败时即使没有新统计，也需要释放会话并记录失败。
-        if progress.state == State::Failed {
-            self.detach(id).await?;
-            return self.fail(id, generation, "engine-failed").await;
+        let failed = progress.state == State::Failed;
+        if !failed && !progress.finished {
+            return self.save_progress(id, generation, progress.saved).await;
         }
-        // 下载未结束时由监控继续轮询，不改变任务状态。
-        if !progress.finished {
-            return Ok(());
-        }
-        let row = self.row(id).await?;
-        if !row.seed {
-            self.detach(id).await?;
-        }
-        // 仅在会话按做种设置处理完毕后提交完成状态。
-        self.0
-            .meta
-            .bt_transition(id.to_owned(), generation, "completed", None)?
-            .resolve()
-            .await?;
-        if let Some(live) = self.0.live.lock().unwrap().get_mut(id) {
-            live.slot = None;
+        let snapshot = PendingStop {
+            generation,
+            saved: progress.saved,
+            state: if failed { "failed" } else { "completed" },
+            error: failed.then_some("engine-failed"),
+        };
+        if failed || !self.row(id).await?.seed {
+            self.detach_and_save(id, snapshot).await?;
+        } else {
+            self.commit_stop(id, snapshot).await?;
+            if let Some(live) = self.0.live.lock().unwrap().get_mut(id) {
+                live.slot = None;
+            }
         }
         Ok(())
     }
@@ -841,9 +894,15 @@ impl BtService {
     }
     /// 持有操作锁时暂停指定任务，返回落库后的任务行；保存退出也复用此流程。
     async fn pause_locked(&self, id: &str) -> Result<BtRow> {
+        if let Some(snapshot) = self.pending_stop(id) {
+            return self.commit_stop(id, snapshot).await;
+        }
         let row = self.row(id).await?;
         self.cancel_monitor(id);
-        // 只复制句柄，避免等待引擎暂停时占用会话表的锁。
+        if row.state != "downloading" {
+            self.detach(id).await?;
+            return Ok(row);
+        }
         let torrent = self
             .0
             .live
@@ -851,49 +910,27 @@ impl BtService {
             .unwrap()
             .get(id)
             .map(|l| l.torrent.clone());
+        let mut snapshot = PendingStop {
+            generation: row.generation,
+            saved: None,
+            state: "paused",
+            error: None,
+        };
         if let Some(t) = torrent {
-            // 引擎已出错时不能再调用 pause（librqbit 会报错），直接移出会话并落库失败态，避免阻塞暂停或退出。
-            let mut failed = t.progress().state == State::Failed;
-            if !failed && self.client().await?.pause(&t).await.is_err() {
-                if t.progress().state == State::Failed {
-                    failed = true;
-                } else {
-                    return Err(Error::Engine);
-                }
+            if t.progress().state != State::Failed
+                && self.client().await?.pause(&t).await.is_err()
+                && t.progress().state != State::Failed
+            {
+                return Err(Error::Engine);
             }
-            if failed {
-                self.detach(id).await?;
-                if row.state == "downloading" {
-                    return Ok(self
-                        .0
-                        .meta
-                        .bt_transition(
-                            id.into(),
-                            row.generation,
-                            "failed",
-                            Some("engine-failed".into()),
-                        )?
-                        .resolve()
-                        .await?);
-                }
-                return Ok(row);
+            let progress = t.progress();
+            if progress.state == State::Failed {
+                snapshot.state = "failed";
+                snapshot.error = Some("engine-failed");
             }
-            // 暂停回执可能早于校验结束，先读取已确认分片数，再移出会话并完成磁盘同步后落库。
-            let saved = t.progress().saved;
-            self.detach(id).await?;
-            if row.state == "downloading" {
-                self.save_progress(id, row.generation, saved).await?;
-            }
+            snapshot.saved = progress.saved;
         }
-        if row.state == "downloading" {
-            return Ok(self
-                .0
-                .meta
-                .bt_transition(id.into(), row.generation, "paused", None)?
-                .resolve()
-                .await?);
-        }
-        Ok(row)
+        self.detach_and_save(id, snapshot).await
     }
     pub async fn pause(&self, id: &str) -> Result<BtRow> {
         let _guard = self.operation().await?;
@@ -922,7 +959,8 @@ impl BtService {
         let _guard = self.0.operations.lock().await;
         let mut ids: std::collections::BTreeSet<_> =
             self.0.live.lock().unwrap().keys().cloned().collect();
-        for row in self.rows().await? {
+        ids.extend(self.0.pending_stops.lock().unwrap().keys().cloned());
+        for row in self.0.meta.bt_list()?.resolve().await? {
             if row.state == "downloading" {
                 ids.insert(row.id);
             }
@@ -944,6 +982,7 @@ impl BtService {
                 self.0.live.lock().unwrap().insert(
                     id.into(),
                     Live {
+                        generation: row.generation,
                         torrent: t,
                         _peers: peers,
                         slot: None,
@@ -961,6 +1000,7 @@ impl BtService {
     pub async fn delete(&self, id: &str) -> Result<BtDeleteReport> {
         let _guard = self.operation().await?;
         let generation = self.0.meta.bt_begin_delete(id.into())?.resolve().await?;
+        self.0.pending_stops.lock().unwrap().remove(id);
         self.cancel_monitor(id);
         self.detach(id).await?;
         let row = self.row(id).await?;

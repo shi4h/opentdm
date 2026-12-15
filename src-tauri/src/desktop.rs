@@ -313,7 +313,12 @@ async fn save_and_close(app: AppHandle, owner: isize) {
         });
         let bt_rows = state.bt.rows().await.ok();
         let bt_live = state.bt.has_active_work();
-        let playing = state.playback.lock().await.is_some();
+        let playing = state
+            .playback
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.session.active());
         let should_confirm = needs_close_confirmation(CloseActivity {
             tasks: tasks.as_ref().map(|s| s.tasks.as_slice()),
             inflight,

@@ -291,6 +291,7 @@ export function installAddForm({
 
     const summary = summarizePreviewSelection(btPreviewData, btSelectedFiles);
     setText(element('bt-preview-name'), btPreviewData.name);
+    setProperty(element('bt-tracker-limit'), 'hidden', !btPreviewData.trackersTruncated);
     const hashEl = element('bt-preview-hash');
     setText(hashEl, `InfoHash: ${btPreviewData.infoHash.slice(0, 16)}…`);
     setProperty(hashEl, 'title', btPreviewData.infoHash);
