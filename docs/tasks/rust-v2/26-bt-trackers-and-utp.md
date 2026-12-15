@@ -1,6 +1,6 @@
 # V2-26 BT Tracker 管理与默认 uTP
 
-状态为已实现，Linux 短测及窗口检查通过。前置为 V2-22。对应 R13、R23，补充 A17、A27。[Tracker 与 uTP 方案](../../design/multi-protocol-closeout.md)
+状态为已完成（Windows x64 与 Linux x86_64 双平台通过 `9877c40`）。前置为 V2-22。对应 R13、R23，补充 A17、A27。[Tracker 与 uTP 方案](../../design/multi-protocol-closeout.md)
 
 接入任务级 Tracker 列表、增删、保存与恢复，补齐桌面命令、主窗口权限、前端契约和脱敏显示。对 `.torrent` 与磁力分别验证生效列表。生产监听使用 TCP 和 uTP，核对 DHT 默认设置及私有种子行为。实施时将实际交付行为同步进 R23 与验收映射。
 

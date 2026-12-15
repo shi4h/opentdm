@@ -230,7 +230,26 @@ impl MetadataClient {
         bad(input.magnet.is_none() && input.torrent.is_none())?;
         bad(input.folder_name.is_empty() || input.folder_name.contains(['/', '\\']))?;
         bad(input.target_key.len() != 64 || input.files.is_empty() || input.files.len() > 100_000)?;
+        bad(input.total > MAX_INTEGER as u64
+            || input.files.iter().any(|file| file.size > MAX_INTEGER as u64))?;
         self.enqueue(move |connection, _| register(connection, input))
+    }
+
+    /// 撤销尚未启动且未保留磁盘对象的新增登记，不写入删除回执，避免污染同一提交键的后续确认。
+    pub(crate) fn bt_abort_register(&self, id: String) -> Result<Pending<()>> {
+        bad(!super::types::valid_id(&id))?;
+        self.enqueue(move |db, _| {
+            let tx = db.transaction()?;
+            let changed = tx.execute(
+                "DELETE FROM bt_tasks WHERE id=?1 AND generation=0 AND state='paused'",
+                [&id],
+            )?;
+            if changed != 1 {
+                return Err(Error::InvalidState);
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub(crate) fn bt_tracker_urls(&self, id: String) -> Result<Pending<Option<Vec<String>>>> {
@@ -260,7 +279,8 @@ impl MetadataClient {
     ) -> Result<Pending<()>> {
         self.enqueue(move |db, _| {
             let tx = db.transaction()?;
-            if tx.execute("UPDATE bt_tasks SET generation=generation+1,torrent=?3,magnet=NULL WHERE id=?1 AND state='paused' AND generation=?2", params![id,generation,stripped])? != 1 { return Err(Error::StaleGeneration); }
+            // 暂停与失败状态均允许修正 Tracker，避免因失效 Tracker 报错后陷入无法编辑的僵局。
+            if tx.execute("UPDATE bt_tasks SET generation=generation+1,torrent=?3,magnet=NULL WHERE id=?1 AND state IN ('paused','failed') AND generation=?2 AND generation<9007199254740991", params![id,generation,stripped])? != 1 { return Err(Error::StaleGeneration); }
             if urls.is_empty() { tx.execute("DELETE FROM bt_trackers WHERE task_id=?1", [&id])?; }
             else { write_trackers(&tx, &id, &urls)?; }
             tx.commit()?;
@@ -336,10 +356,11 @@ impl MetadataClient {
     }
 
     pub fn bt_save_progress(&self, id: String, generation: i64, saved: u64) -> Result<Pending<()>> {
+        let clamped = saved.min(MAX_INTEGER as u64) as i64;
         self.enqueue(move |connection, _| {
             let changed = connection.execute(
                 "UPDATE bt_tasks SET saved_bytes=min(?3,coalesce(total_bytes,?3)) WHERE id=?1 AND generation=?2 AND state!='removing'",
-                params![id, generation, saved as i64],
+                params![id, generation, clamped],
             )?;
             if changed == 1 {
                 Ok(())
@@ -757,6 +778,22 @@ mod tests {
                 .blocking_wait()
                 .err(),
             Some(Error::InvalidState)
+        );
+    }
+
+    #[test]
+    fn register_rejects_sizes_beyond_js_safe_integer_range() {
+        let (_temp, store) = open();
+        let client = store.client();
+        let mut oversized = registration("big", "big", 9, 'd');
+        oversized.total = (MAX_INTEGER as u64) + 1;
+        assert_eq!(client.bt_register(oversized).err(), Some(Error::InvalidInput));
+
+        let mut oversized_file = registration("big2", "big2", 10, 'e');
+        oversized_file.files[0].size = (MAX_INTEGER as u64) + 1;
+        assert_eq!(
+            client.bt_register(oversized_file).err(),
+            Some(Error::InvalidInput)
         );
     }
 }

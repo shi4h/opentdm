@@ -173,19 +173,22 @@ pub async fn bt_add(
         .await;
     let result = match added {
         Ok((acceptance, row)) => {
-            let (id, started) = match acceptance {
-                opentdm_app::metadata::BtAcceptance::Accepted(id) => {
-                    let started = state.bt.start(&id).await.is_ok();
-                    (id, started)
-                }
+            let (id, started, notice) = match acceptance {
+                opentdm_app::metadata::BtAcceptance::Accepted(id) => match state.bt.start(&id).await
+                {
+                    Ok(_) => (id, true, ""),
+                    // 保留 peer 额度或任务上限等具体原因，便于用户释放名额后继续启动。
+                    Err(error) => (id, false, message(&error)),
+                },
                 opentdm_app::metadata::BtAcceptance::Existing(id) => (
                     id,
                     matches!(row.state.as_str(), "downloading" | "completed"),
+                    "",
                 ),
             };
-            json!({"id":id,"error":"","started":started})
+            json!({"id":id,"error":"","started":started,"notice":notice})
         }
-        Err(error) => json!({"id":"","error":message(&error)}),
+        Err(error) => json!({"id":"","error":message(&error),"notice":""}),
     };
     let _ = app.emit_to("main", "bt:changed", ());
     Ok(result)

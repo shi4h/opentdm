@@ -22,8 +22,14 @@ export function installBtController({
   const pendingControls = new Set();
   let deleteTarget = null;
   let deleteBusy = false;
+  let trackerTarget = null;
 
   const element = id => document.getElementById(id);
+  const trackerDialog = element('bt-trackers');
+  const trackerInput = element('bt-trackers-add');
+  const trackerSave = element('bt-trackers-save');
+  const trackerList = element('bt-trackers-list');
+  const trackerStatus = element('bt-trackers-status');
 
   function notify(message, error = false) {
     feedback?.(message, error);
@@ -36,6 +42,9 @@ export function installBtController({
       const modal = element('bt-receipt');
       if (receiptRow && modal?.open && !rows.some(row => row.id === receiptRow.id && row.generation === receiptRow.generation && row.state === 'completed')) {
         modal.close();
+      }
+      if (trackerTarget && trackerDialog?.open && !rows.some(row => row.id === trackerTarget.id && row.generation === trackerTarget.generation && (row.state === 'paused' || row.state === 'failed'))) {
+        trackerDialog.close();
       }
       onChange?.(rows);
     },
@@ -83,13 +92,6 @@ export function installBtController({
   element('bt-receipt-prev')?.addEventListener('click', () => { if (receiptRow) showReceipt(receiptRow, Math.max(0, receiptStart - 100)); });
   element('bt-receipt-next')?.addEventListener('click', () => { if (receiptRow) showReceipt(receiptRow, receiptStart + 100); });
 
-  const trackerDialog = element('bt-trackers');
-  const trackerInput = element('bt-trackers-add');
-  const trackerSave = element('bt-trackers-save');
-  const trackerList = element('bt-trackers-list');
-  const trackerStatus = element('bt-trackers-status');
-  let trackerTarget = null;
-
   async function openTrackers(row) {
     if (!trackerDialog || disposed || isClosing()) return;
     trackerTarget = row;
@@ -124,16 +126,20 @@ export function installBtController({
     const keep = [...trackerList.querySelectorAll('input:checked')].map(box => Number(box.value));
     const add = trackerInput.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
     trackerSave.disabled = true;
-    trackerInput.value = '';
     try {
       const { error } = await btTrackers({ id: row.id, generation: row.generation, edit: { keep, add } });
       if (disposed || !trackerDialog.open || trackerTarget !== row) return;
       if (error) { setText(trackerStatus, error); trackerSave.disabled = false; return; }
+      // 仅在保存确认成功后清空输入框，校验失败时保留用户输入以便修改重提。
+      trackerInput.value = '';
       trackerDialog.close();
       notify('Tracker 已保存，下次启动任务时生效。', false);
       poller.refresh();
     } catch {
-      if (trackerTarget === row) setText(trackerStatus, '保存结果未确认，请关闭后重新查看。');
+      if (trackerTarget === row) {
+        setText(trackerStatus, '保存结果未确认，请关闭后重新查看。');
+        trackerSave.disabled = false;
+      }
     }
   });
   trackerDialog?.addEventListener('close', () => {

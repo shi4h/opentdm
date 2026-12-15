@@ -93,6 +93,14 @@ test('BT 契约拒绝未知状态、重复 ID、缺预览和越界整数', () =>
   assert.throws(() => contracts.btChooseTorrentResult({ cancelled: false, error: '' }), contracts.BridgeError);
   assert.throws(() => contracts.btAddResult({ id: 'bt-1', error: '失败' }), contracts.BridgeError);
   assert.throws(() => contracts.btAddResult({ id: '', error: '' }), contracts.BridgeError);
+  assert.throws(() => contracts.btAddResult({ id: 'bt-1', error: '', started: false, notice: 123 }), contracts.BridgeError);
+  assert.deepEqual(contracts.btAddResult({ id: 'bt-1', error: '', started: false, notice: 'BT 连接名额已满。' }), {
+    id: 'bt-1',
+    error: '',
+    started: false,
+    notice: 'BT 连接名额已满。',
+  });
+  assert.equal(contracts.btAddResult({ id: 'bt-1', error: '', started: true }).notice, '');
   assert.throws(() => contracts.btListResult({ rows: [sampleRow({ total: '9007199254740992' })] }), contracts.BridgeError);
 
   assert.equal(contracts.btChooseTorrentResult({ cancelled: true, error: '' }).preview, null);

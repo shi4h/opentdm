@@ -32,9 +32,10 @@ pub fn extract(torrent: &[u8]) -> Option<Vec<String>> {
         let url = url.to_string();
         if !urls.contains(&url) {
             urls.push(url);
-        }
-        if urls.len() > 128 {
-            return None;
+            // 公共种子可能附带数百条 Tracker，保留去重后的前 128 条而不是整份拒绝。
+            if urls.len() == 128 {
+                break;
+            }
         }
     }
     Some(urls)

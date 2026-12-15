@@ -260,13 +260,14 @@ export function btPreviewResult(value) {
   return { error: '', preview: btPreview(result.preview) };
 }
 
-/** BT 登记回执要求成功必有任务 ID、失败必无任务 ID；started 缺省视为未启动。 */
+/** BT 登记回执要求成功必有任务 ID、失败必无任务 ID；started 缺省视为未启动，notice 说明未自动启动原因。 */
 export function btAddResult(value) {
   const result = { ...record(value) };
   text(result.id); text(result.error);
   if ((!result.error && !result.id) || (result.error && result.id)) throw new BridgeError();
   const started = result.started === undefined ? false : boolean(result.started);
-  return { id: result.id, error: result.error, started };
+  const notice = result.notice === undefined ? '' : text(result.notice);
+  return { id: result.id, error: result.error, started, notice };
 }
 
 /** BT 任务行与常规 HTTP 任务独立校验，不污染 taskView 既有状态枚举。 */

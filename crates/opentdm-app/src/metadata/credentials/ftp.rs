@@ -136,8 +136,11 @@ impl MetadataClient {
             return Err(Error::InvalidInput);
         }
         self.enqueue(move |conn, root| {
-            // 先登记清理责任。若随后进程退出，仍可依 task_id 找回独立凭据。
-            conn.execute("INSERT INTO ftp_logins(task_id) VALUES(?1)", [&task_id])?;
+            // 先登记清理责任；替换同任务账号时保持幂等，不触发主键冲突。
+            conn.execute(
+                "INSERT INTO ftp_logins(task_id) VALUES(?1) ON CONFLICT(task_id) DO NOTHING",
+                [&task_id],
+            )?;
             store(conn, root, &task_id, &encode(&user, &secret))
         })
     }

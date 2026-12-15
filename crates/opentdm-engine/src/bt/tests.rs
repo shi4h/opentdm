@@ -275,3 +275,52 @@ async fn session_upload_budget_allows_initial_burst_and_then_paces_bytes() {
     session.ratelimits.prepare_for_upload(half).await.unwrap();
     assert!(start.elapsed() >= Duration::from_millis(450));
 }
+
+/// 私有种子经 Tracker 替换重建信封后，info_hash 与 private=1 标记必须原样保留。
+#[test]
+fn private_torrent_envelope_preserves_info_hash_and_private_flag() {
+    let info = b"d6:lengthi16384e4:name8:priv.bin12:piece lengthi16384e6:pieces20:012345678901234567897:privatei1ee";
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"d8:announce31:http://old.example/announce/key4:info");
+    raw.extend_from_slice(info);
+    raw.push(b'e');
+
+    let original = librqbit::torrent_from_bytes(&raw).unwrap();
+    assert_eq!(original.info.raw_bytes.as_ref(), info.as_slice());
+
+    let updated = trackers::replace(
+        &raw,
+        &["https://new.example:8443/announce/secret".to_owned()],
+    )
+    .unwrap();
+    assert!(!updated.windows(11).any(|w| w == b"old.example"));
+    let parsed = librqbit::torrent_from_bytes(&updated).unwrap();
+    assert_eq!(parsed.info_hash, original.info_hash);
+    assert_eq!(parsed.info.raw_bytes.as_ref(), info.as_slice());
+    assert_eq!(
+        trackers::extract(&updated).unwrap(),
+        vec!["https://new.example:8443/announce/secret".to_owned()]
+    );
+}
+
+/// 公共种子附带超过 128 个 Tracker 时截断保留前 128 个有效地址，不整份拒绝。
+#[test]
+fn extract_caps_large_tracker_list_at_128_without_rejecting() {
+    let info = b"d6:lengthi16384e4:name5:a.bin12:piece lengthi16384e6:pieces20:01234567890123456789e";
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"d13:announce-listll");
+    for i in 0..150 {
+        let url = format!("http://tracker-{i}.example:8080/announce");
+        raw.extend(url.len().to_string().bytes());
+        raw.push(b':');
+        raw.extend(url.bytes());
+    }
+    raw.extend_from_slice(b"ee4:info");
+    raw.extend_from_slice(info);
+    raw.push(b'e');
+
+    let urls = trackers::extract(&raw).unwrap();
+    assert_eq!(urls.len(), 128);
+    assert_eq!(urls[0], "http://tracker-0.example:8080/announce");
+    assert_eq!(urls[127], "http://tracker-127.example:8080/announce");
+}

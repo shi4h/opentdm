@@ -158,6 +158,7 @@ pub struct TaskDetails {
 pub struct ResourceSnapshot {
     pub active: usize,
     pub preparing: usize,
+    pub submitting: usize,
     pub queued: usize,
     pub pending_save: usize,
     pub http: QuotaSnapshot,

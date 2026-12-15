@@ -1221,3 +1221,63 @@ async fn media_schema_eight_upgrades_with_player_and_empty_history() {
     assert_eq!(db.external_player(None).await.unwrap(), Some(player));
     assert!(db.playback_history().await.unwrap().is_empty());
 }
+
+/// LF 与 CRLF 行尾建成的 V2 数据库都应通过结构校验并正常升级，不因平台检出换行差异误判损坏。
+#[test]
+fn schema_validation_accepts_both_lf_and_crlf_line_endings() {
+    for crlf in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data-v2");
+        fs::create_dir(&root).unwrap();
+        let old = Connection::open(root.join("metadata.sqlite3")).unwrap();
+        for raw in [
+            database::SCHEMA,
+            database::UPGRADE_V2,
+            database::UPGRADE_V3,
+            include_str!("schema-v4.sql"),
+            include_str!("schema-v5.sql"),
+        ] {
+            let normalized = raw.replace("\r\n", "\n");
+            let sql = if crlf {
+                normalized.replace('\n', "\r\n")
+            } else {
+                normalized
+            };
+            old.execute_batch(&sql).unwrap();
+        }
+        drop(old);
+        let store = MetadataStore::open(root).unwrap();
+        assert_eq!(store.info().schema_version, database::SCHEMA_VERSION);
+        store.close().unwrap();
+    }
+}
+
+/// 同一任务 ID 重复保存 FTP 凭据应保持幂等，不触发 ftp_logins 主键冲突。
+#[test]
+fn save_ftp_login_is_idempotent_on_same_task_id() {
+    let (_temp, store) = store();
+    let client = store.client();
+    client
+        .save_ftp_login("t1".into(), "alice".into(), "first".into())
+        .unwrap()
+        .blocking_wait()
+        .unwrap();
+    client
+        .save_ftp_login("t1".into(), "alice".into(), "second".into())
+        .unwrap()
+        .blocking_wait()
+        .unwrap();
+    assert_eq!(
+        client.ftp_login("t1".into()).unwrap().blocking_wait().unwrap(),
+        Some(("alice".into(), "second".into()))
+    );
+    client
+        .reap_unused_ftp_logins()
+        .unwrap()
+        .blocking_wait()
+        .unwrap();
+    assert_eq!(
+        client.ftp_login("t1".into()).unwrap().blocking_wait().unwrap(),
+        None
+    );
+}

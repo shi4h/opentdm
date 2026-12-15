@@ -691,7 +691,7 @@ function updateBtCard(card, row) {
       }));
     }
 
-    if (row.state === 'paused') {
+    if (row.state === 'paused' || row.state === 'failed') {
       actions.append(makeActionButton({
         icon: 'tracker',
         title: 'Tracker 管理',

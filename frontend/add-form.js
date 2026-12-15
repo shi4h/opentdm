@@ -605,8 +605,12 @@ export function installAddForm({
       fields.source.value = '';
       if (dialog.open) dialog.close();
       feedback(
-        result.started ? 'BT 任务已创建并开始下载。' : 'BT 任务已创建，可在列表中继续启动。',
-        false,
+        result.started
+          ? 'BT 任务已创建并开始下载。'
+          : result.notice
+            ? `BT 任务已创建但暂未开始：${result.notice}`
+            : 'BT 任务已创建，可在列表中继续启动。',
+        Boolean(!result.started && result.notice),
       );
       btAccepted?.(result.id);
     } catch (error) {

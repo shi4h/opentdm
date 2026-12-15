@@ -173,9 +173,9 @@ CLI、跨平台、安装器、自动更新、媒体解析、整仓库下载、�
 | A22 | Linux Secret Service 凭据、XDG／便携目录与 `tar.gz` 打包及隔离启动通过 | R18 | [V2-15](../tasks/rust-v2/15-linux-credentials-and-package.md) |
 | A23 | HTTP 迁入 `RangedPlan`／`RangeStream` 后既有测试全绿无回归 | R19 | [V2-16](../tasks/rust-v2/16-source-and-transfer-abstraction.md) |
 | A24 | 拆分写入单测、端到端账本一致性、新预算重领测试通过，并产出回环吞吐基准报告 | R20 | [V2-17](../tasks/rust-v2/17-work-stealing-and-benchmark.md) |
-| A25 | 本机 FTP 服务端覆盖并行重组、续传、同主机 FTP 会话上限及与 HTTP 池的双向隔离、口令脱敏与删除清凭据（FTPS 握手等限制如实记录） | R21 | [V2-18](../tasks/rust-v2/18-ftp-protocol.md) |
+| A25 | 本机 FTP 服务端覆盖并行重组、续传、同主机 FTP 会话上限及与 HTTP 池的双向隔离、口令脱敏与删除清凭据（FTPS 握手等限制如实记录） | R21 | [V2-18](../tasks/rust-v2/18-ftp-protocol.md)、[V2-24](../tasks/rust-v2/24-ftp-quota-isolation.md) |
 | A26 | 本机 HLS 服务端覆盖重定向、AES-128 重试、多密钥轮换、fMP4、TS 转封装成功与失败保留原文件 | R22 | [V2-19](../tasks/rust-v2/19-hls-vod-and-transmux.md) |
-| A27 | BT 预览、选文件、幂等、暂停／继续、重启续传、删除保留未知文件、peer 额度及上传限速、Tracker 编辑与恢复、uTP 回环、分页文件回执、前端契约与实机界面通过（公网／DHT 未测如实记录） | R23 | [V2-20](../tasks/rust-v2/20-bt-protocol.md) |
+| A27 | BT 预览、选文件、幂等、暂停／继续、重启续传、删除保留未知文件、peer 额度及上传限速、Tracker 编辑与恢复、uTP 回环、分页文件回执、前端契约与实机界面通过（公网／DHT 未测如实记录） | R23 | [V2-20](../tasks/rust-v2/20-bt-protocol.md)、[V2-25](../tasks/rust-v2/25-bt-peer-upload-limits.md)、[V2-26](../tasks/rust-v2/26-bt-trackers-and-utp.md)、[V2-27](../tasks/rust-v2/27-bt-file-receipt.md) |
 | A28 | 完成 ed2k 生态与成本核实并落档决策，不遗留误导性占位代码 | R24 | [V2-21](../tasks/rust-v2/21-ed2k-feasibility.md) |
 
 ## 3.2 网盘下载与边下边播（ADR 0011）

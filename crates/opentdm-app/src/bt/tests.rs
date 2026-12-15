@@ -690,3 +690,100 @@ async fn media_history_tracks_each_selected_torrent_file() {
     assert!(first.save(3000).await.is_err());
     assert!(db.playback_history().await.unwrap().is_empty());
 }
+
+/// 失败状态的 BT 任务仍允许编辑 Tracker，避免因失效地址报错后无法修复。
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_task_allows_editing_trackers() {
+    let f = fixture().await;
+    let (_, row) = f
+        .service
+        .add(request(&f, "failed-tracker", None))
+        .await
+        .unwrap();
+    let failed = f
+        ._store
+        .client()
+        .bt_transition(row.id.clone(), row.generation, "failed", Some("engine-start".into()))
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap();
+    assert_eq!(failed.state, "failed");
+    assert!(f
+        .service
+        .tracker_labels(&failed.id, failed.generation)
+        .await
+        .unwrap()
+        .is_empty());
+    f.service
+        .edit_trackers(
+            &failed.id,
+            failed.generation,
+            vec![],
+            vec!["https://tracker.example:8443/announce/token".into()],
+        )
+        .await
+        .unwrap();
+    let updated = f.service.row(&failed.id).await.unwrap();
+    assert_eq!(updated.generation, failed.generation + 1);
+    assert_eq!(
+        f.service
+            .tracker_labels(&updated.id, updated.generation)
+            .await
+            .unwrap(),
+        vec!["https://tracker.example:8443".to_owned()]
+    );
+}
+
+/// 同名目录冲突导致创建失败时直接撤销登记且不写删除回执，清理冲突后可复用同一提交键重试。
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_conflict_abort_does_not_write_deletion_receipt() {
+    let f = fixture().await;
+    let occupied = f.downloads.join("album");
+    std::fs::create_dir(&occupied).unwrap();
+    assert_eq!(
+        f.service
+            .add(request(&f, "same-key-after-conflict", None))
+            .await
+            .err(),
+        Some(Error::Directory)
+    );
+    std::fs::remove_dir(&occupied).unwrap();
+    let (acceptance, row) = f
+        .service
+        .add(request(&f, "same-key-after-conflict", None))
+        .await
+        .unwrap();
+    assert_eq!(acceptance, BtAcceptance::Accepted(row.id));
+}
+
+/// 保存退出时应立即取消正在等待对端的磁力元数据解析，不拖延退出。
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_cancels_inflight_magnet_preview_immediately() {
+    let f = fixture().await;
+    // 用本机接受连接但不回包的监听端口模拟慢 Tracker，确保解析停在联网等待态。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _hold = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            sockets.push(socket);
+        }
+    });
+    let service = f.service.clone();
+    let missing = BtSource::Magnet(format!(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=http://{addr}/announce"
+    ));
+    let task = tokio::spawn(async move { service.preview(&missing).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !f.service.has_active_work() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("preview did not become active");
+    let started = std::time::Instant::now();
+    f.service.stop().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(task.await.unwrap().err(), Some(Error::Engine));
+}

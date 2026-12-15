@@ -227,7 +227,11 @@ pub(super) fn validate(connection: &Connection) -> Result<()> {
 /// schema 对象数量固定且很小，超出上界直接拒绝，不接受恶意无限结构枚举。
 fn schema_rows(connection: &Connection) -> Result<Vec<(String, String, String)>> {
     let mut statement = connection.prepare("SELECT type,name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name LIMIT 64")?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let rows = statement.query_map([], |row| {
+        let sql: String = row.get(2)?;
+        // 归一化行尾，避免 Windows CRLF 与 Linux LF 构建产物互相误判为损坏库。
+        Ok((row.get(0)?, row.get(1)?, sql.replace("\r\n", "\n")))
+    })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

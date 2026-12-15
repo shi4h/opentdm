@@ -16,6 +16,8 @@ use tokio::{sync::OnceCell, task::JoinHandle};
 
 const METADATA_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(1);
+/// 与桌面桥接和 SQLite 共享的安全整数上限，防止超出 JS 精度或 i64 范围。
+const MAX_SAFE_BYTES: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone)]
 pub enum BtSource {
@@ -71,8 +73,26 @@ struct Inner {
     poll: Duration,
     operations: tokio::sync::Mutex<()>,
     stopping: std::sync::atomic::AtomicBool,
+    cancel: opentdm_engine::http::CancellationToken,
+    inflight_lists: std::sync::atomic::AtomicUsize,
+    list_done: tokio::sync::Notify,
     live: Mutex<HashMap<String, Live>>,
     peer_pool: Arc<tokio::sync::Semaphore>,
+}
+
+/// 跟踪正在进行的元数据解析数量，便于保存退出时取消并等待联网请求收尾。
+struct ListGuard(Arc<Inner>);
+impl Drop for ListGuard {
+    fn drop(&mut self) {
+        if self
+            .0
+            .inflight_lists
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.list_done.notify_waiters();
+        }
+    }
 }
 
 struct MagnetPreview {
@@ -110,7 +130,13 @@ fn describe(listing: &Listing) -> Result<(String, Vec<BtFile>, u64)> {
         if !seen.insert(path.to_lowercase()) {
             return Err(Error::UnsafeName);
         }
-        total = total.checked_add(file.size).ok_or(Error::UnsafeName)?;
+        if file.size > MAX_SAFE_BYTES {
+            return Err(Error::Source);
+        }
+        total = total
+            .checked_add(file.size)
+            .filter(|sum| *sum <= MAX_SAFE_BYTES)
+            .ok_or(Error::Source)?;
         files.push(BtFile {
             path,
             size: file.size,
@@ -170,9 +196,22 @@ impl BtService {
             poll,
             operations: Default::default(),
             stopping: Default::default(),
+            cancel: opentdm_engine::http::CancellationToken::new(),
+            inflight_lists: Default::default(),
+            list_done: tokio::sync::Notify::new(),
             live: Mutex::new(HashMap::new()),
             peer_pool: Arc::new(tokio::sync::Semaphore::new(256)),
         }))
+    }
+
+    /// 返回当前是否存在实时运行中的下载、做种或在途磁力解析，供关闭确认精确判断。
+    pub fn has_active_work(&self) -> bool {
+        !self.0.live.lock().unwrap().is_empty()
+            || self
+                .0
+                .inflight_lists
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
     }
 
     pub fn refresh_rates(&self) {
@@ -227,21 +266,38 @@ impl BtService {
             .map_err(|_| Error::PeerCapacity)
     }
 
-    /// 只为实际联网的磁力预留连接。超时可重试，必须与格式错误分开反馈。
+    /// 只为实际联网的磁力预留连接。超时可重试，必须与格式错误分开反馈，并响应应用退出取消。
     async fn list(&self, source: &BtSource) -> Result<Listing> {
+        if self.0.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Engine);
+        }
+        self.0
+            .inflight_lists
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _inflight = ListGuard(self.0.clone());
+        if self.0.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Engine);
+        }
         let _peers = match source {
             BtSource::Magnet(_) => Some(self.reserve_peers(opentdm_engine::bt::MAGNET_PEERS)?),
             BtSource::Torrent(_) => None,
         };
-        self.client()
-            .await?
-            .list(source.engine(), self.0.metadata_wait)
-            .await
-            .map_err(|error| match error {
-                ListError::MetadataTimeout => Error::MetadataTimeout,
-                ListError::InvalidMagnet => Error::InvalidMagnet,
-                ListError::Source => Error::Source,
-            })
+        let work = async {
+            self.client()
+                .await?
+                .list(source.engine(), self.0.metadata_wait)
+                .await
+                .map_err(|error| match error {
+                    ListError::MetadataTimeout => Error::MetadataTimeout,
+                    ListError::InvalidMagnet => Error::InvalidMagnet,
+                    ListError::Source => Error::Source,
+                })
+        };
+        tokio::select! {
+            biased;
+            _ = self.0.cancel.cancelled() => Err(Error::Engine),
+            result = work => result,
+        }
     }
 
     /// 只解析元数据，供选择文件；不创建目录也不登记。
@@ -363,32 +419,40 @@ impl BtService {
             })
             .await
             .map_err(|_| Error::Directory)?;
-            if objects.owns_root() {
-                let encoded = serde_json::to_string(&objects).map_err(|_| Error::Directory)?;
-                self.0
-                    .meta
-                    .bt_bind_objects(row.id.clone(), encoded)?
-                    .resolve()
-                    .await?;
-            }
-            if let Err(error) = created {
-                let generation = self
-                    .0
-                    .meta
-                    .bt_begin_delete(row.id.clone())?
-                    .resolve()
-                    .await?;
+            let bound = if objects.owns_root() {
+                match serde_json::to_string(&objects).map_err(|_| Error::Directory) {
+                    Ok(encoded) => self
+                        .0
+                        .meta
+                        .bt_bind_objects(row.id.clone(), encoded)?
+                        .resolve()
+                        .await
+                        .map_err(Error::from),
+                    Err(error) => Err(error),
+                }
+            } else {
+                Ok(())
+            };
+            let failure = created.err().or_else(|| bound.err());
+            if let Some(error) = failure {
                 if objects.owns_root() {
                     let deleting = row.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let cleaned = tokio::task::spawn_blocking(move || {
                         Manifest::cleanup(&deleting, Some(objects))
                     })
                     .await
-                    .map_err(|_| Error::Directory)??;
+                    .map_err(|_| Error::Directory)
+                    .and_then(|res| res);
+                    if cleaned.is_err() {
+                        // 已创建的子对象未能安全清理时保留 removing 责任，由用户重试删除。
+                        let _ = self.0.meta.bt_begin_delete(row.id.clone())?.resolve().await;
+                        return Err(error);
+                    }
                 }
+                // 未创建目录或已彻底清理时直接撤销登记，不写删除回执，避免污染同一 key 重试。
                 self.0
                     .meta
-                    .bt_finish_delete(row.id.clone(), generation)?
+                    .bt_abort_register(row.id.clone())?
                     .resolve()
                     .await?;
                 return Err(error);
@@ -433,7 +497,7 @@ impl BtService {
     pub async fn tracker_labels(&self, id: &str, generation: i64) -> Result<Vec<String>> {
         let _guard = self.operation().await?;
         let row = self.row(id).await?;
-        if row.generation != generation || row.state != "paused" {
+        if row.generation != generation || !matches!(row.state.as_str(), "paused" | "failed") {
             return Err(Error::Metadata(crate::metadata::Error::InvalidState));
         }
         self.tracker_urls(&row)
@@ -452,7 +516,10 @@ impl BtService {
     ) -> Result<()> {
         let _guard = self.operation().await?;
         let row = self.row(id).await?;
-        if row.generation != generation || row.state != "paused" || keep.len() + add.len() > 128 {
+        if row.generation != generation
+            || !matches!(row.state.as_str(), "paused" | "failed")
+            || keep.len().saturating_add(add.len()) > 128
+        {
             return Err(Error::Metadata(crate::metadata::Error::InvalidState));
         }
         let old = self.tracker_urls(&row).await?;
@@ -785,18 +852,38 @@ impl BtService {
             .get(id)
             .map(|l| l.torrent.clone());
         if let Some(t) = torrent {
-            // 暂停回执可能早于校验结束，不能为获取分片统计而阻塞退出。
-            self.client()
-                .await?
-                .pause(&t)
-                .await
-                .map_err(|_| Error::Engine)?;
-            if row.state == "downloading" {
-                self.save_progress(id, row.generation, t.progress().saved)
-                    .await?;
+            // 引擎已出错时不能再调用 pause（librqbit 会报错），直接移出会话并落库失败态，避免阻塞暂停或退出。
+            let mut failed = t.progress().state == State::Failed;
+            if !failed && self.client().await?.pause(&t).await.is_err() {
+                if t.progress().state == State::Failed {
+                    failed = true;
+                } else {
+                    return Err(Error::Engine);
+                }
             }
-            // 移出会话并同步文件后才能让调用方看到已暂停状态。
+            if failed {
+                self.detach(id).await?;
+                if row.state == "downloading" {
+                    return Ok(self
+                        .0
+                        .meta
+                        .bt_transition(
+                            id.into(),
+                            row.generation,
+                            "failed",
+                            Some("engine-failed".into()),
+                        )?
+                        .resolve()
+                        .await?);
+                }
+                return Ok(row);
+            }
+            // 暂停回执可能早于校验结束，先读取已确认分片数，再移出会话并完成磁盘同步后落库。
+            let saved = t.progress().saved;
             self.detach(id).await?;
+            if row.state == "downloading" {
+                self.save_progress(id, row.generation, saved).await?;
+            }
         }
         if row.state == "downloading" {
             return Ok(self
@@ -816,6 +903,22 @@ impl BtService {
         self.0
             .stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        self.0.cancel.cancel();
+        // 先等待已取消的在途磁力解析退出，防止退出后仍遗留后台联网任务。
+        loop {
+            let notified = self.0.list_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .0
+                .inflight_lists
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                break;
+            }
+            notified.await;
+        }
         let _guard = self.0.operations.lock().await;
         let mut ids: std::collections::BTreeSet<_> =
             self.0.live.lock().unwrap().keys().cloned().collect();

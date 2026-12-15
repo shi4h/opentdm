@@ -400,6 +400,7 @@ impl Actor {
             Command::Resources(reply) => reply.send(Ok(ResourceSnapshot {
                 active: self.active(),
                 preparing: self.preparing.len(),
+                submitting: self.submissions.len(),
                 queued: self.queue.len(),
                 pending_save: self.pending_save(),
                 http: self.limiter.snapshot(),
@@ -743,7 +744,8 @@ impl Actor {
                         },
                         Err(error) => Err(error.into()),
                     };
-                    if has_login && received.is_err() {
+                    // 接收失败或命中已有重复提交时，本次临时 task_id 未入 tasks 表，立即清理孤儿凭据。
+                    if has_login && !matches!(received, Ok(AddResult { duplicate: false, .. })) {
                         if let Ok(pending) = self.resources.metadata.reap_unused_ftp_logins() {
                             let _ = pending.resolve().await;
                         }

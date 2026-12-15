@@ -265,12 +265,21 @@ pub fn publish_changes(app: AppHandle) {
         }
     });
 }
-/// 仅在存在活动传输、排队、收尾、做种或状态无法确认时提示关闭确认；空闲时仍走完整安全保存退出流程。
-fn needs_close_confirmation(
-    tasks: Option<&[opentdm_app::tasks::TaskView]>,
-    bt_rows: Option<&[opentdm_app::metadata::BtSummary]>,
-) -> bool {
-    let std_active = match tasks {
+/// 关闭确认检查快照：覆盖任务列表、在途新增探测、BT 实时会话与媒体播放。
+struct CloseActivity<'a> {
+    tasks: Option<&'a [opentdm_app::tasks::TaskView]>,
+    inflight: Option<bool>,
+    bt_rows: Option<&'a [opentdm_app::metadata::BtSummary]>,
+    bt_live: bool,
+    playing: bool,
+}
+
+/// 仅在存在活动传输、排队、收尾、在途探测、实时 BT 做种／解析、媒体播放或状态无法确认时提示关闭确认。
+fn needs_close_confirmation(activity: CloseActivity<'_>) -> bool {
+    if activity.bt_live || activity.playing {
+        return true;
+    }
+    let std_active = match activity.tasks {
         Some(list) => list.iter().any(|t| {
             t.operation.is_some()
                 || matches!(
@@ -280,25 +289,38 @@ fn needs_close_confirmation(
         }),
         None => true,
     };
-    let bt_active = match bt_rows {
-        Some(rows) => rows.iter().any(|r| {
-            matches!(r.state.as_str(), "downloading" | "removing")
-                || (r.state == "completed" && r.seed)
-        }),
+    let inflight = activity.inflight.unwrap_or(true);
+    // 重启后历史 seed=1 任务尚未实际做种，仅在处于下载／删除中或实时会话活跃时要求确认。
+    let bt_active = match activity.bt_rows {
+        Some(rows) => rows
+            .iter()
+            .any(|r| matches!(r.state.as_str(), "downloading" | "removing")),
         None => true,
     };
-    std_active || bt_active
+    std_active || inflight || bt_active
 }
-/// 无活动任务时直接安全保存退出；存在活动传输或做种时先弹窗确认，失败保留窗口以便重试。
+/// 无活动任务时直接安全保存退出；存在活动传输、探测、做种或播放时先弹窗确认，失败保留窗口以便重试。
 async fn save_and_close(app: AppHandle, owner: isize) {
     let state = app.state::<DesktopState>();
     if !state.closing.load(Ordering::Acquire) {
         let tasks = state.client.list().await.ok();
+        let inflight = state.client.resources().await.ok().map(|res| {
+            res.active > 0
+                || res.preparing > 0
+                || res.submitting > 0
+                || res.queued > 0
+                || res.pending_save > 0
+        });
         let bt_rows = state.bt.rows().await.ok();
-        let should_confirm = needs_close_confirmation(
-            tasks.as_ref().map(|s| s.tasks.as_slice()),
-            bt_rows.as_deref(),
-        );
+        let bt_live = state.bt.has_active_work();
+        let playing = state.playback.lock().await.is_some();
+        let should_confirm = needs_close_confirmation(CloseActivity {
+            tasks: tasks.as_ref().map(|s| s.tasks.as_slice()),
+            inflight,
+            bt_rows: bt_rows.as_deref(),
+            bt_live,
+            playing,
+        });
         if should_confirm
             && !tauri::async_runtime::spawn_blocking(move || crate::native::confirm(owner))
                 .await
@@ -424,7 +446,7 @@ mod tests {
         assert!(selection.select("B", false).is_err());
         assert_eq!(selection.id, "A");
     }
-    /// 空列表及仅含静止任务时无需弹窗打断关闭；存在下载中、做种或查询失败时保留确认。
+    /// 空列表及仅含静止任务时无需弹窗打断关闭；存在下载、探测、实时做种、播放或查询失败时保留确认。
     #[test]
     fn close_confirmation_only_when_work_is_active() {
         let sample_bt = |state: &str, seed: bool| opentdm_app::metadata::BtSummary {
@@ -439,25 +461,65 @@ mod tests {
             files: 1,
             selected_files: 1,
         };
-        assert!(!needs_close_confirmation(Some(&[]), Some(&[])));
-        assert!(needs_close_confirmation(None, Some(&[])));
-        assert!(needs_close_confirmation(Some(&[]), None));
+        fn check(
+            tasks: Option<&[opentdm_app::tasks::TaskView]>,
+            inflight: Option<bool>,
+            bt_rows: Option<&[opentdm_app::metadata::BtSummary]>,
+            bt_live: bool,
+            playing: bool,
+        ) -> bool {
+            needs_close_confirmation(CloseActivity {
+                tasks,
+                inflight,
+                bt_rows,
+                bt_live,
+                playing,
+            })
+        }
+        assert!(!check(Some(&[]), Some(false), Some(&[]), false, false));
+        assert!(check(None, Some(false), Some(&[]), false, false));
+        assert!(check(Some(&[]), None, Some(&[]), false, false));
+        assert!(check(Some(&[]), Some(false), None, false, false));
 
-        assert!(!needs_close_confirmation(
+        assert!(check(Some(&[]), Some(true), Some(&[]), false, false));
+        assert!(check(Some(&[]), Some(false), Some(&[]), true, false));
+        assert!(check(Some(&[]), Some(false), Some(&[]), false, true));
+
+        assert!(!check(
             Some(&[]),
-            Some(&[sample_bt("completed", false)])
+            Some(false),
+            Some(&[sample_bt("completed", false)]),
+            false,
+            false
         ));
-        assert!(!needs_close_confirmation(
+        assert!(!check(
             Some(&[]),
-            Some(&[sample_bt("paused", false)])
+            Some(false),
+            Some(&[sample_bt("paused", false)]),
+            false,
+            false
         ));
-        assert!(needs_close_confirmation(
+        // 重启后未实际做种的 seed=1 历史已完成任务不误弹窗，真正活跃做种由 bt_live 确认。
+        assert!(!check(
             Some(&[]),
-            Some(&[sample_bt("completed", true)])
+            Some(false),
+            Some(&[sample_bt("completed", true)]),
+            false,
+            false
         ));
-        assert!(needs_close_confirmation(
+        assert!(check(
             Some(&[]),
-            Some(&[sample_bt("downloading", false)])
+            Some(false),
+            Some(&[sample_bt("completed", true)]),
+            true,
+            false
+        ));
+        assert!(check(
+            Some(&[]),
+            Some(false),
+            Some(&[sample_bt("downloading", false)]),
+            false,
+            false
         ));
     }
 }
