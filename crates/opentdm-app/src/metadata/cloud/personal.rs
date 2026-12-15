@@ -391,26 +391,21 @@ impl Drive for Personal {
                 }
                 Err(e) => return Err(e),
             };
-            let free = if loc.share.is_empty() {
-                None
-            } else {
-                let space = if self.provider == Provider::Aliyun {
-                    api.ali_free().await
-                } else {
-                    api.xl_free().await
-                };
-                match space {
-                    Ok(bytes) => Some(bytes),
-                    Err(e @ (CloudError::LoginRequired | CloudError::Retry)) => return Err(e),
-                    Err(_) => None,
-                }
-            };
             Ok(Access {
                 version: file.version.ok_or(CloudError::Changed)?,
                 bytes: file.bytes,
                 direct,
-                free,
             })
+        })
+    }
+    fn free_space<'a>(&'a self, token: &'a [u8]) -> Remote<'a, u64> {
+        Box::pin(async move {
+            let api = Api::new(self.provider, token)?;
+            if self.provider == Provider::Aliyun {
+                api.ali_free().await
+            } else {
+                api.xl_free().await
+            }
         })
     }
     fn link<'a>(
@@ -480,25 +475,12 @@ impl Drive for Personal {
         object: Option<&'a str>,
     ) -> Remote<'a, Lookup> {
         Box::pin(async move {
-            let api = Api::new(self.provider, token)?;
-            if let Some(id) = object {
-                return api.receipt(intent, id).await.map(Lookup::Found);
-            }
-            // 未记录 object_id 时先确认专用中转目录是否尚未创建，避免转存中断永久锁死任务。
-            let root = Locator {
-                share: String::new(),
-                code: String::new(),
-                parent: "0".into(),
-                fid: "0".into(),
-            };
-            let (roots, _) = api.children(&root, None).await?;
-            if roots
-                .iter()
-                .any(|node| node.folder && node.name == intent.directory)
-            {
-                return Err(CloudError::Review);
-            }
-            Ok(Lookup::Absent)
+            // 缺失创建回执时，原路径消失或无权查询都不能证明副本不存在。
+            let id = object.ok_or(CloudError::Review)?;
+            Api::new(self.provider, token)?
+                .receipt(intent, id)
+                .await
+                .map(Lookup::Found)
         })
     }
     fn remove_if_owned<'a>(&'a self, _: &'a [u8], _: &'a CopyReceipt) -> Remote<'a, ()> {

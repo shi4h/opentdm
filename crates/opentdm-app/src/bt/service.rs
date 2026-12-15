@@ -487,7 +487,11 @@ impl BtService {
     async fn attach(&self, row: &BtRow) -> Result<Torrent> {
         let objects = self.objects(&row.id).await?.ok_or(Error::Directory)?;
         let opening = row.clone();
-        let files = tokio::task::spawn_blocking(move || objects.open_files(&opening))
+        let writing = self.0.meta.media.files(&row.id).write_owned().await;
+        let files = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
+            objects.open_files(&opening)
+        })
             .await
             .map_err(|_| Error::Directory)??;
         let only = row
@@ -532,6 +536,8 @@ impl BtService {
         len: usize,
     ) -> std::result::Result<Vec<u8>, crate::media::Error> {
         use crate::media::Error as MediaError;
+        // 在查询代次前登记读锁，离线校验由阻塞线程持锁至所有分片文件关闭。
+        let reading = self.0.meta.media.files(id).read_owned().await;
         let row = self.row(id).await.map_err(|_| MediaError::Changed)?;
         let file = row.files.get(index).ok_or(MediaError::Changed)?;
         let completed = row.generation == generation + 1 && row.state == "completed";
@@ -552,13 +558,16 @@ impl BtService {
             .get(id)
             .map(|live| live.torrent.clone());
         if let Some(torrent) = live {
+            drop(reading);
             return torrent
                 .read_verified(index, offset, file.size, len)
                 .await
-                .ok_or(MediaError::Gap);
+                // 停止做种时引擎可能正在撤销流，重新检查代次和已发布文件。
+                .ok_or(MediaError::Finalizing);
         }
         if !matches!(row.state.as_str(), "paused" | "failed" | "completed") {
-            return Err(MediaError::Gap);
+            // detach 先于完成事务。短暂切换不能进入只等待用户恢复的暂停分支。
+            return Err(MediaError::Finalizing);
         }
         let manifest = self
             .objects(id)
@@ -567,6 +576,7 @@ impl BtService {
             .ok_or(MediaError::Unavailable)?;
         let is_completed = row.state == "completed";
         tokio::task::spawn_blocking(move || {
+            let _reading = reading;
             let files = manifest
                 .open_files_shared(&row)
                 .map_err(|_| MediaError::Unavailable)?;
@@ -852,7 +862,11 @@ impl BtService {
         self.detach(id).await?;
         let row = self.row(id).await?;
         let objects = self.objects(id).await?;
-        let report = tokio::task::spawn_blocking(move || Manifest::cleanup(&row, objects))
+        let writing = self.0.meta.media.files(id).write_owned().await;
+        let report = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
+            Manifest::cleanup(&row, objects)
+        })
             .await
             .map_err(|_| Error::Directory)??;
         self.0

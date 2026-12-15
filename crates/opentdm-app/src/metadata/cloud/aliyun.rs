@@ -288,28 +288,10 @@ impl Api {
         let parent = text(&created["file_id"])?;
         let copy = json!({"share_id":loc.share,"file_id":loc.fid,"to_drive_id":self.session.drive,"to_parent_file_id":parent,"auto_rename":false});
         let batch = json!({"resource":"file","requests":[{"id":intent.id,"method":"POST","url":"/file/copy","headers":{"Content-Type":"application/json"},"body":copy}]});
-        let result = match self.ali("/adrive/v4/batch", batch, token).await {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = self
-                    .ali(
-                        "/adrive/v1.0/openFile/recyclebin/trash",
-                        json!({"drive_id":self.session.drive,"file_id":parent}),
-                        "",
-                    )
-                    .await;
-                return Err(error);
-            }
-        };
+        // 批量请求超时或回执不匹配时，远端可能已经写入，保留意图供用户核对。
+        let result = self.ali("/adrive/v4/batch", batch, token).await?;
         let row = &result["responses"][0];
         if row["id"] != intent.id || !matches!(number(&row["status"]), Some(200..=299)) {
-            let _ = self
-                .ali(
-                    "/adrive/v1.0/openFile/recyclebin/trash",
-                    json!({"drive_id":self.session.drive,"file_id":parent}),
-                    "",
-                )
-                .await;
             return Err(CloudError::Review);
         }
         let id = text(&row["body"]["file_id"]).map_err(|_| CloudError::Review)?;

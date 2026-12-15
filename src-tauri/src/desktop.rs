@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -57,6 +58,7 @@ pub struct DesktopState {
     pub bt: opentdm_app::bt::BtService,
     pub cloud: opentdm_app::metadata::cloud::CloudService,
     pub playback: tokio::sync::Mutex<Option<crate::playback::Playing>>,
+    removing: Mutex<HashMap<String, usize>>,
     pub playback_flush: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     pub cloud_login: tokio::sync::Mutex<()>,
     pub torrent: Mutex<Option<Vec<u8>>>,
@@ -70,7 +72,48 @@ pub struct DesktopState {
     pub webview_directory: PathBuf,
 }
 
+/// 重叠的批次各自持有一份登记，错误或提前返回也会释放本批次。
+pub(crate) struct Removal<'a> {
+    counts: &'a Mutex<HashMap<String, usize>>,
+    ids: Vec<String>,
+}
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        for id in &self.ids {
+            if let Some(count) = counts.get_mut(id) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(id);
+                }
+            }
+        }
+    }
+}
+
 impl DesktopState {
+    /// 在起播锁内登记待删任务，释放锁后允许其他任务正常起播。
+    pub(crate) async fn begin_removal(&self, ids: Vec<String>) -> Removal<'_> {
+        let mut playing = self.playback.lock().await;
+        {
+            let mut counts = self.removing.lock().unwrap();
+            for id in &ids {
+                *counts.entry(id.clone()).or_default() += 1;
+            }
+        }
+        let removal = Removal { counts: &self.removing, ids };
+        if let Some(active) = playing.take_if(|p| removal.ids.contains(&p.id)) {
+            active.session.close().await;
+        }
+        removal
+    }
+
+    /// 起播方持有 playback 锁，直到新会话安装完成。
+    pub(crate) fn removing(&self, id: &str) -> bool {
+        self.removing.lock().unwrap().contains_key(id)
+    }
+
     pub async fn stop_playback(&self, ids: Option<&[String]>) {
         let mut playing = self.playback.lock().await;
         if playing
@@ -96,6 +139,7 @@ impl DesktopState {
             bt,
             cloud,
             playback: Default::default(),
+            removing: Default::default(),
             playback_flush: Default::default(),
             cloud_login: Default::default(),
             torrent: Mutex::new(None),

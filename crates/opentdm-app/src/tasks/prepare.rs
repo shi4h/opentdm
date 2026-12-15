@@ -282,7 +282,12 @@ pub(crate) async fn verify_task(
             .as_ref()
             .and_then(|runtime| runtime.work.clone())
         {
-            tokio::task::spawn_blocking(move || target.reopen_work(record))
+            // Windows 独占打开前等待已有播放读取释放；核验句柄在锁内关闭。
+            let opening = resources.metadata.media.files(&id).write_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _opening = opening;
+                target.reopen_work(record).map(drop)
+            })
                 .await
                 .map_err(|_| ServiceError::new(ErrorCode::Internal))?
                 .map_err(file_error)?;
@@ -340,7 +345,9 @@ async fn verify_renewal(
     } else {
         Vec::new()
     };
+    let opening = resources.metadata.media.files(&task.id).write_owned().await;
     let samples = tokio::task::spawn_blocking(move || {
+        let _opening = opening;
         let (runtime, directory) = super::disposition::context(&task)?;
         directory
             .ensure_target_available(&runtime.filename)
@@ -477,7 +484,11 @@ pub(crate) async fn start_task(
         .runtime
         .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;
     let work = if let Some(record) = runtime.work {
-        tokio::task::spawn_blocking(move || target.reopen_work(record))
+        let opening = resources.metadata.media.files(&id).write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _opening = opening;
+            target.reopen_work(record)
+        })
             .await
             .map_err(|_| ServiceError::new(ErrorCode::Internal))?
             .map_err(file_error)?

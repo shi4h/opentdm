@@ -1,12 +1,12 @@
 //! 只接收由本次启动参数指定的时间字段。播放器的其他输出直接丢弃。
 use super::Bookmark;
 use std::{
-    io::Read,
+    io::{self, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::time::{sleep, Instant};
 
 pub fn supported(path: &Path) -> bool {
     path.file_stem()
@@ -45,47 +45,96 @@ fn parse(line: &[u8]) -> Option<u64> {
         (seconds * 1000.0).round() as u64
     })
 }
-fn read_status(mut pipe: impl Read, sender: watch::Sender<Option<u64>>) {
+/// 只读当前可用的输出。即使其他进程继承写端，也能随跟踪任务取消而关闭读端。
+#[cfg(windows)]
+fn available(pipe: &ChildStdout) -> io::Result<usize> {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut bytes = 0;
+    // 句柄由当前跟踪任务独占，查询与读取之间没有其他读者消耗可用数据。
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut bytes,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(bytes as usize)
+}
+
+/// 仅修改本进程持有的管道读端，保留已有文件状态标志。
+#[cfg(unix)]
+fn nonblocking(pipe: &ChildStdout) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
+    // 管道在两次系统调用期间保持打开。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 管道和书签由同一任务持有，每秒合并位置，结束时补存最后一条有效报告。
+pub(super) async fn track(mut pipe: ChildStdout, bookmark: Bookmark) {
+    #[cfg(unix)]
+    if nonblocking(&pipe).is_err() {
+        return;
+    }
     let mut buffer = [0; 1024];
     let mut line = Vec::with_capacity(96);
-    while let Ok(count) = pipe.read(&mut buffer) {
-        if count == 0 {
-            break;
-        }
+    let mut latest = None;
+    let mut saved = None;
+    let mut next_save = Instant::now();
+    loop {
+        #[cfg(windows)]
+        let limit = available(&pipe).unwrap_or(usize::MAX);
+        #[cfg(unix)]
+        let limit = buffer.len();
+        let capacity = limit.min(buffer.len());
+        let result = if capacity == 0 {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else if limit == usize::MAX {
+            Ok(0)
+        } else {
+            pipe.read(&mut buffer[..capacity])
+        };
+        let (count, done) = match result {
+            Ok(n) => (n, n == 0),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (0, false),
+            Err(_) => (0, true),
+        };
         for byte in &buffer[..count] {
             if matches!(byte, b'\r' | b'\n') {
                 if let Some(ms) = parse(&line) {
-                    sender.send_replace(Some(ms));
+                    latest = Some(ms);
                 }
                 line.clear();
             } else if line.len() < 96 {
                 line.push(*byte);
             }
         }
-    }
-}
-
-pub(super) async fn track(pipe: std::process::ChildStdout, bookmark: Bookmark) {
-    let (sender, mut latest) = watch::channel(None);
-    tokio::task::spawn_blocking(move || read_status(pipe, sender));
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
-    let mut saved = None;
-    loop {
-        let done = tokio::select! {
-            result = latest.changed() => {
-                if result.is_ok() { continue; }
-                true
+        if done || Instant::now() >= next_save {
+            if let Some(ms) = latest {
+                if saved != latest && bookmark.save(ms).await.is_ok() {
+                    saved = latest;
+                }
             }
-            _ = timer.tick() => false,
-        };
-        let position = *latest.borrow();
-        if let Some(ms) = position {
-            if saved != position && bookmark.save(ms).await.is_ok() {
-                saved = position;
-            }
+            next_save = Instant::now() + Duration::from_secs(1);
         }
         if done {
             return;
+        }
+        if count == 0 {
+            sleep(Duration::from_millis(50)).await;
+        } else {
+            tokio::task::yield_now().await;
         }
     }
 }

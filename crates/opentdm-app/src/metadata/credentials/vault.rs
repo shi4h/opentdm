@@ -70,7 +70,20 @@ fn key(db: &Connection, vault: Vault, create: bool) -> Result<ring::aead::LessSa
     ))
 }
 
+#[cfg(windows)]
+const CLOUD_HEADER: &[u8] = b"OTDM-CLOUD\x01";
+
 impl Vault {
+    /// 账号和任务定位共用网盘域。旧版 tracker 原样使用空间与任务 ID。
+    #[cfg(windows)]
+    fn entropy(self, space: &[u8; 16], id: &str) -> Vec<u8> {
+        let domain: &[u8] = match self {
+            Self::Trackers => b"",
+            Self::Cloud => b"opentdm-v2-cloud:",
+        };
+        [domain, space.as_slice(), id.as_bytes()].concat()
+    }
+
     pub(in crate::metadata) fn seal(
         self,
         db: &Connection,
@@ -99,16 +112,11 @@ impl Vault {
         }
         #[cfg(windows)]
         {
-            let prefix: &[u8] = match self {
-                // 保持 bt_trackers 既有 v5 密文格式兼容，cloud 使用独立用途域标签隔离。
-                Self::Trackers => b"",
-                Self::Cloud => b"opentdm-v2-cloud:",
-            };
-            super::protect(
-                plain,
-                &[prefix, space(db)?.as_slice(), id.as_bytes()].concat(),
-                true,
-            )
+            let cipher = super::protect(plain, &self.entropy(&space(db)?, id), true)?;
+            Ok(match self {
+                Self::Cloud => [CLOUD_HEADER, cipher.as_slice()].concat(),
+                Self::Trackers => cipher,
+            })
         }
     }
 
@@ -134,15 +142,44 @@ impl Vault {
         }
         #[cfg(windows)]
         {
-            let prefix: &[u8] = match self {
-                Self::Trackers => b"",
-                Self::Cloud => b"opentdm-v2-cloud:",
-            };
-            super::protect(
-                &cipher,
-                &[prefix, space(db)?.as_slice(), id.as_bytes()].concat(),
-                false,
-            )
+            let space = space(db)?;
+            let entropy = self.entropy(&space, id);
+            if matches!(self, Self::Trackers) {
+                return super::protect(&cipher, &entropy, false);
+            }
+            if let Some(blob) = cipher.strip_prefix(CLOUD_HEADER) {
+                return super::protect(blob, &entropy, false);
+            }
+            // 两版无标记 V2 密文分别使用独立域和原始熵。仅允许网盘业务上下文回读旧格式。
+            let result = super::protect(&cipher, &entropy, false);
+            if result.is_ok() || !(id.starts_with("cloud:") || id.contains(":cloud-v1:")) {
+                return result;
+            }
+            super::protect(&cipher, &Self::Trackers.entropy(&space, id), false)
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cloud_dpapi_reads_both_legacy_formats_and_rejects_wrong_context() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE metadata(singleton INTEGER, space_id BLOB);
+         INSERT INTO metadata VALUES(1, randomblob(16));",
+    )
+    .unwrap();
+    let space = space(&db).unwrap();
+    for id in ["cloud:uc:account", "task:cloud-v1:uc:group:smart"] {
+        for domain in [b"".as_slice(), b"opentdm-v2-cloud:"] {
+            let entropy = [domain, &space, id.as_bytes()].concat();
+            let legacy = super::protect(b"value", &entropy, true).unwrap();
+            assert_eq!(Vault::Cloud.open(&db, id, legacy.clone()).unwrap(), b"value");
+            assert!(Vault::Cloud.open(&db, "cloud:uc:other", legacy).is_err());
+        }
+        let cipher = Vault::Cloud.seal(&db, id, b"value").unwrap();
+        assert!(cipher.starts_with(CLOUD_HEADER));
+        assert!(Vault::Trackers.open(&db, id, cipher.clone()).is_err());
+        assert_eq!(Vault::Cloud.open(&db, id, cipher).unwrap(), b"value");
     }
 }

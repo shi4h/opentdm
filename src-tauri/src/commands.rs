@@ -142,21 +142,13 @@ pub async fn control_tasks(
     request: BatchControlRequest,
     app: tauri::AppHandle,
 ) -> Result<Value, DesktopError> {
-    let removing = matches!(request.action, tasks::ControlAction::Remove)
-        .then(|| request.ids.clone());
-    if let Some(ids) = &removing {
-        app.state::<DesktopState>().stop_playback(Some(ids)).await;
-    }
-    let result = known(
-        app.state::<DesktopState>()
-            .client
-            .control_batch(request)
-            .await,
-    )?;
-    // 提交删除后再检查一次，关闭删除入库与并发起播之间的窗口期。
-    if let Some(ids) = &removing {
-        app.state::<DesktopState>().stop_playback(Some(ids)).await;
-    }
+    let state = app.state::<DesktopState>();
+    let _removal = if matches!(request.action, tasks::ControlAction::Remove) {
+        Some(state.begin_removal(request.ids.clone()).await)
+    } else {
+        None
+    };
+    let result = known(state.client.control_batch(request).await)?;
     let _ = app.emit_to("main", "downloads:changed", ());
     Ok(match result {
         Ok(r) => json!(r),

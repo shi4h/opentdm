@@ -201,6 +201,12 @@ impl Standard {
         if row.state == "finalizing" {
             return Err(Error::Finalizing);
         }
+        // 排队期间可能已恢复写入。重新核验代次后把读锁交给实际持有文件的线程。
+        let reading = self.db.media.files(&self.id).read_owned().await;
+        let row = self.row().await?;
+        if row.state == "finalizing" {
+            return Err(Error::Finalizing);
+        }
         let completed = row.state == "completed";
         let length = if completed {
             len
@@ -218,6 +224,7 @@ impl Standard {
         let runtime = row.runtime.ok_or(Error::Unavailable)?;
         let record = self.work.clone();
         let bytes = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+            let _reading = reading;
             let dir = TargetDirectory::open(Path::new(&runtime.directory)).ok()?;
             let mut data = vec![0; length];
             if completed {

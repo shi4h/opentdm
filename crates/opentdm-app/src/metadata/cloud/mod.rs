@@ -76,12 +76,11 @@ pub struct Login {
     pub credential: Vec<u8>,
 }
 
-/// 由适配器按当前登录的实际访问权限返回稳定版本与可用空间。
+/// 由适配器按当前登录的实际访问权限返回稳定版本与直链能力。
 pub struct Access {
     pub version: [u8; 32],
     pub bytes: u64,
     pub direct: bool,
-    pub free: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,6 +122,8 @@ pub trait Drive: Send + Sync {
     }
     fn renew<'a>(&'a self, credential: &'a [u8]) -> Remote<'a, Login>;
     fn access<'a>(&'a self, credential: &'a [u8], locator: &'a str) -> Remote<'a, Access>;
+    /// 仅在转存获授权后查容量，直链和只读核验无需访问配额接口。
+    fn free_space<'a>(&'a self, token: &'a [u8]) -> Remote<'a, u64>;
     fn create<'a>(
         &'a self,
         credential: &'a [u8],

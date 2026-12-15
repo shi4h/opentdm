@@ -497,24 +497,21 @@ impl Drive for Quark {
                     Err(e) => return Err(e),
                 }
             };
-            let free = if loc.share.is_empty() {
-                None
-            } else {
-                let info = match api.call("member", &[], None).await {
-                    Ok(info) => info,
-                    Err(e @ (CloudError::LoginRequired | CloudError::Retry)) => return Err(e),
-                    Err(_) => Value::Null,
-                };
-                number(&info["total_capacity"])
-                    .zip(number(&info["use_capacity"]).or_else(|| number(&info["used_capacity"])))
-                    .map(|(all, used)| all.saturating_sub(used))
-            };
             Ok(Access {
                 direct,
-                free,
                 version: stable.ok_or(CloudError::Changed)?,
                 bytes: number(&file["size"]).ok_or(CloudError::Changed)?,
             })
+        })
+    }
+    fn free_space<'a>(&'a self, token: &'a [u8]) -> Remote<'a, u64> {
+        Box::pin(async move {
+            let mut api = Api::new(self.uc, token)?;
+            let info = api.call("member", &[], None).await?;
+            number(&info["total_capacity"])
+                .zip(number(&info["use_capacity"]).or_else(|| number(&info["used_capacity"])))
+                .map(|(all, used)| all.saturating_sub(used))
+                .ok_or(CloudError::Space)
         })
     }
     fn link<'a>(
@@ -610,24 +607,12 @@ impl Drive for Quark {
         object: Option<&'a str>,
     ) -> Remote<'a, Lookup> {
         Box::pin(async move {
-            let mut api = Api::new(self.uc, token)?;
-            if let Some(expected) = object {
-                return api.copy(intent, expected).await.map(Lookup::Found);
-            }
-            // 未收到创建回执时先确认专用中转目录是否尚未创建，避免转存中断永久锁死任务。
-            match api
-                .call(
-                    "file/info/path_list",
-                    &[],
-                    Some(json!({"file_path":[format!("/{}",intent.directory)],"namespace":"0"})),
-                )
+            // 缺失创建回执时，原路径消失或无权查询都不能证明副本不存在。
+            let id = object.ok_or(CloudError::Review)?;
+            Api::new(self.uc, token)?
+                .copy(intent, id)
                 .await
-            {
-                Ok(data) if data.as_array().is_some_and(Vec::is_empty) => Ok(Lookup::Absent),
-                Ok(_) => Err(CloudError::Review),
-                Err(CloudError::Permission) => Ok(Lookup::Absent),
-                Err(e) => Err(e),
-            }
+                .map(Lookup::Found)
         })
     }
     fn remove_if_owned<'a>(&'a self, _: &'a [u8], _: &'a CopyReceipt) -> Remote<'a, ()> {

@@ -221,6 +221,7 @@ impl Session {
             if let Some(mut handle) = tracking {
                 if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
                     handle.abort();
+                    let _ = handle.await;
                 }
             }
         }));
@@ -371,7 +372,8 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
             loop {
                 match endpoint.media.read(at, len, &guard).await {
                     Ok(bytes) if bytes.is_empty() => sleep(Duration::from_millis(80)).await,
-                    Err(Error::Finalizing) => return Ok(None),
+                    // 同一读取位置共享外部播放器的 15 秒预算，发布轮询不能重置计时。
+                    Err(Error::Finalizing) => sleep(Duration::from_millis(80)).await,
                     // WebKit 会预读远端范围。遇到已暂停文件的缺口时保留可解码前缀，
                     // 超出上限时驱逐最早挂起连接，避免耗尽全部并发槽。
                     Err(Error::Gap) if endpoint.embedded => {
@@ -395,7 +397,7 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
                         evict.0.cancelled().await;
                         return Err(Error::Gap);
                     }
-                    Ok(bytes) => return Ok(Some(bytes)),
+                    Ok(bytes) => return Ok(bytes),
                     Err(error) => return Err(error),
                 }
             }
@@ -407,11 +409,7 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
             _ = sleep(WAIT), if !endpoint.embedded => Err(Error::Gap),
         };
         let bytes = match result {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                sleep(Duration::from_millis(80)).await;
-                continue;
-            }
+            Ok(bytes) => bytes,
             _ if at != req.start => return Ok(()),
             Err(Error::Changed) => return fail(&mut socket, 410, size).await,
             _ => return fail(&mut socket, 503, size).await,

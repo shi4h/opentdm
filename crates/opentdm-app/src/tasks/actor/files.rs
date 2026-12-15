@@ -48,7 +48,10 @@ impl Actor {
             let key = id.clone();
             self.files.running.push(
                 async move {
+                    // 会话取消后已经派发的阻塞读取仍可能持有句柄。
+                    let opening = meta.media.files(&key).write_owned().await;
                     let result = tokio::task::spawn_blocking(move || {
+                        let _opening = opening;
                         let row = meta.task_row(key)?.blocking_wait()?;
                         if remove {
                             super::super::disposition::cleanup(&meta, &row).map(|()| None)

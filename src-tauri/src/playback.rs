@@ -197,6 +197,9 @@ pub async fn playback(
         previous,
     } = request
     {
+        if state.removing(&id) {
+            return Ok(error("任务正在删除。"));
+        }
         #[cfg(target_os = "linux")]
         if internal && !native::media_available().await {
             return Ok(error(

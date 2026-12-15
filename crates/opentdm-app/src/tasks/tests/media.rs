@@ -176,7 +176,18 @@ async fn media_pause_hole_and_stale_generation() {
     );
     embedded.close().await;
     assert!(waiting.await.is_err());
-    client.resume(id.clone()).await.unwrap();
+    // 模拟已取消的 Range 仍在阻塞线程中读取。恢复必须等最后一个读句柄释放。
+    let reading = store.client().media.files(&id).read_owned().await;
+    let resume = client.resume(id.clone());
+    tokio::pin!(resume);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut resume)
+        .await
+        .is_err());
+    drop(reading);
+    tokio::time::timeout(Duration::from_secs(4), resume)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(http.get(&url).send().await.unwrap().status(), 410);
     session.close().await;
     service.stop().await.unwrap();

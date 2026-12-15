@@ -46,6 +46,69 @@ pub(super) fn respond(builder: reqwest::RequestBuilder) -> Outcome<reqwest::Resp
         .into())
 }
 
+fn copy_intent() -> CopyIntent {
+    CopyIntent {
+        id: "copy".into(),
+        account: "account".into(),
+        directory: "OpenTDM-copy".into(),
+        version: [1; 32],
+        bytes: 8,
+    }
+}
+
+#[tokio::test]
+async fn missing_copy_receipts_require_review_on_all_providers() {
+    let drives: Vec<Box<dyn Drive>> = vec![
+        Box::new(quark::Quark::default()),
+        Box::new(quark::Quark::uc()),
+        Box::new(personal::Personal::new(Provider::Aliyun)),
+        Box::new(personal::Personal::new(Provider::Xunlei)),
+    ];
+    // 仅有写入意图时，路径查询不足以确认原操作已终结。
+    SCRIPT.scope(RefCell::default(), async {
+        for drive in drives {
+            assert!(matches!(
+                drive.lookup(b"", &copy_intent(), None).await,
+                Err(CloudError::Review)
+            ));
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn aliyun_uncertain_batch_never_trashes_parent() {
+    let api = personal::Api {
+        provider: Provider::Aliyun,
+        session: personal::Session {
+            access: "test".into(),
+            drive: "1".into(),
+            device: String::new(),
+            expires_at: None,
+        },
+        http: personal::client().unwrap(),
+    };
+    let loc = Locator {
+        share: "share".into(),
+        code: String::new(),
+        parent: "0".into(),
+        fid: "file".into(),
+    };
+    for (status, body, error) in [
+        (503, json!({}), CloudError::Retry),
+        (200, json!({"responses":[{"id":"other","status":200}]}), CloudError::Review),
+    ] {
+        // 脚本只允许创建目录和发起复制，任何额外回收请求都会失败。
+        let steps = VecDeque::from([
+            ("/adrive/v1.0/openFile/create", 200, json!({"file_id":"parent"})),
+            ("/adrive/v4/batch", status, body),
+        ]);
+        SCRIPT.scope(RefCell::new(steps), async {
+            assert_eq!(api.ali_copy(&loc, "share", &copy_intent()).await, Err(error));
+            SCRIPT.with(|s| assert!(s.borrow().is_empty()));
+        }).await;
+    }
+}
+
 #[tokio::test]
 async fn cloud_listing_links_survive_selection_once_and_refresh() {
     for provider in [Provider::Uc, Provider::Aliyun, Provider::Xunlei] {
@@ -163,7 +226,7 @@ async fn cloud_listing_links_survive_selection_once_and_refresh() {
                 assert!(!serialized.contains("example.invalid") && !serialized.contains("p123"));
                 let access = drive.access(token, &item.locator).await.unwrap();
                 assert!(access.direct);
-                assert_eq!(access.free, Some(80));
+                assert_eq!(drive.free_space(token).await.unwrap(), 80);
                 for expected in ["first", "new"] {
                     let link = drive
                         .link(token, &item.locator, &Route::Direct)

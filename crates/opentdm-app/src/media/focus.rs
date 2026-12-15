@@ -2,12 +2,15 @@
 use opentdm_engine::{transfer::RangedPlan, writer::WriterClient};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, RwLock};
 
 #[derive(Default, Clone)]
-pub(crate) struct Registry(Arc<Mutex<HashMap<String, Arc<Live>>>>);
+pub(crate) struct Registry {
+    live: Arc<Mutex<HashMap<String, Arc<Live>>>>,
+    files: Arc<Mutex<HashMap<String, Weak<RwLock<()>>>>>,
+}
 
 pub(crate) struct Live {
     pub writer: WriterClient,
@@ -26,11 +29,23 @@ pub(crate) struct Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.registry.0.lock().unwrap().remove(&self.id);
+        self.registry.live.lock().unwrap().remove(&self.id);
         self.live.focus(None);
     }
 }
 impl Registry {
+    /// 同任务的离线 Range 可并读。恢复、发布和删除先排空读句柄，再独占打开文件。
+    pub(crate) fn files(&self, id: &str) -> Arc<RwLock<()>> {
+        let mut files = self.files.lock().unwrap();
+        if let Some(lock) = files.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        files.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(RwLock::new(()));
+        files.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn register(
         &self,
         id: &str,
@@ -44,7 +59,7 @@ impl Registry {
             active: Default::default(),
             completed: Default::default(),
         });
-        self.0.lock().unwrap().insert(id.to_owned(), live.clone());
+        self.live.lock().unwrap().insert(id.to_owned(), live.clone());
         Registration {
             registry: self.clone(),
             id: id.to_owned(),
@@ -52,7 +67,7 @@ impl Registry {
         }
     }
     pub fn get(&self, id: &str) -> Option<Arc<Live>> {
-        self.0.lock().unwrap().get(id).cloned()
+        self.live.lock().unwrap().get(id).cloned()
     }
 }
 impl Live {

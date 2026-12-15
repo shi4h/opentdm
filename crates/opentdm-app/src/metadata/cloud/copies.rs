@@ -118,7 +118,11 @@ impl CloudService {
             .await?;
             return Err(CloudError::Consent);
         }
-        if access.free.is_none_or(|free| free < access.bytes) {
+        // 智能选择已经命中直链时不会到达这里。容量未知或不足时拒绝远端写入。
+        let free = self
+            .authenticated(&account, |drive, token| drive.free_space(token))
+            .await?;
+        if free < access.bytes {
             return Err(CloudError::Space);
         }
         let id = uuid::Uuid::new_v4().simple().to_string();

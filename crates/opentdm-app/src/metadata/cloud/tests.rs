@@ -54,6 +54,9 @@ impl Drive for DriveFixture {
             Ok(Self::credentials(token.last().unwrap() - b'0'))
         })
     }
+    fn free_space<'a>(&'a self, _: &'a [u8]) -> Remote<'a, u64> {
+        Box::pin(async move { Ok(self.state().free) })
+    }
     fn access<'a>(&'a self, _: &'a [u8], _: &'a str) -> Remote<'a, Access> {
         Box::pin(async move {
             let state = self.state();
@@ -67,7 +70,6 @@ impl Drive for DriveFixture {
                 version: if state.changed { [1; 32] } else { [9; 32] },
                 bytes: 10,
                 direct: state.direct,
-                free: Some(state.free),
             })
         })
     }

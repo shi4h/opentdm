@@ -205,9 +205,6 @@ pub async fn bt_control(
     state: tauri::State<'_, DesktopState>,
 ) -> Result<Value, DesktopError> {
     let id = request.id;
-    if request.action == "delete" {
-        state.stop_playback(Some(std::slice::from_ref(&id))).await;
-    }
     let outcome: Result<Value, Error> = match request.action.as_str() {
         "start" => state.bt.start(&id).await.map(|_| json!({"kept":0})),
         "pause" => state.bt.pause(&id).await.map(|_| json!({"kept":0})),
@@ -222,13 +219,12 @@ pub async fn bt_control(
             .await
             .map(|_| json!({"kept":0})),
         "delete" => {
-            let deleted = state
+            let _removal = state.begin_removal(vec![id.clone()]).await;
+            state
                 .bt
                 .delete(&id)
                 .await
-                .map(|report| json!({"kept":report.kept.len()}));
-            state.stop_playback(Some(std::slice::from_ref(&id))).await;
-            deleted
+                .map(|report| json!({"kept":report.kept.len()}))
         }
         _ => return Ok(json!({"error":"不支持的操作。"})),
     };

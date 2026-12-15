@@ -61,6 +61,9 @@ impl Drive for Fixture {
             ])
         })
     }
+    fn free_space<'a>(&'a self, _: &'a [u8]) -> Remote<'a, u64> {
+        Box::pin(async move { Ok(1_000_000) })
+    }
     fn access<'a>(&'a self, _: &'a [u8], locator: &'a str) -> Remote<'a, Access> {
         Box::pin(async move {
             if self.denied.load(Ordering::SeqCst) {
@@ -73,7 +76,6 @@ impl Drive for Fixture {
                 version: [7; 32],
                 bytes: self.size,
                 direct: !locator.ends_with("copy.bin"),
-                free: Some(1000000),
             })
         })
     }

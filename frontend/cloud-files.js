@@ -18,6 +18,7 @@ export function installDrive(desktop, manage) {
   const provider = get('provider');
   for (const [id, name] of Object.entries(cloudNames)) provider.add(new Option(name, id));
   let options, group, busy, retry, folders, rows, selected, errors;
+  let unconfirmed = null;
   const status = message => { get('status').textContent = message; };
   let accountRequest = 0;
   let openEpoch = 0;
@@ -31,16 +32,17 @@ export function installDrive(desktop, manage) {
   }
 
   function controls() {
-    for (const id of ['provider', 'account', 'manage', 'code', 'load', 'strategy']) get(id).disabled = busy || retry;
-    get('browser').inert = busy;
+    const locked = busy || retry || Boolean(unconfirmed);
+    for (const id of ['provider', 'account', 'manage', 'code', 'load', 'strategy']) get(id).disabled = locked;
+    get('browser').inert = busy || Boolean(unconfirmed);
     get('close').disabled = busy;
-    get('back').disabled = retry || !folders.length;
+    get('back').disabled = locked || !folders.length;
     get('load').disabled ||= !get('account').value;
-    get('tree').disabled = retry || !group;
-    get('submit').textContent = options.task ? '核对并切换账号' : retry ? '重试未接收项' : '开始下载';
+    get('tree').disabled = locked || !group;
+    get('submit').textContent = options.task ? '核对并切换账号' : unconfirmed ? '核对原提交' : retry ? '重试未接收项' : '开始下载';
     const files = [...selected.values()].filter(item => !item.folder);
     get('submit').disabled = busy || !get('account').value || (!options.task && (!files.length || files.length > 10000));
-    for (const id of ['all', 'invert']) get(id).disabled = retry;
+    for (const id of ['all', 'invert']) get(id).disabled = locked;
     const size = files.reduce((sum, file) => sum + file.bytes, 0);
     get('size').textContent = `已选 ${files.length} 项 · ${bytes(size)}`;
   }
@@ -55,7 +57,7 @@ export function installDrive(desktop, manage) {
       const check = document.createElement('input');
       check.type = 'checkbox';
       check.checked = selected.has(file.id);
-      check.disabled = retry;
+      check.disabled = retry || Boolean(unconfirmed);
       check.addEventListener('change', () => {
         if (file.folder) return load(file.id, true, check.checked);
         if (check.checked) selected.set(file.id, file);
@@ -66,6 +68,7 @@ export function installDrive(desktop, manage) {
       name.textContent = file.path.join('/') + (file.folder ? '/' : '');
       if (file.folder) {
         name.type = 'button';
+        name.disabled = retry || Boolean(unconfirmed);
         name.className = 'link-btn';
         name.onclick = () => load(file.id);
         check.setAttribute('aria-label', `递归选择 ${name.textContent}`);
@@ -90,7 +93,11 @@ export function installDrive(desktop, manage) {
       if (response.error) status(response.error);
       else update(response);
     } catch {
-      if (epoch === openEpoch && dialog.open) status('未能确认操作结果，请使用原请求重试。');
+      if (epoch === openEpoch && dialog.open) {
+        // 通信中断或回执校验失败时，服务端可能已经接收部分条目。
+        if (request.action === 'submit') unconfirmed = request;
+        status('未能确认操作结果，请使用原请求重试。');
+      }
     } finally {
       busy = false;
       if (epoch === openEpoch && dialog.open) render();
@@ -104,12 +111,14 @@ export function installDrive(desktop, manage) {
     errors = new Map();
     rows = [];
     retry = false;
+    unconfirmed = null;
     get('search').value = get('type').value = '';
     status('');
     render();
   }
 
   function load(folder = null, recursive = false, select, back = false) {
+    if (unconfirmed || busy || retry) return;
     if (folder === null) reset();
     status('正在读取文件…');
     return run({ action: 'browse', account: get('account').value, text: options.text || '', code: get('code').value, folder, recursive }, response => {
@@ -194,15 +203,21 @@ export function installDrive(desktop, manage) {
     get('code').value = '';
   };
   get('submit').onclick = () => {
+    if (busy) return;
     if (options.task) {
       const { id, generation, group } = options.task;
       return run({ action: 'bind', id, generation, group, account: get('account').value }, () => { dialog.close(); options.done(); });
     }
     const files = [...selected.values()].filter(item => !item.folder);
-    const ids = files.map(file => file.id);
+    const request = unconfirmed ?? {
+      action: 'submit', group, ids: files.map(file => file.id),
+      strategy: options.text ? get('strategy').value : 'directOnly', directory: options.directory,
+    };
+    const { ids } = request;
     status(`正在提交 ${ids.length} 个文件…`);
-    run({ action: 'submit', group, ids, strategy: options.text ? get('strategy').value : 'directOnly', directory: options.directory }, response => {
+    return run(request, response => {
       const failed = response.items.filter(item => item.error);
+      unconfirmed = null;
       if (!failed.length) {
         dialog.close();
         options.done(response.items[0].task);

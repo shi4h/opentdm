@@ -308,7 +308,9 @@ impl Permit {
             w.entry.class == RequestClass::Data
                 && w.entry.scope.as_ref().is_some_and(|s| s.task != scope.task)
                 && state.rank(&w.entry, Some(self.id)).is_some()
-                && state.fair_rank(&w.entry, Some(self.id)) < current_rank
+                // 排除唯一连接后双方都为零占用，仍需在传输量子边界轮转。
+                // 已各有连接的任务保持严格比较，避免满载时反复重连。
+                && state.fair_rank(&w.entry, Some(self.id)) < current_rank.max(2)
         })
     }
     pub(super) fn backoff(&self, wait: Duration) {
@@ -332,9 +334,13 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.limiter.state.lock().unwrap();
-        state.active.remove(&self.id);
+        let released = state.active.remove(&self.id);
         state.waiting.retain(|w| w.id != self.id);
-        dispatch(&mut state);
+        let previous = released
+            .as_ref()
+            .filter(|entry| entry.class == RequestClass::Data)
+            .and_then(|entry| entry.scope.as_deref());
+        dispatch_after_release(&mut state, previous);
     }
 }
 impl Entry {
@@ -445,6 +451,11 @@ impl State {
     }
 }
 fn dispatch(state: &mut State) {
+    dispatch_after_release(state, None);
+}
+
+/// 空任务同分时先把刚释放的额度交给另一任务，避免原任务的排队区间立即抢回。
+fn dispatch_after_release(state: &mut State, mut previous: Option<&Scope>) {
     state
         .cooldown
         .retain(|_, (since, wait)| since.elapsed() < *wait);
@@ -454,11 +465,17 @@ fn dispatch(state: &mut State) {
             .iter()
             .enumerate()
             .filter_map(|(index, w)| state.rank(&w.entry, None).map(|rank| (index, rank)))
-            .min_by_key(|(_, rank)| *rank)
+            .min_by_key(|(index, rank)| {
+                let entry = &state.waiting[*index].entry;
+                let same_task = previous.zip(entry.scope.as_deref())
+                    .is_some_and(|(old, new)| old.task == new.task);
+                (*rank, *rank == 1 && !state.grants.is_multiple_of(8) && same_task)
+            })
         else {
             break;
         };
         let waiter = state.waiting.remove(index).unwrap();
+        previous = None;
         state.grants = state.grants.wrapping_add(1);
         state.active.insert(waiter.id, waiter.entry);
         let _ = waiter.ready.send(());
@@ -469,6 +486,37 @@ fn dispatch(state: &mut State) {
 mod tests {
     use super::*;
     use RequestClass::{Control, Data};
+
+    #[tokio::test]
+    async fn single_slot_rotates_between_playback_and_ordinary_tasks() {
+        for (host, service, account) in [(1, 4, 4), (4, 1, 4), (4, 4, 1)] {
+            let pool = RequestLimiter::default();
+            pool.configure(Limits {
+                host,
+                service,
+                account,
+                ..Default::default()
+            });
+            let cloud = Some(("drive".into(), "user".into()));
+            let normal = pool.scoped("normal".into(), cloud.clone(), false, 1);
+            let playing = pool.scoped("playing".into(), cloud, false, 2);
+            playing.playback(true);
+            let cancel = CancellationToken::new();
+            for (owner, waiting) in [(&normal, &playing), (&playing, &normal)] {
+                let permit = owner.acquire("h".into(), Data, &cancel).await.unwrap();
+                let sibling = owner.acquire("h".into(), Data, &cancel);
+                tokio::pin!(sibling);
+                assert!(futures_util::poll!(&mut sibling).is_pending());
+                let next = waiting.acquire("h".into(), Data, &cancel);
+                tokio::pin!(next);
+                assert!(futures_util::poll!(&mut next).is_pending());
+                assert!(permit.congested());
+                drop(permit);
+                assert!(futures_util::poll!(&mut sibling).is_pending());
+                assert!(futures_util::poll!(&mut next).is_ready());
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn scheduling_shared_cloud_pools_release_and_respect_retry_after() {
