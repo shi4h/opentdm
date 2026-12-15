@@ -575,7 +575,10 @@ function updateStandardCard(card, task) {
     if (task.group && ['paused', 'failed'].includes(task.state)) {
       actions.append(makeActionButton({
         icon: 'link', title: '切换网盘账号', disabled: locked,
-        onClick: () => openDrive({ task: standardTaskById(task.id), done: () => { showFeedback('账号已核对，请继续或重试任务。', false); refresh(); } }),
+        onClick: () => {
+          const current = standardTaskById(task.id);
+          if (current) openDrive({ task: current, done: () => { showFeedback('账号已核对，请继续或重试任务。', false); refresh(); } });
+        },
       }));
     }
     if (task.canRenew) {
@@ -905,7 +908,7 @@ function render() {
   }
 
   const disableAdd = !available || snapshot.closing || Boolean(snapshot.storageError);
-  for (const id of ['add', 'empty-add', 'empty-torrent', 'settings-open']) {
+  for (const id of ['add', 'empty-add', 'empty-torrent', 'settings-open', 'history-open']) {
     const el = document.querySelector(`#${id}`);
     if (el) setProperty(el, 'disabled', disableAdd);
   }
@@ -988,7 +991,7 @@ const playback = installPlayback(desktop.playback, showFeedback, {
 });
 settingsModal = installHFCredentials({
   playback,
-  openSchedule: installScheduling(desktop.scheduling, showFeedback),
+  openSchedule: installScheduling(desktop.scheduling, showFeedback, () => snapshot.closing || !available),
   openCloud,
   read: desktop.readHfCredentialStatus,
   save: token => desktop.saveHfToken({ token }),

@@ -23,6 +23,9 @@ test('播放历史仅保留文件定位与续播字段，拒绝越界位置与�
   assert.throws(() => history(Array(51).fill(item)), BridgeError);
   assert.throws(() => playback({ error: '', position: -1 }, { action: 'position' }), BridgeError);
   assert.equal(clock(3723456), '1:02:03');
+  assert.equal(clock(NaN), '--:--');
+  assert.equal(clock(Infinity), '--:--');
+  assert.equal(clock(-1), '--:--');
 });
 
 test('下载失败、续播跳转和提前结束时保留最后有效位置，正常播完才清零', () => {

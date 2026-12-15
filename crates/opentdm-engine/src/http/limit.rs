@@ -251,6 +251,9 @@ impl RequestLimiter {
         // 令牌覆盖排队、重定向的一跳及整个响应。等待计时只在服务端要求退避时启用。
         loop {
             let updated = self.timer.notified();
+            tokio::pin!(updated);
+            // 先注册再读冷却，避免解锁后、进入 select! 前漏掉 backoff 的 notify_waiters。
+            updated.as_mut().enable();
             let delay = key.as_ref().and_then(|key| {
                 let state = self.state.lock().unwrap();
                 if state.active.contains_key(&permit.id) {
@@ -280,7 +283,7 @@ impl RequestLimiter {
     }
 }
 impl Permit {
-    /// 只有释放本次响应能让其他任务取得进展，或本任务已经超窗时才重连。
+    /// 只有释放本次响应能让更高优先权/更少占用的其他任务取得进展，或本任务已经超窗时才重连。
     pub(crate) fn congested(&self) -> bool {
         let Some(scope) = &self.limiter.scope else {
             return false;
@@ -294,12 +297,19 @@ impl Permit {
                     && entry.scope.as_ref().is_some_and(|s| s.task == scope.task)
             })
             .count();
-        active > state.window(scope)
-            || state.waiting.iter().any(|w| {
-                w.entry.class == RequestClass::Data
-                    && w.entry.scope.as_ref().is_some_and(|s| s.task != scope.task)
-                    && state.rank(&w.entry, Some(self.id)).is_some()
-            })
+        if active > state.window(scope) {
+            return true;
+        }
+        let Some(current) = state.active.get(&self.id) else {
+            return false;
+        };
+        let current_rank = state.fair_rank(current, Some(self.id));
+        state.waiting.iter().any(|w| {
+            w.entry.class == RequestClass::Data
+                && w.entry.scope.as_ref().is_some_and(|s| s.task != scope.task)
+                && state.rank(&w.entry, Some(self.id)).is_some()
+                && state.fair_rank(&w.entry, Some(self.id)) < current_rank
+        })
     }
     pub(super) fn backoff(&self, wait: Duration) {
         let mut state = self.limiter.state.lock().unwrap();
@@ -350,6 +360,28 @@ impl State {
             limit = limit.min(4);
         }
         limit.max(1) as usize
+    }
+    fn fair_rank(&self, entry: &Entry, exclude: Option<u64>) -> usize {
+        let Some(scope) = &entry.scope else {
+            return 1;
+        };
+        let task = self
+            .active
+            .iter()
+            .filter(|(id, other)| {
+                Some(**id) != exclude
+                    && other.class == RequestClass::Data
+                    && other.scope.as_ref().is_some_and(|s| s.task == scope.task)
+            })
+            .count();
+        let weight = self.feedback.get(&scope.task).map_or(2, |f| {
+            if f.playback {
+                6
+            } else {
+                1 + f.priority.min(2) as usize
+            }
+        });
+        1 + task * 6 / weight
     }
     fn rank(&self, entry: &Entry, exclude: Option<u64>) -> Option<usize> {
         let host = self.limits.host as usize;

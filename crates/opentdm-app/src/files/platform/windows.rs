@@ -29,6 +29,7 @@ pub(in crate::files) fn open_root(root: &str) -> Result<File> {
 pub(in crate::files) enum OpenKind {
     InspectTarget,
     PublishedRead,
+    SharedRead,
     Directory,
     NewWork,
     NewDirectory,
@@ -65,6 +66,14 @@ pub(in crate::files) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) 
             nt::FILE_OPEN,
             nt::FILE_NON_DIRECTORY_FILE,
             Operation::Inspect,
+        ),
+        // 媒体只读访问允许并发读取且不阻塞恢复写入或清理，调用方仍须核验文件身份。
+        OpenKind::SharedRead => (
+            win::FILE_GENERIC_READ,
+            win::FILE_SHARE_READ | win::FILE_SHARE_WRITE | win::FILE_SHARE_DELETE,
+            nt::FILE_OPEN,
+            nt::FILE_NON_DIRECTORY_FILE,
+            Operation::Read,
         ),
         OpenKind::InspectTarget => (
             win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE,

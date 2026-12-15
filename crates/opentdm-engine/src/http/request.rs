@@ -191,6 +191,19 @@ impl Transport {
                 if url.scheme() == "https" && next.scheme() != "https" {
                     return Err(Error::new(Stage::Headers, Failure::Redirect).into());
                 }
+                // 公网 HTTPS 来源（如网盘签名链接）不允许被重定向至 IP 字面量或本地/内网保留域名。
+                if url.scheme() == "https" && url.domain().is_some() {
+                    let allowed = next.domain().is_some_and(|host| {
+                        let host = host.trim_end_matches('.').to_ascii_lowercase();
+                        host != "localhost"
+                            && !host.ends_with(".localhost")
+                            && !host.ends_with(".local")
+                            && !host.ends_with(".internal")
+                    });
+                    if !allowed {
+                        return Err(Error::new(Stage::Headers, Failure::Redirect).into());
+                    }
+                }
                 // 跳转先归还当前主机额度，下一跳按目标来源重新决定认证头。
                 drop(response);
                 drop(permit);

@@ -70,24 +70,26 @@ impl HttpEngine {
     /// GET 单字节探测实际范围和版本，错误有界重试；200 响应不下载整文件来探测能力。
     pub async fn probe(&self, raw: &str, cancel: &CancellationToken) -> Result<Source> {
         let url = parse_url(raw)?;
-        self.probe_with(url, None, cancel).await
+        self.probe_with(url, None, None, cancel).await
     }
     /// 通用探测与固定来源探测共用范围校验和有界重试。
     async fn probe_with(
         &self,
         url: reqwest::Url,
         session: Option<&hf::Session>,
+        cloud: Option<&cloud::Session>,
         cancel: &CancellationToken,
     ) -> Result<Source> {
         let mut retry = RetryState::new(0);
         loop {
             retry.attempts += 1;
-            match self.probe_once(url.clone(), session, None, cancel).await {
+            match self.probe_once(url.clone(), session, cloud, cancel).await {
                 Ok(source) => return Ok(source),
                 Err(failure) => {
                     if !retry::retryable(failure.error.failure) {
                         return Err(retry.error(failure.error.stage, failure.error.failure));
                     }
+                    self.transport.limiter.error();
                     retry.failed(
                         failure.error.failure,
                         0,

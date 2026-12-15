@@ -18,7 +18,9 @@ impl CloudService {
             session,
             http: client()?,
         };
-        let info = api.xl("/about", &[], None).await?;
+        let info = tokio::time::timeout(Duration::from_secs(30), api.xl("/about", &[], None))
+            .await
+            .map_err(|_| CloudError::Retry)??;
         // 服务端接受会话后，用该会话主体补齐仅返回配额的 about 响应。
         let uid = text(&info["user"]["id"])
             .or_else(|_| text(&info["user_id"]))
@@ -28,13 +30,16 @@ impl CloudService {
                     .access
                     .split('.')
                     .nth(1)
-                    .ok_or(CloudError::LoginRequired)?;
+                    .ok_or(CloudError::LoginRequired)?
+                    .trim_end_matches('=');
                 let bytes = URL_SAFE_NO_PAD
                     .decode(payload)
                     .map_err(|_| CloudError::LoginRequired)?;
                 let claims: Value =
                     serde_json::from_slice(&bytes).map_err(|_| CloudError::LoginRequired)?;
-                text(&claims["sub"]).or_else(|_| text(&claims["user_id"]))
+                text(&claims["sub"])
+                    .or_else(|_| text(&claims["user_id"]))
+                    .map_err(|_| CloudError::LoginRequired)
             })?;
         let name = text(&info["name"])
             .or_else(|_| text(&info["user"]["name"]))
@@ -74,10 +79,10 @@ impl Api {
             ("limit", "100"),
         ];
         let data = self.xl("/share", &query, None).await?;
-        if data["share_status"].as_str().is_some_and(|s| {
-            matches!(s, "PASS_CODE_NEED" | "PASS_CODE_EMPTY" | "PASS_CODE_ERROR")
-                || s.contains("EXPIRED")
-        }) {
+        if data["share_status"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("OK"))
+        {
             return Err(CloudError::Permission);
         }
         Ok(data)
@@ -125,6 +130,9 @@ impl Api {
     ) -> Outcome<String> {
         let folder = json!({"kind":"drive#folder","parent_id":"","name":intent.directory});
         let data = self.xl("/files", &[], Some(folder)).await?;
+        if data["exist"] == true || data["file"]["exist"] == true {
+            return Err(CloudError::Review);
+        }
         let parent = text(&data["file"]["id"]).or_else(|_| text(&data["id"]))?;
         let body = json!({"share_id":loc.share,"pass_code":loc.code,"pass_code_token":token,
             "parent_id":parent,"ancestor_ids":[],"file_ids":[loc.fid],"specify_parent_id":true});

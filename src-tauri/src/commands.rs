@@ -142,10 +142,10 @@ pub async fn control_tasks(
     request: BatchControlRequest,
     app: tauri::AppHandle,
 ) -> Result<Value, DesktopError> {
-    if matches!(request.action, tasks::ControlAction::Remove) {
-        app.state::<DesktopState>()
-            .stop_playback(Some(&request.ids))
-            .await;
+    let removing = matches!(request.action, tasks::ControlAction::Remove)
+        .then(|| request.ids.clone());
+    if let Some(ids) = &removing {
+        app.state::<DesktopState>().stop_playback(Some(ids)).await;
     }
     let result = known(
         app.state::<DesktopState>()
@@ -153,6 +153,10 @@ pub async fn control_tasks(
             .control_batch(request)
             .await,
     )?;
+    // 提交删除后再检查一次，关闭删除入库与并发起播之间的窗口期。
+    if let Some(ids) = &removing {
+        app.state::<DesktopState>().stop_playback(Some(ids)).await;
+    }
     let _ = app.emit_to("main", "downloads:changed", ());
     Ok(match result {
         Ok(r) => json!(r),
@@ -453,6 +457,9 @@ pub async fn cloud_files(
     request: CloudFiles,
     state: tauri::State<'_, DesktopState>,
 ) -> Result<Value, DesktopError> {
+    if state.closing.load(Ordering::Acquire) {
+        return Ok(json!({"error":"应用正在关闭。"}));
+    }
     let work = state
         .service
         .lock()
@@ -469,9 +476,15 @@ pub async fn cloud_files(
                 match provider.unwrap_or(Provider::Quark) {
                     Provider::Quark => state.cloud.quark_login(challenge).await,
                     Provider::Aliyun => state.cloud.aliyun_login(challenge).await,
-                    provider => crate::cloud_login::authorize(&app, &state.cloud, provider)
-                        .await
-                        .map(|_| json!({"state":"done"})),
+                    provider => crate::cloud_login::authorize(
+                        &app,
+                        &state.cloud,
+                        provider,
+                        &state.webview_directory,
+                        &state.cloud_login,
+                    )
+                    .await
+                    .map(|_| json!({"state":"done"})),
                 }
             }
             CloudFiles::Browse(input) => state.cloud.browse(input).await.map(|list| json!(list)),

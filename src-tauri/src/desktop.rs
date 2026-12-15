@@ -58,6 +58,7 @@ pub struct DesktopState {
     pub cloud: opentdm_app::metadata::cloud::CloudService,
     pub playback: tokio::sync::Mutex<Option<crate::playback::Playing>>,
     pub playback_flush: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    pub cloud_login: tokio::sync::Mutex<()>,
     pub torrent: Mutex<Option<Vec<u8>>>,
     bt_stop: tokio::sync::Mutex<Option<tokio::task::JoinHandle<opentdm_app::bt::Result<()>>>>,
     pub prompting: AtomicBool,
@@ -96,6 +97,7 @@ impl DesktopState {
             cloud,
             playback: Default::default(),
             playback_flush: Default::default(),
+            cloud_login: Default::default(),
             torrent: Mutex::new(None),
             bt_stop: Default::default(),
             prompting: AtomicBool::new(false),
@@ -279,6 +281,7 @@ async fn save_and_close(app: AppHandle, owner: isize) {
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), receiver).await;
         state.playback_flush.lock().await.take();
         if matches!(result, Ok(Ok(false))) {
+            state.closing.store(false, Ordering::Release);
             state.prompting.store(false, Ordering::Release);
             let _ = app.emit_to("main", "downloads:shutdown", "saveFailed");
             return;

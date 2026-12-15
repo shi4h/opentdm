@@ -20,6 +20,9 @@ export function installPlayback(call, notify, tasks) {
   let choice = 0;
   let configured;
   let launching = false;
+  let configuring = false;
+  let configSerial = 0;
+  let historySerial = 0;
 
   async function invoke(request) {
     const result = await call(request);
@@ -33,11 +36,21 @@ export function installPlayback(call, notify, tasks) {
     external.disabled = internal.disabled || !configured?.player;
     files.disabled = launching || files.options.length < 2;
     stop.disabled = launching;
-    element('play-choose').disabled = launching;
+    element('play-choose').disabled = launching || configuring;
+    const settingsChoose = element('player-choose');
+    if (settingsChoose) settingsChoose.disabled = configuring;
   }
   async function configure(choose = false) {
+    if (choose && configuring) return;
+    const serial = ++configSerial;
+    if (choose) {
+      configuring = true;
+      buttons();
+    }
     try {
-      configured = await invoke({ action: choose ? 'choose' : 'status' });
+      const result = await invoke({ action: choose ? 'choose' : 'status' });
+      if (serial !== configSerial) return;
+      configured = result;
       for (const label of document.querySelectorAll('[data-player-path]')) {
         label.textContent = configured.player || '请选择本机播放器程序';
       }
@@ -46,13 +59,21 @@ export function installPlayback(call, notify, tasks) {
         ? '此外部播放器从头播放。续播位置由内置播放器记录。' : '';
       buttons();
     } catch (error) {
-      const label = dialog.open ? message : element('player-path');
-      label.textContent = error.message;
+      if (serial !== configSerial) return;
+      const label = dialog.open ? message : choose ? element('player-path') : null;
+      if (label) label.textContent = error.message;
+    } finally {
+      if (choose) {
+        configuring = false;
+        buttons();
+      }
     }
   }
 
   async function selected() {
     if (!target || !files.options.length) return;
+    const option = files.selectedOptions[0];
+    if (!option) return;
     const serial = ++choice;
     const index = files.value === '' ? null : Number(files.value);
     const { id, generation } = target;
@@ -62,7 +83,9 @@ export function installPlayback(call, notify, tasks) {
     try {
       const { position } = await invoke({ action: 'position', id, generation, index });
       if (serial !== choice) return;
-      target = { id, generation, index, name: files.selectedOptions[0].textContent };
+      const currentOption = files.selectedOptions[0];
+      if (!currentOption) return;
+      target = { id, generation, index, name: currentOption.textContent };
       resume.checked = position > 0;
       element('play-resume').hidden = !position;
       element('play-resume').querySelector('span').textContent = `从 ${clock(position)} 继续播放`;
@@ -100,7 +123,9 @@ export function installPlayback(call, notify, tasks) {
         : [{ name: task.filename, index: '' }];
       if (current !== revision) return;
       for (const item of choices) files.add(new Option(item.name, String(item.index)));
-      if (file !== null) files.value = String(file);
+      if (file !== null && choices.some(item => String(item.index) === String(file))) {
+        files.value = String(file);
+      }
       if (!choices.length) message.textContent = '已选文件中没有可播放的音视频。';
       else if (['paused', 'failed'].includes(task.state)) message.textContent = '可播放已下载的部分，遇到缺口时请继续下载。';
       await Promise.all([configure(), selected()]);
@@ -108,11 +133,13 @@ export function installPlayback(call, notify, tasks) {
   }
 
   element('history-open').addEventListener('click', async () => {
+    const serial = ++historySerial;
     const list = element('history-list');
     list.textContent = '正在读取…';
     history.showModal();
     try {
       const result = await invoke({ action: 'history' });
+      if (serial !== historySerial || !history.open) return;
       list.textContent = result.history.length ? '' : '暂无播放记录';
       for (const item of result.history) {
         const button = document.createElement('button');
@@ -127,25 +154,36 @@ export function installPlayback(call, notify, tasks) {
           const bt = item.index !== null;
           const task = tasks.lookup(item.id, bt);
           if (!task) { notify('请等待任务列表更新后重试。'); return; }
+          if (task.removing || task.state === 'removing' || task.state === 'queued') {
+            notify('任务尚未就绪或正在删除，请稍后重试。');
+            return;
+          }
           history.close();
           open(task, bt, item.index);
         });
         list.append(button);
       }
-    } catch (error) { list.textContent = error.message; }
+    } catch (error) {
+      if (serial === historySerial && history.open) list.textContent = error.message;
+    }
   });
   element('history-close').addEventListener('click', () => history.close());
+  history.addEventListener('close', () => { historySerial++; });
   element('play-choose').addEventListener('click', () => configure(true));
   element('play-close').addEventListener('click', () => { if (!launching) dialog.close(); });
   dialog.addEventListener('cancel', event => { if (launching) event.preventDefault(); });
   dialog.addEventListener('close', () => { revision++; choice++; target = undefined; });
   stop.addEventListener('click', async () => {
+    if (launching) return;
+    launching = true;
+    buttons();
     try {
       await viewer.close();
       await invoke({ action: 'stop' });
       dialog.close();
       notify('播放已结束。', false);
     } catch (error) { message.textContent = error.message; }
+    finally { launching = false; buttons(); }
   });
   external.addEventListener('click', () => start(false));
   internal.addEventListener('click', () => start(true));

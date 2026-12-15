@@ -151,9 +151,22 @@ pub async fn playback(
             else {
                 return Ok(error("播放会话已结束。"));
             };
-            let saved = sequence <= active.sequence || active.bookmark.save(position).await.is_ok();
+            let (saved, stale) = if sequence <= active.sequence {
+                (true, false)
+            } else {
+                match active.bookmark.save(position).await {
+                    Ok(()) => (true, false),
+                    Err(opentdm_app::media::Error::Changed) if exiting => (true, true),
+                    Err(_) => (false, false),
+                }
+            };
             if saved {
                 active.sequence = active.sequence.max(sequence);
+            }
+            if stale {
+                if let Some(ended) = current.take() {
+                    ended.session.close().await;
+                }
             }
             if exiting {
                 if let Some(ack) = state.playback_flush.lock().await.take() {

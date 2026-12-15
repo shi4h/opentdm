@@ -99,9 +99,14 @@ impl Vault {
         }
         #[cfg(windows)]
         {
+            let prefix: &[u8] = match self {
+                // 保持 bt_trackers 既有 v5 密文格式兼容，cloud 使用独立用途域标签隔离。
+                Self::Trackers => b"",
+                Self::Cloud => b"opentdm-v2-cloud:",
+            };
             super::protect(
                 plain,
-                &[space(db)?.as_slice(), id.as_bytes()].concat(),
+                &[prefix, space(db)?.as_slice(), id.as_bytes()].concat(),
                 true,
             )
         }
@@ -129,9 +134,13 @@ impl Vault {
         }
         #[cfg(windows)]
         {
+            let prefix: &[u8] = match self {
+                Self::Trackers => b"",
+                Self::Cloud => b"opentdm-v2-cloud:",
+            };
             super::protect(
                 &cipher,
-                &[space(db)?.as_slice(), id.as_bytes()].concat(),
+                &[prefix, space(db)?.as_slice(), id.as_bytes()].concat(),
                 false,
             )
         }

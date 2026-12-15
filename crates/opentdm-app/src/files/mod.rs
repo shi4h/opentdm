@@ -206,6 +206,37 @@ impl TargetDirectory {
         Ok(work)
     }
 
+    /// 供暂停/失败态媒体只读复用：共享读权限且不持独占写锁，仍完整核验目录、对象身份与边界。
+    pub(crate) fn read_work_at(
+        &self,
+        record: &WorkRecord,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<usize> {
+        validate_record(record)?;
+        if record.directory != *self.identity() {
+            return Err(Error::IdentityMismatch);
+        }
+        check_bounds(offset, bytes.len(), record.expected_size)?;
+        self.verify()?;
+        let file = platform::open_child(
+            self.handle(),
+            OsStr::new(&record.work_name),
+            platform::OpenKind::SharedRead,
+        )?;
+        let facts = platform::facts(&file, false)?;
+        if facts.identity != record.file {
+            return Err(Error::IdentityMismatch);
+        }
+        if facts.links != 1 {
+            return Err(Error::MultipleLinks);
+        }
+        if facts.size > record.expected_size {
+            return Err(Error::Bounds);
+        }
+        platform::read_at(&file, bytes, offset).map_err(|error| types::io_error(Operation::Read, error))
+    }
+
     /// 按已核实的目标卷计算当前用户可用空间。
     #[cfg(unix)]
     pub(crate) fn available_bytes(&self) -> Option<u64> {

@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const WEB: &str = "https://www.alipan.com/";
 const OPEN: &str = "https://openapi.alipan.com";
-const SHARE: &str = "https://api.aliyundrive.com";
+const SHARE: &str = "https://api.alipan.com";
 const QR_LIFETIME: Duration = Duration::from_secs(180);
 const MAX_QR_BYTES: usize = 128 * 1024;
 
@@ -67,7 +67,9 @@ async fn qr_image(http: &reqwest::Client, sid: &str) -> Outcome<String> {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     if !response.status().is_success()
-        || mime.and_then(|value| value.split(';').next()) != Some("image/jpeg")
+        || !mime
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("image/jpeg"))
     {
         return Err(CloudError::Retry);
     }
@@ -113,7 +115,9 @@ async fn exchange(http: &reqwest::Client, id: &str, code: &str, verifier: &str) 
     };
     session.login(
         text(&info["user_id"])?,
-        text(&info["name"]).or_else(|_| text(&info["nick_name"]))?,
+        text(&info["name"])
+            .or_else(|_| text(&info["nick_name"]))
+            .unwrap_or_else(|_| "阿里云盘用户".into()),
     )
 }
 pub(super) fn unix_seconds() -> Option<u64> {
@@ -203,8 +207,11 @@ impl Api {
         let mut request = self
             .http
             .post(format!("{base}{path}"))
-            .header("Referer", WEB)
-            .bearer_auth(&self.session.access);
+            .header("Referer", WEB);
+        // 换取公开分享令牌不需要用户鉴权，避免将开放平台访问令牌跨域名发送给无鉴权接口。
+        if path != "/v2/share_link/get_share_token" {
+            request = request.bearer_auth(&self.session.access);
+        }
         if !token.is_empty() {
             request = request.header("x-share-token", token);
         }
@@ -281,9 +288,28 @@ impl Api {
         let parent = text(&created["file_id"])?;
         let copy = json!({"share_id":loc.share,"file_id":loc.fid,"to_drive_id":self.session.drive,"to_parent_file_id":parent,"auto_rename":false});
         let batch = json!({"resource":"file","requests":[{"id":intent.id,"method":"POST","url":"/file/copy","headers":{"Content-Type":"application/json"},"body":copy}]});
-        let result = self.ali("/adrive/v4/batch", batch, token).await?;
+        let result = match self.ali("/adrive/v4/batch", batch, token).await {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = self
+                    .ali(
+                        "/adrive/v1.0/openFile/recyclebin/trash",
+                        json!({"drive_id":self.session.drive,"file_id":parent}),
+                        "",
+                    )
+                    .await;
+                return Err(error);
+            }
+        };
         let row = &result["responses"][0];
         if row["id"] != intent.id || !matches!(number(&row["status"]), Some(200..=299)) {
+            let _ = self
+                .ali(
+                    "/adrive/v1.0/openFile/recyclebin/trash",
+                    json!({"drive_id":self.session.drive,"file_id":parent}),
+                    "",
+                )
+                .await;
             return Err(CloudError::Review);
         }
         let id = text(&row["body"]["file_id"]).map_err(|_| CloudError::Review)?;

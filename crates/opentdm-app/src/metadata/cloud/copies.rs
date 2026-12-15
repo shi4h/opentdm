@@ -136,14 +136,14 @@ impl CloudService {
         let write = intent.clone();
         self.query(move |db| {
             let inserted = db.execute(
-                "INSERT INTO cloud_copies(id,task_id,provider,account,directory,version,bytes)
-                 SELECT ?1,t.id,a.provider,b.account,?4,t.source_identity,t.total_bytes
+                "INSERT INTO cloud_copies(id,task_id,provider,account,directory,version,bytes,retry_at)
+                 SELECT ?1,t.id,a.provider,b.account,?4,t.source_identity,t.total_bytes,?8
                  FROM tasks t JOIN cloud_bindings b ON t.id=b.task_id JOIN cloud_accounts a ON a.id=b.account
                  WHERE t.id=?2 AND b.account=?3 AND t.generation=?5 AND t.source_identity=?6 AND t.total_bytes=?7
                  AND t.state IN ('paused','failed','queued','downloading') AND NOT a.expired",
                 params![
                     write.id, task.task_id, write.account, write.directory,
-                    task.generation, write.version, write.bytes as i64,
+                    task.generation, write.version, write.bytes as i64, now() + 60,
                 ],
             )?;
             if inserted != 1 { return Err(Error::StaleGeneration); }
@@ -276,6 +276,10 @@ impl CloudService {
                 }
             }
             Ok(Lookup::Absent) => {}
+            Err(CloudError::LoginRequired) if !record.released && record.object.is_some() => {
+                // 账号过期时保留既有 owned 状态，允许用户查看并选择保留副本。
+                return Err(CloudError::LoginRequired);
+            }
             Err(error) => return Err(self.failure(&id, error).await),
         }
         self.forget(id).await?;

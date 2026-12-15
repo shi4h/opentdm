@@ -20,9 +20,18 @@ impl CloudService {
     }
 
     pub(super) async fn save_login(&self, provider: Provider, login: Login) -> Outcome<()> {
+        let mut name = String::new();
+        for ch in login.name.trim().chars().filter(|c| !c.is_control()) {
+            if name.len() + ch.len_utf8() > 128 {
+                break;
+            }
+            name.push(ch);
+        }
+        if name.is_empty() {
+            name.push_str("网盘用户");
+        }
         if !valid_text(&login.uid, 512)
-            || !valid_text(&login.name, 128)
-            || login.name.chars().any(char::is_control)
+            || !valid_text(&name, 128)
             || !(1..=65536).contains(&login.credential.len())
         {
             return Err(Error::InvalidInput.into());
@@ -35,7 +44,7 @@ impl CloudService {
                 "INSERT INTO cloud_accounts(id,provider,name,cipher,is_default)
                  VALUES(?1,?2,?3,?4,NOT EXISTS(SELECT 1 FROM cloud_accounts WHERE provider=?2 AND is_default))
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name,cipher=excluded.cipher,expired=0",
-                params![id, provider.name(), login.name, cipher],
+                params![id, provider.name(), name, cipher],
             )?;
             Ok(())
         }).await
@@ -140,12 +149,26 @@ impl CloudService {
         let _guard = self.operations.lock().await;
         self.query(move |db| {
             let tx = db.transaction()?;
+            let removed: Option<(String, bool)> = tx
+                .query_row(
+                    "SELECT provider,is_default FROM cloud_accounts WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
             tx.execute("DELETE FROM cloud_grants WHERE account=?1", [&id])?;
             tx.execute(
                 "UPDATE cloud_copies SET authorized=0 WHERE account=?1",
                 [&id],
             )?;
-            tx.execute("DELETE FROM cloud_accounts WHERE id=?1", [id])?;
+            tx.execute("DELETE FROM cloud_accounts WHERE id=?1", [&id])?;
+            if let Some((provider, true)) = removed {
+                tx.execute(
+                    "UPDATE cloud_accounts SET is_default=1
+                     WHERE rowid=(SELECT rowid FROM cloud_accounts WHERE provider=?1 ORDER BY expired,rowid LIMIT 1)",
+                    [provider],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })

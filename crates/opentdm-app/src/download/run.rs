@@ -430,7 +430,10 @@ async fn drive_range(context: &Drive, index: usize) -> Result<(), RunError> {
                     prefix = 0;
                     transfer.acknowledge_restart()?;
                 }
-                StreamEvent::Complete => return Ok(()),
+                StreamEvent::Complete => {
+                    context.live.finish_range(index);
+                    return Ok(());
+                }
             }
         }
     }

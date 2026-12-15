@@ -1,11 +1,15 @@
 use super::{Error, Media, Result, BUFFER_SIZE};
 use opentdm_engine::http::CancellationToken;
 use std::{
+    collections::VecDeque,
     io,
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -15,34 +19,54 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(15);
+const MAX_EMBEDDED_GAP_WAITERS: usize = 4;
+
+#[derive(Default)]
+struct FocusTracker {
+    next: u64,
+    requests: Vec<(u64, Option<usize>)>,
+}
 struct Endpoint {
     media: Media,
     host: String,
     path: String,
-    current: Mutex<u64>,
+    focus: Mutex<FocusTracker>,
+    gap_waiters: Mutex<VecDeque<CancellationToken>>,
+    active_connections: Arc<AtomicUsize>,
     embedded: bool,
 }
 pub(super) struct RequestGuard(Arc<Endpoint>, u64);
 impl RequestGuard {
     fn new(endpoint: Arc<Endpoint>) -> Self {
         let serial = {
-            let mut current = endpoint.current.lock().unwrap();
-            *current += 1;
-            *current
+            let mut tracker = endpoint.focus.lock().unwrap();
+            tracker.next += 1;
+            let serial = tracker.next;
+            tracker.requests.push((serial, None));
+            serial
         };
         Self(endpoint, serial)
     }
     pub(super) fn focus(&self, live: &super::Live, index: Option<usize>) {
-        let current = self.0.current.lock().unwrap();
-        if *current == self.1 {
-            live.focus(index);
-        }
+        let target = {
+            let mut tracker = self.0.focus.lock().unwrap();
+            if let Some((_, slot)) = tracker.requests.iter_mut().find(|(id, _)| *id == self.1) {
+                *slot = index;
+            }
+            tracker.requests.iter().rev().find_map(|(_, slot)| *slot)
+        };
+        live.focus(target);
     }
 }
 impl Drop for RequestGuard {
     fn drop(&mut self) {
+        let target = {
+            let mut tracker = self.0.focus.lock().unwrap();
+            tracker.requests.retain(|(id, _)| *id != self.1);
+            tracker.requests.iter().rev().find_map(|(_, slot)| *slot)
+        };
         if let Some(live) = self.0.media.live() {
-            self.focus(&live, None);
+            live.focus(target);
         }
     }
 }
@@ -77,7 +101,9 @@ impl Session {
             media,
             host,
             path: format!("/{}", uuid::Uuid::new_v4().simple()),
-            current: Mutex::new(0),
+            focus: Default::default(),
+            gap_waiters: Default::default(),
+            active_connections: Arc::new(AtomicUsize::new(0)),
             embedded,
         });
         let stop = CancellationToken::new();
@@ -128,6 +154,11 @@ impl Session {
             .stderr(Stdio::null());
         if super::mpv::supported(path) {
             super::mpv::prepare(&mut command, if resume { bookmark.position } else { 0 });
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
         }
         let mut child = command
             .arg(session.address())
@@ -138,23 +169,59 @@ impl Session {
             .take()
             .map(|pipe| tokio::spawn(super::mpv::track(pipe, bookmark)));
         let stop = session.stop.clone();
+        let active_connections = session.endpoint.active_connections.clone();
+        let is_mpv = tracking.is_some();
+        let launched = Instant::now();
         session.player = Some(tokio::spawn(async move {
+            let mut child = Some(child);
+            let mut idle_since: Option<Instant> = None;
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }).await;
+                        if let Some(mut proc) = child.take() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = proc.kill();
+                                let _ = proc.wait();
+                            }).await;
+                        }
                         break;
                     }
                     _ = sleep(Duration::from_millis(200)) => {
-                        if !matches!(child.try_wait(),Ok(None)) {stop.cancel(); break;}
+                        if let Some(proc) = child.as_mut() {
+                            match proc.try_wait() {
+                                Ok(None) => {}
+                                Ok(Some(status))
+                                    if !is_mpv
+                                        && status.success()
+                                        && launched.elapsed() < Duration::from_secs(3) =>
+                                {
+                                    // 单实例外部播放器转交地址后快速正常退出，保留服务至连接空闲回收。
+                                    child = None;
+                                    idle_since = Some(Instant::now());
+                                }
+                                _ => {
+                                    drop(child.take());
+                                    stop.cancel();
+                                    break;
+                                }
+                            }
+                        } else if active_connections.load(Ordering::Acquire) > 0 {
+                            idle_since = None;
+                        } else if idle_since
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            >= Duration::from_secs(30)
+                        {
+                            stop.cancel();
+                            break;
+                        }
                     }
                 }
             }
-            if let Some(handle) = tracking {
-                let _ = handle.await;
+            if let Some(mut handle) = tracking {
+                if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
+                    handle.abort();
+                }
             }
         }));
         Ok(session)
@@ -258,9 +325,24 @@ async fn fail(socket: &mut TcpStream, code: u16, size: u64) -> io::Result<()> {
     } else {
         String::new()
     };
-    socket.write_all(format!("HTTP/1.1 {code} Error\r\n{header}Connection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n").as_bytes()).await
+    let response = format!("HTTP/1.1 {code} Error\r\n{header}X-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n");
+    timeout(WAIT, socket.write_all(response.as_bytes())).await??;
+    Ok(())
+}
+struct ActiveConnection(Arc<AtomicUsize>);
+impl ActiveConnection {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result<()> {
+    let _active = ActiveConnection::new(endpoint.active_connections.clone());
     let size = endpoint.media.size;
     let req = match timeout(Duration::from_secs(3), request(&mut socket, &endpoint)).await {
         Ok(Ok(req)) => req,
@@ -276,9 +358,10 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
     } else {
         "200 OK".into()
     };
-    let headers = format!("HTTP/1.1 {span}\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",endpoint.media.mime,req.end-req.start);
+    let headers = format!("HTTP/1.1 {span}\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",endpoint.media.mime,req.end-req.start);
     if req.head {
-        return socket.write_all(headers.as_bytes()).await;
+        timeout(WAIT, socket.write_all(headers.as_bytes())).await??;
+        return Ok(());
     }
     let guard = RequestGuard::new(endpoint.clone());
     let mut at = req.start;
@@ -288,10 +371,32 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
             loop {
                 match endpoint.media.read(at, len, &guard).await {
                     Ok(bytes) if bytes.is_empty() => sleep(Duration::from_millis(80)).await,
+                    Err(Error::Finalizing) => return Ok(None),
                     // WebKit 会预读远端范围。遇到已暂停文件的缺口时保留可解码前缀，
-                    // 直到界面切换代次并关闭该连接。
-                    Err(Error::Gap) if endpoint.embedded => std::future::pending().await,
-                    result => return result,
+                    // 超出上限时驱逐最早挂起连接，避免耗尽全部并发槽。
+                    Err(Error::Gap) if endpoint.embedded => {
+                        struct DropCancel(CancellationToken);
+                        impl Drop for DropCancel {
+                            fn drop(&mut self) {
+                                self.0.cancel();
+                            }
+                        }
+                        let evict = DropCancel(CancellationToken::new());
+                        {
+                            let mut waiters = endpoint.gap_waiters.lock().unwrap();
+                            waiters.retain(|token| !token.is_cancelled());
+                            waiters.push_back(evict.0.clone());
+                            while waiters.len() > MAX_EMBEDDED_GAP_WAITERS {
+                                if let Some(oldest) = waiters.pop_front() {
+                                    oldest.cancel();
+                                }
+                            }
+                        }
+                        evict.0.cancelled().await;
+                        return Err(Error::Gap);
+                    }
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(error) => return Err(error),
                 }
             }
         };
@@ -302,13 +407,17 @@ async fn serve_one(mut socket: TcpStream, endpoint: Arc<Endpoint>) -> io::Result
             _ = sleep(WAIT), if !endpoint.embedded => Err(Error::Gap),
         };
         let bytes = match result {
-            Ok(bytes) => bytes,
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                sleep(Duration::from_millis(80)).await;
+                continue;
+            }
             _ if at != req.start => return Ok(()),
             Err(Error::Changed) => return fail(&mut socket, 410, size).await,
             _ => return fail(&mut socket, 503, size).await,
         };
         if at == req.start {
-            socket.write_all(headers.as_bytes()).await?;
+            timeout(WAIT, socket.write_all(headers.as_bytes())).await??;
         }
         timeout(WAIT, socket.write_all(&bytes)).await??;
         at += bytes.len() as u64;

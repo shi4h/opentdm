@@ -16,8 +16,13 @@ impl Signed {
             return None;
         }
         let url = Url::parse(raw).ok()?;
+        let domain = url.domain()?;
+        let host = domain.trim_end_matches('.').to_ascii_lowercase();
         if url.scheme() != "https"
-            || url.domain().is_none()
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
             || !url.username().is_empty()
             || url.password().is_some()
         {
@@ -35,11 +40,18 @@ impl Signed {
                 continue;
             }
             let value = personal::text(stamp).ok()?;
-            let seconds = value.parse::<i64>().ok().or_else(|| {
-                OffsetDateTime::parse(&value, &Rfc3339)
-                    .ok()
-                    .map(|t| t.unix_timestamp())
-            })?;
+            let seconds = value
+                .parse::<i64>()
+                .ok()
+                .or_else(|| {
+                    OffsetDateTime::parse(&value, &Rfc3339)
+                        .ok()
+                        .or_else(|| {
+                            let (date, clock) = value.split_once(' ')?;
+                            OffsetDateTime::parse(&format!("{date}T{clock}Z"), &Rfc3339).ok()
+                        })
+                        .map(|t| t.unix_timestamp())
+                })?;
             expiry = expiry.min(if seconds > 10_000_000_000 {
                 seconds / 1000
             } else {
@@ -51,7 +63,12 @@ impl Signed {
                 key.to_ascii_lowercase().as_str(),
                 "expires" | "expire" | "x-oss-expires-at"
             ) {
-                expiry = expiry.min(value.parse().ok()?);
+                let parsed: i64 = value.parse().ok()?;
+                expiry = expiry.min(if parsed > 10_000_000_000 {
+                    parsed / 1000
+                } else {
+                    parsed
+                });
             }
         }
         if expiry <= now + 15 {

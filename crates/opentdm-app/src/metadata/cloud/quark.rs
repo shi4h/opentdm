@@ -117,7 +117,15 @@ impl Api {
             {
                 if matches!(
                     key,
-                    "__pus" | "__puus" | "__kp" | "__kps" | "__ktd" | "__uid" | "__sid"
+                    "__pus"
+                        | "__puus"
+                        | "__kp"
+                        | "__kps"
+                        | "__ktd"
+                        | "__uid"
+                        | "__sid"
+                        | "ctoken"
+                        | "csrf"
                 ) {
                     self.cookies.insert(key.into(), v.into());
                 }
@@ -273,7 +281,10 @@ impl Api {
             }
             let finished = list.len() < 50;
             if let Some(id) = wanted {
-                if let Some(item) = list.iter_mut().find(|v| v["fid"] == id) {
+                if let Some(item) = list
+                    .iter_mut()
+                    .find(|v| string(&v["fid"]).ok().as_deref() == Some(id))
+                {
                     return Ok(vec![item.take()]);
                 }
             } else {
@@ -343,7 +354,10 @@ impl Api {
             .or_else(|| version(uc, result))
             .ok_or(CloudError::Changed)?;
         let size = number(&item["size"]).ok_or(CloudError::Changed)?;
-        if result["fid"].as_str().is_some_and(|f| f != loc.fid)
+        let result_fid = string(&result["fid"])
+            .or_else(|_| string(&result["file_id"]))
+            .ok();
+        if result_fid.as_deref().is_some_and(|f| f != loc.fid)
             || version(uc, result).is_some_and(|v| v != stable)
             || number(&result["size"]).is_some_and(|n| n != size)
         {
@@ -370,7 +384,9 @@ impl Api {
                 Some(json!({"file_path":[format!("/{}",intent.directory)],"namespace":"0"})),
             )
             .await?;
-        let parent = string(&data[0]["fid"]).map_err(|_| CloudError::Review)?;
+        let parent = string(&data[0]["fid"])
+            .or_else(|_| string(&data[0]["file_id"]))
+            .map_err(|_| CloudError::Review)?;
         let list = self.children("", "", &parent, None).await?;
         if list.len() != 1
             || version(self.uc, &list[0]) != Some(intent.version)
@@ -378,7 +394,7 @@ impl Api {
         {
             return Err(CloudError::Review);
         }
-        let fid = string(&list[0]["fid"])?;
+        let fid = string(&list[0]["fid"]).or_else(|_| string(&list[0]["file_id"]))?;
         if expected != format!("{parent}:{fid}") {
             return Err(CloudError::Review);
         }
@@ -406,6 +422,9 @@ impl Drive for Quark {
             let mut api = Api::new(self.uc, token)?;
             api.cookies.remove("__puus");
             api.call("config", &[], None).await?;
+            if api.cookies.get("__puus").is_none_or(String::is_empty) {
+                return Err(CloudError::LoginRequired);
+            }
             api.account(None).await
         })
     }
@@ -469,14 +488,23 @@ impl Drive for Quark {
                         stable = Some(link.version);
                         true
                     }
-                    Err(CloudError::DirectOnly) if !loc.share.is_empty() => false,
+                    // 分享项已确认可访问，直链接口被拒时降级走临时转存。
+                    Err(CloudError::DirectOnly | CloudError::Permission)
+                        if !loc.share.is_empty() =>
+                    {
+                        false
+                    }
                     Err(e) => return Err(e),
                 }
             };
             let free = if loc.share.is_empty() {
                 None
             } else {
-                let info = api.call("member", &[], None).await.unwrap_or(Value::Null);
+                let info = match api.call("member", &[], None).await {
+                    Ok(info) => info,
+                    Err(e @ (CloudError::LoginRequired | CloudError::Retry)) => return Err(e),
+                    Err(_) => Value::Null,
+                };
                 number(&info["total_capacity"])
                     .zip(number(&info["use_capacity"]).or_else(|| number(&info["used_capacity"])))
                     .map(|(all, used)| all.saturating_sub(used))
@@ -546,7 +574,7 @@ impl Drive for Quark {
                 "dir_init_lock":false
             });
             let folder = api.call("file", &[], Some(directory)).await?;
-            let parent = string(&folder["fid"])?;
+            let parent = string(&folder["fid"]).or_else(|_| string(&folder["file_id"]))?;
             let body = json!({
                 "fid_list":[loc.fid], "fid_token_list":[fid_token], "to_pdir_fid":parent,
                 "pwd_id":loc.share, "stoken":stoken, "pdir_fid":"0", "scene":"link"
@@ -582,12 +610,24 @@ impl Drive for Quark {
         object: Option<&'a str>,
     ) -> Remote<'a, Lookup> {
         Box::pin(async move {
-            // 保存回执丢失后，仅凭同目录同摘要无法证明创建归属。
-            let expected = object.ok_or(CloudError::Review)?;
-            Api::new(self.uc, token)?
-                .copy(intent, expected)
+            let mut api = Api::new(self.uc, token)?;
+            if let Some(expected) = object {
+                return api.copy(intent, expected).await.map(Lookup::Found);
+            }
+            // 未收到创建回执时先确认专用中转目录是否尚未创建，避免转存中断永久锁死任务。
+            match api
+                .call(
+                    "file/info/path_list",
+                    &[],
+                    Some(json!({"file_path":[format!("/{}",intent.directory)],"namespace":"0"})),
+                )
                 .await
-                .map(Lookup::Found)
+            {
+                Ok(data) if data.as_array().is_some_and(Vec::is_empty) => Ok(Lookup::Absent),
+                Ok(_) => Err(CloudError::Review),
+                Err(CloudError::Permission) => Ok(Lookup::Absent),
+                Err(e) => Err(e),
+            }
         })
     }
     fn remove_if_owned<'a>(&'a self, _: &'a [u8], _: &'a CopyReceipt) -> Remote<'a, ()> {
@@ -619,30 +659,42 @@ impl CloudService {
                 .get(format!("{CAS}getServiceTicketByQrcodeToken"))
                 .query(&params)
                 .query(&[("token", &current.token)]);
-            let status = api.send(request).await?;
+            let status = tokio::time::timeout(Duration::from_secs(30), api.send(request))
+                .await
+                .map_err(|_| CloudError::Retry)??;
             if number(&status["status"]) == Some(50004001) {
                 return Ok(json!({"state":"waiting"}));
             }
             if matches!(number(&status["status"]), Some(50004002 | 50004003)) {
+                *pending = None;
                 return Err(CloudError::LoginRequired);
+            }
+            if number(&status["status"]) != Some(2000000) {
+                return Err(CloudError::Retry);
             }
             if status["data"]["members"]["service_ticket"].is_null() {
                 return Ok(json!({"state":"waiting"}));
             }
             let ticket = string(&status["data"]["members"]["service_ticket"])?;
             *pending = None;
-            let login = api.account(Some(&ticket)).await?;
+            let login =
+                tokio::time::timeout(Duration::from_secs(30), api.account(Some(&ticket)))
+                    .await
+                    .map_err(|_| CloudError::Retry)??;
             let _guard = self.operations.lock().await;
             self.save_login(Provider::Quark, login).await?;
             return Ok(json!({"state":"done"}));
         }
+        *pending = None;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let request = api
             .client
             .get(format!("{CAS}getTokenForQrcodeLogin"))
             .query(&params)
             .query(&[("request_id", &id)]);
-        let response = api.send(request).await?;
+        let response = tokio::time::timeout(Duration::from_secs(30), api.send(request))
+            .await
+            .map_err(|_| CloudError::Retry)??;
         if number(&response["status"]) != Some(2000000) {
             return Err(CloudError::Retry);
         }

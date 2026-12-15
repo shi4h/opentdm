@@ -62,9 +62,14 @@ pub(super) fn root(provider: Provider, text: &str, code: &str) -> Outcome<String
     let from_url = Url::parse(&format!("{prefix}{query}"))
         .ok()
         .and_then(|url| {
-            url.query_pairs()
-                .find(|(k, _)| matches!(k.as_ref(), "pwd" | "passcode" | "pass_code"))
-                .map(|(_, v)| word(&v))
+            url.query_pairs().find_map(|(k, v)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "pwd" | "passcode" | "pass_code"
+                )
+                .then(|| word(&v))
+                .filter(|s| !s.is_empty())
+            })
         });
     loc.code = if !code.trim().is_empty() {
         code.trim().into()
@@ -72,10 +77,12 @@ pub(super) fn root(provider: Provider, text: &str, code: &str) -> Outcome<String
         from_url
             .or_else(|| {
                 ["提取码", "访问码", "密码"].iter().find_map(|key| {
-                    text.split_once(key).map(|(_, v)| {
-                        word(v.trim_start_matches(|c: char| {
+                    text.match_indices(key).find_map(|(index, _)| {
+                        let tail = &text[index + key.len()..];
+                        let extracted = word(tail.trim_start_matches(|c: char| {
                             c.is_whitespace() || matches!(c, ':' | '：' | '=')
-                        }))
+                        }));
+                        (!extracted.is_empty()).then_some(extracted)
                     })
                 })
             })

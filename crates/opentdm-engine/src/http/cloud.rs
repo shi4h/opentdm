@@ -47,9 +47,8 @@ impl HttpEngine {
             link: tokio::sync::RwLock::new(link),
         });
         let mut source = self
-            .probe_once(url, None, Some(&session), cancel)
-            .await
-            .map_err(|e| e.error)?;
+            .probe_with(url, None, Some(&session), cancel)
+            .await?;
         if source.size != size
             || (size > 0
                 && (!source.ranges || !matches!(source.validator, Some(Validator::Etag(_)))))

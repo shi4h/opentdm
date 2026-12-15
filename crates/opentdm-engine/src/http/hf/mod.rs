@@ -335,7 +335,7 @@ impl HttpEngine {
         let endpoint = id.file.endpoint(&self.hub.origin, &id.commit, false);
         let session = Arc::new(Session::new(id));
         let mut source = self
-            .probe_with(endpoint.clone(), Some(&session), cancel)
+            .probe_with(endpoint.clone(), Some(&session), None, cancel)
             .await?;
         if source.size != session.identity.size {
             return Err(Error::new(Stage::Headers, Failure::SourceChanged));

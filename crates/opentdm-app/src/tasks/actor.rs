@@ -778,12 +778,19 @@ impl Actor {
         }
         let pause = activity.pause || self.closing;
         let outcome = if pause {
-            // 只读恢复尚未改变持久暂停事实；取消这一准备无需重复 FULL 提交，更不能因新保存故障伪称失去旧断点。
-            if self.entries[&id].view.state == "paused" {
+            // 只读恢复尚未改变持久暂停或失败事实；取消准备无需覆盖原状态与诊断，更不能因新保存故障伪称失去旧断点。
+            if matches!(self.entries[&id].view.state.as_str(), "paused" | "failed") {
                 self.entries.get_mut(&id).unwrap().view.operation = None;
                 Ok(())
             } else {
-                self.persist_current(&id, "paused", None).await.map(|_| ())
+                let saved = self.persist_current(&id, "paused", None).await.map(|_| ());
+                if saved.is_err() && self.closing {
+                    self.close_failed = true;
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.view.operation = None;
+                    }
+                }
+                saved
             }
         } else {
             let queued = match result {

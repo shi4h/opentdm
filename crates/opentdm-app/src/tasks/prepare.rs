@@ -250,31 +250,51 @@ pub(crate) async fn probe_add(
 pub(crate) async fn verify_task(
     id: String,
     renewal: Option<RenewRequest>,
-    resources: Resources,
+    mut resources: Resources,
     cancel: CancellationToken,
 ) -> Result<Option<Box<metadata::SourceChange>>> {
     // 批量恢复的等待项可能在获得四路准备额度前被暂停或退出；取消后无需再读库或探测。
     cancelled(&cancel)?;
-    let task = resources.metadata.task_row(id)?.resolve().await?;
+    let task = resources.metadata.task_row(id.clone())?.resolve().await?;
     if let Some(request) = renewal {
         return verify_renewal(task, request, resources, cancel)
             .await
             .map(Box::new)
             .map(Some);
     }
-    let (_source, target) = source_and_target(&task, &resources, &cancel).await?;
-    if let Some(record) = task
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.work.clone())
-    {
-        tokio::task::spawn_blocking(move || target.reopen_work(record))
-            .await
-            .map_err(|_| ServiceError::new(ErrorCode::Internal))?
-            .map_err(file_error)?;
+    let cloud = metadata::cloud::Binding::provider(&task.source_locator)
+        .zip(task.cloud_account.clone())
+        .map(|(service, account)| (service.name().to_owned(), account));
+    let finish_scope = cloud.is_some();
+    if let Some((service, account)) = cloud {
+        let scoped = resources.http.limiter().scoped(
+            id.clone(),
+            Some((service, account)),
+            false,
+            task.priority,
+        );
+        resources.http = resources.http.with_limiter(scoped);
     }
-    cancelled(&cancel)?;
-    Ok(None)
+    let verified = async {
+        let (_source, target) = source_and_target(&task, &resources, &cancel).await?;
+        if let Some(record) = task
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.work.clone())
+        {
+            tokio::task::spawn_blocking(move || target.reopen_work(record))
+                .await
+                .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+                .map_err(file_error)?;
+        }
+        cancelled(&cancel)?;
+        Ok(None)
+    }
+    .await;
+    if finish_scope {
+        resources.http.limiter().finish(&id);
+    }
+    verified
 }
 
 /// 换链只做只读准备。旧地址可能已失效，所以只访问用户给出的候选地址。
@@ -451,6 +471,8 @@ pub(crate) async fn start_task(
         .begin_execution(id.clone(), generation, connections, upgrade)?
         .resolve()
         .await?;
+    resources.http.limiter().priority(&id, task.priority);
+    resources.ftp_pool.priority(&id, task.priority);
     let runtime = task
         .runtime
         .ok_or(ServiceError::new(ErrorCode::RecoveryUnavailable))?;

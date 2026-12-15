@@ -53,8 +53,7 @@ pub(super) async fn send(request: RequestBuilder, body: Option<Value>) -> Outcom
     let status = response.status().as_u16();
     match status {
         401 => return Err(CloudError::LoginRequired),
-        403 | 404 | 410 => return Err(CloudError::Permission),
-        200..=299 | 400 => (),
+        200..=299 | 400 | 403 | 404 | 410 => (),
         _ => return Err(CloudError::Retry),
     }
     let mut data = Vec::new();
@@ -64,18 +63,27 @@ pub(super) async fn send(request: RequestBuilder, body: Option<Value>) -> Outcom
         }
         data.extend_from_slice(&chunk);
     }
-    let result: Value = serde_json::from_slice(&data).map_err(|_| CloudError::Retry)?;
-    if number(&result["code"]).is_some_and(|code| code != 0) {
-        return Err(CloudError::Permission);
-    }
+    let result: Value = match serde_json::from_slice(&data) {
+        Ok(value) => value,
+        Err(_) if matches!(status, 403 | 404 | 410) => return Err(CloudError::Permission),
+        Err(_) => return Err(CloudError::Retry),
+    };
     let error = result["error"]
         .as_str()
         .or_else(|| result["code"].as_str())
         .unwrap_or_default();
+    // 先识别各家显式鉴权失效码（含迅雷 gRPC code=16 / unauthenticated），再归类为普通权限错误。
+    if matches!(
+        error,
+        "AccessTokenInvalid" | "AccessTokenExpired" | "invalid_grant" | "unauthenticated"
+    ) || number(&result["code"]) == Some(16)
+    {
+        return Err(CloudError::LoginRequired);
+    }
+    if matches!(status, 403 | 404 | 410) || number(&result["code"]).is_some_and(|code| code != 0) {
+        return Err(CloudError::Permission);
+    }
     match error {
-        "AccessTokenInvalid" | "AccessTokenExpired" | "invalid_grant" | "unauthenticated" => {
-            Err(CloudError::LoginRequired)
-        }
         "" | "0" if status < 400 => Ok(result),
         _ => Err(CloudError::Permission),
     }
@@ -268,11 +276,36 @@ impl Api {
     }
     async fn receipt(&self, intent: &CopyIntent, object: &str) -> Outcome<CopyReceipt> {
         let loc = copy_locator(object)?;
-        let (node, _) = self.file(&loc).await.map_err(|e| match e {
+        let root = Locator {
+            share: String::new(),
+            code: String::new(),
+            parent: "0".into(),
+            fid: "0".into(),
+        };
+        let (roots, _) = self.children(&root, None).await.map_err(|e| match e {
             CloudError::Changed | CloudError::Permission => CloudError::Review,
             _ => e,
         })?;
-        node.verify(intent).map_err(|_| CloudError::Review)?;
+        if !roots
+            .iter()
+            .any(|node| node.folder && node.id == loc.parent && node.name == intent.directory)
+        {
+            return Err(CloudError::Review);
+        }
+        let dir = Locator {
+            share: String::new(),
+            code: String::new(),
+            parent: "0".into(),
+            fid: loc.parent.clone(),
+        };
+        let (children, _) = self.children(&dir, None).await.map_err(|e| match e {
+            CloudError::Changed | CloudError::Permission => CloudError::Review,
+            _ => e,
+        })?;
+        if children.len() != 1 || children[0].id != loc.fid {
+            return Err(CloudError::Review);
+        }
+        children[0].verify(intent).map_err(|_| CloudError::Review)?;
         Ok(CopyReceipt {
             intent: intent.clone(),
             object_id: object.to_owned(),
@@ -352,15 +385,25 @@ impl Drive for Personal {
                 .lookup(token, locator, file.version, file.bytes, false);
             let direct = match api.resolve(&loc, &file, &share, hint).await {
                 Ok(_) => true,
-                Err(CloudError::DirectOnly) if !loc.share.is_empty() => false,
+                // 分享项已通过列表核实可访问；直链接口被拒时降级为需要转存而非阻断下载。
+                Err(CloudError::DirectOnly | CloudError::Permission) if !loc.share.is_empty() => {
+                    false
+                }
                 Err(e) => return Err(e),
             };
             let free = if loc.share.is_empty() {
                 None
-            } else if self.provider == Provider::Aliyun {
-                api.ali_free().await.ok()
             } else {
-                api.xl_free().await.ok()
+                let space = if self.provider == Provider::Aliyun {
+                    api.ali_free().await
+                } else {
+                    api.xl_free().await
+                };
+                match space {
+                    Ok(bytes) => Some(bytes),
+                    Err(e @ (CloudError::LoginRequired | CloudError::Retry)) => return Err(e),
+                    Err(_) => None,
+                }
             };
             Ok(Access {
                 version: file.version.ok_or(CloudError::Changed)?,
@@ -437,11 +480,25 @@ impl Drive for Personal {
         object: Option<&'a str>,
     ) -> Remote<'a, Lookup> {
         Box::pin(async move {
-            let id = object.ok_or(CloudError::Review)?;
-            Api::new(self.provider, token)?
-                .receipt(intent, id)
-                .await
-                .map(Lookup::Found)
+            let api = Api::new(self.provider, token)?;
+            if let Some(id) = object {
+                return api.receipt(intent, id).await.map(Lookup::Found);
+            }
+            // 未记录 object_id 时先确认专用中转目录是否尚未创建，避免转存中断永久锁死任务。
+            let root = Locator {
+                share: String::new(),
+                code: String::new(),
+                parent: "0".into(),
+                fid: "0".into(),
+            };
+            let (roots, _) = api.children(&root, None).await?;
+            if roots
+                .iter()
+                .any(|node| node.folder && node.name == intent.directory)
+            {
+                return Err(CloudError::Review);
+            }
+            Ok(Lookup::Absent)
         })
     }
     fn remove_if_owned<'a>(&'a self, _: &'a [u8], _: &'a CopyReceipt) -> Remote<'a, ()> {

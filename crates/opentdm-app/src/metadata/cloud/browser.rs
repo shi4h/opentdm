@@ -199,7 +199,10 @@ impl CloudService {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         while let Some((folder, path)) = queue.pop_front() {
-            if path.len() > 64 || !seen.insert(folder.clone()) {
+            let visit_key = Locator::parse(provider, &folder)
+                .map(|loc| format!("{}:{}", loc.share, loc.fid))
+                .unwrap_or_else(|_| folder.clone());
+            if path.len() > 64 || !seen.insert(visit_key) {
                 return Err(Error::InvalidInput.into());
             }
             let _guard = self.operations.lock().await;
@@ -229,10 +232,12 @@ impl CloudService {
                 if request.recursive && item.folder {
                     queue.push_back((item.locator.clone(), item.path.clone()));
                 }
-                browser.items.insert(item.id.clone(), item.clone());
-                if browser.items.len() > 20000 || items.len() >= 20000 {
+                if (!browser.items.contains_key(&item.id) && browser.items.len() >= 20000)
+                    || items.len() >= 20000
+                {
                     return Err(Error::Capacity.into());
                 }
+                browser.items.insert(item.id.clone(), item.clone());
                 items.push(item);
             }
         }
@@ -346,9 +351,6 @@ impl TaskClient {
         {
             return Err(Error::InvalidInput.into());
         }
-        browser
-            .selection
-            .get_or_insert((ids, request.directory.clone(), request.strategy));
         let root = request.directory.clone();
         let (target, mut free) = tokio::task::spawn_blocking(move || {
             let target = TargetDirectory::open(&root).map_err(|_| Error::InvalidInput)?;
@@ -357,6 +359,9 @@ impl TaskClient {
         })
         .await
         .map_err(|_| Error::InvalidState)??;
+        browser
+            .selection
+            .get_or_insert((ids, request.directory.clone(), request.strategy));
         let mut slots = self
             .cloud
             .query(|db| {
@@ -452,17 +457,29 @@ impl TaskClient {
                             parent.check_name(part)?;
                         }
                         parent.check_name(&checked)?;
+                        let mut created = Vec::new();
                         for part in path {
-                            parent = match parent.child_directory(&part, false) {
+                            let next = match parent.child_directory(&part, false) {
                                 Err(crate::files::Error::Io {
                                     kind: std::io::ErrorKind::NotFound,
                                     ..
-                                }) => parent.child_directory(&part, true)?,
+                                }) => {
+                                    let child = parent.child_directory(&part, true)?;
+                                    created.push((parent.clone(), part.clone(), child.identity().clone()));
+                                    child
+                                }
                                 result => result?,
                             };
+                            parent = next;
                             directory.push(part);
                         }
-                        parent.ensure_target_available(&checked)?;
+                        if let Err(error) = parent.ensure_target_available(&checked) {
+                            drop(parent);
+                            for (owner, name, id) in created.into_iter().rev() {
+                                let _ = owner.remove_owned_directory(&name, &id);
+                            }
+                            return Err(error);
+                        }
                         Ok::<_, crate::files::Error>((directory, parent.identity().clone()))
                     })
                     .await

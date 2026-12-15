@@ -22,9 +22,14 @@ export function installCloudPanel(desktop, closing) {
   let busy = false;
   let confirmation;
   let scan = 0;
+  let scanTimer = null;
 
   function stopScan() {
     scan++;
+    if (scanTimer !== null) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
     get('scan').hidden = true;
     get('qr').width = 0;
     get('qr-image').removeAttribute('src');
@@ -83,7 +88,9 @@ export function installCloudPanel(desktop, closing) {
           showScan(result);
           get('error').textContent = '';
         }
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await new Promise(resolve => {
+          scanTimer = setTimeout(() => { scanTimer = null; resolve(); }, 2000);
+        });
       }
     } catch {
       if (generation === scan) { stopScan(); get('error').textContent = '登录状态未确认，请刷新账号列表。'; }
@@ -91,6 +98,7 @@ export function installCloudPanel(desktop, closing) {
   }
 
   function confirm(request, message) {
+    if (request) stopScan();
     confirmation = request;
     get('prompt').textContent = message || '';
     get('confirm').hidden = !request;

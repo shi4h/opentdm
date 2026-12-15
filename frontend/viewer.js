@@ -1,6 +1,7 @@
 import { fileCategory } from './unified-model.js';
 
 export function clock(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '--:--';
   const seconds = Math.floor(ms / 1000);
   const pad = n => String(n).padStart(2, '0');
   const hours = Math.floor(seconds / 3600);
@@ -157,6 +158,7 @@ export function installViewer(invoke, notify, tasks) {
       item.rejected = task.generation;
       retry.hidden = false;
       status.textContent = error.message;
+      update();
     }
   }
 

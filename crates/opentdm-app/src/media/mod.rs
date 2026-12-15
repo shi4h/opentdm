@@ -19,17 +19,23 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Unavailable,
     Changed,
     Gap,
+    Finalizing,
     Player,
 }
 type Result<T> = std::result::Result<T, Error>;
 impl From<crate::metadata::Error> for Error {
-    fn from(_: crate::metadata::Error) -> Self {
-        Self::Unavailable
+    fn from(error: crate::metadata::Error) -> Self {
+        match error {
+            crate::metadata::Error::StaleGeneration | crate::metadata::Error::NotFound => {
+                Self::Changed
+            }
+            _ => Self::Unavailable,
+        }
     }
 }
 
@@ -146,8 +152,7 @@ impl Media {
             Source::Torrent(task) => task
                 .service
                 .media_block(&task.id, task.generation, task.index, offset, len)
-                .await
-                .ok_or(Error::Gap),
+                .await,
         }
     }
 }
@@ -194,7 +199,7 @@ impl Standard {
             return Ok(block.bytes);
         }
         if row.state == "finalizing" {
-            return Ok(Vec::new());
+            return Err(Error::Finalizing);
         }
         let completed = row.state == "completed";
         let length = if completed {
@@ -220,8 +225,7 @@ impl Standard {
                 file.seek(SeekFrom::Start(offset)).ok()?;
                 file.read_exact(&mut data).ok()?;
             } else {
-                let mut file = dir.reopen_work(record).ok()?;
-                let n = file.read_at(offset, &mut data).ok()?;
+                let n = dir.read_work_at(&record, offset, &mut data).ok()?;
                 if n == 0 {
                     return None;
                 }

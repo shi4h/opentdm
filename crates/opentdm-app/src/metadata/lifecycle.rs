@@ -246,6 +246,18 @@ impl MetadataClient {
             if !(1..=48).contains(&connections) || priority.is_some_and(|p| p > 2) {
                 return Err(Error::InvalidInput);
             }
+            if connections > 32 {
+                let is_cloud: Option<bool> = connection
+                    .query_row(
+                        "SELECT source_locator GLOB 'cloud-v1:*' FROM tasks WHERE id=?1",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if is_cloud == Some(false) {
+                    return Err(Error::InvalidInput);
+                }
+            }
             let changed = connection.execute(
                 "UPDATE tasks SET connections=?2, priority=coalesce(?3,priority)
                  WHERE id=?1 AND state IN ('paused','queued','downloading','failed')",

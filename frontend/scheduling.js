@@ -1,11 +1,13 @@
 import { scheduling } from './bridge/contracts.js';
 
-export function installScheduling(call, feedback) {
+export function installScheduling(call, feedback, isClosing = () => false) {
   const dialog = document.querySelector('#schedule-dialog');
   const form = document.querySelector('#schedule-form');
   const fields = document.querySelector('#schedule-fields');
   const error = document.querySelector('#schedule-error');
   const save = document.querySelector('#schedule-save');
+  const cancelBtn = document.querySelector('#schedule-cancel');
+  const closeBtn = document.querySelector('#schedule-x');
   let busy = false;
   function group(id, entries, min, max) {
     const row = document.querySelector(`#schedule-${id}`);
@@ -23,12 +25,12 @@ export function installScheduling(call, feedback) {
   group('limits', { host: '每台主机', perTask: '单个任务' }, 1, 48);
   group('rates', { downloadKib: '下载', uploadKib: 'BT 上传', writeKib: '磁盘写入' }, 0, 1048576);
   function close() { if (!busy) dialog.close(); }
-  document.querySelector('#schedule-cancel').onclick = close;
-  document.querySelector('#schedule-x').onclick = close;
+  cancelBtn.onclick = close;
+  closeBtn.onclick = close;
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
   async function update(config) {
     if (busy) return;
-    busy = fields.disabled = save.disabled = true;
+    busy = fields.disabled = save.disabled = cancelBtn.disabled = closeBtn.disabled = true;
     error.textContent = '';
     try {
       const result = await call({ config });
@@ -44,7 +46,9 @@ export function installScheduling(call, feedback) {
       fields.disabled = save.disabled = false;
     } catch {
       error.textContent = '调度设置未确认，请重新打开核对。';
-    } finally { busy = false; }
+    } finally {
+      busy = cancelBtn.disabled = closeBtn.disabled = false;
+    }
   }
   form.onsubmit = event => {
     event.preventDefault();
@@ -55,5 +59,5 @@ export function installScheduling(call, feedback) {
     try { update(scheduling(config)); }
     catch { error.textContent = '请输入范围内的整数，限速可填 0 或至少 16 KiB/s。'; }
   };
-  return () => { dialog.showModal(); update(null); };
+  return () => { if (isClosing()) return; dialog.showModal(); update(null); };
 }

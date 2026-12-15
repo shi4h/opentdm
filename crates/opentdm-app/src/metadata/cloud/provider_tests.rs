@@ -30,7 +30,11 @@ pub(super) fn respond(builder: reqwest::RequestBuilder) -> Outcome<reqwest::Resp
             assert_eq!(request.method(), reqwest::Method::POST);
         }
     } else {
-        assert_eq!(request.headers()["authorization"], "Bearer test");
+        if path != "/v2/share_link/get_share_token" {
+            assert_eq!(request.headers()["authorization"], "Bearer test");
+        } else {
+            assert!(request.headers().get("authorization").is_none());
+        }
         if path.ends_with("list_by_share") {
             assert_eq!(request.headers()["x-share-token"], "share");
         }

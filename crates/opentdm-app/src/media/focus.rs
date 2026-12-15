@@ -15,6 +15,8 @@ pub(crate) struct Live {
     focus: watch::Sender<Option<usize>>,
     // 已经拿到计划槽的区间。拖动时至多让出一个槽位。
     active: Mutex<Vec<usize>>,
+    // 已经完成的区间，防止迟到的焦点请求冻结剩余排队区间。
+    completed: Mutex<Vec<usize>>,
 }
 
 pub(crate) struct Registration {
@@ -40,6 +42,7 @@ impl Registry {
             plan,
             focus: watch::channel(None).0,
             active: Default::default(),
+            completed: Default::default(),
         });
         self.0.lock().unwrap().insert(id.to_owned(), live.clone());
         Registration {
@@ -54,12 +57,29 @@ impl Registry {
 }
 impl Live {
     pub fn focus(&self, index: Option<usize>) {
+        let index = index.filter(|i| !self.completed.lock().unwrap().contains(i));
         self.focus.send_if_modified(|current| {
             if *current == index {
                 return false;
             }
             *current = index;
             self.plan.playback(index.is_some());
+            true
+        });
+    }
+    pub fn finish_range(&self, index: usize) {
+        {
+            let mut completed = self.completed.lock().unwrap();
+            if !completed.contains(&index) {
+                completed.push(index);
+            }
+        }
+        self.focus.send_if_modified(|target| {
+            if *target != Some(index) {
+                return false;
+            }
+            *target = None;
+            self.plan.playback(false);
             true
         });
     }
@@ -78,7 +98,10 @@ impl Live {
         let Some(target) = requested else {
             return false;
         };
-        if target == index || !self.plan.resumable() {
+        if target == index
+            || !self.plan.resumable()
+            || self.completed.lock().unwrap().contains(&target)
+        {
             return false;
         }
         let active = self.active.lock().unwrap();

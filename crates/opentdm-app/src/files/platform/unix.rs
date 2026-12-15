@@ -62,6 +62,7 @@ pub(in crate::files) fn open_root(root: &str) -> Result<File> {
 pub(in crate::files) enum OpenKind {
     InspectTarget,
     PublishedRead,
+    SharedRead,
     Directory,
     NewWork,
     ExistingWork,
@@ -85,6 +86,12 @@ pub(in crate::files) fn open_child(parent: &File, name: &OsStr, kind: OpenKind) 
             OFlags::RDONLY | base,
             Mode::empty(),
             Operation::Inspect,
+            false,
+        ),
+        OpenKind::SharedRead => (
+            OFlags::RDONLY | base,
+            Mode::empty(),
+            Operation::Read,
             false,
         ),
         OpenKind::InspectTarget => {

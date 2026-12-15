@@ -27,8 +27,9 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
     document.body.append(document.querySelector('#connections-template').content.cloneNode(true));
     dialog = document.querySelector('#connections-dialog');
     input = document.querySelector('#task-connections-input');
-    document.querySelector('#connections-close').addEventListener('click', () => dialog.close());
-    document.querySelector('#connections-x')?.addEventListener('click', () => dialog.close());
+    document.querySelector('#connections-close').addEventListener('click', () => { if (!writing) dialog.close(); });
+    document.querySelector('#connections-x')?.addEventListener('click', () => { if (!writing) dialog.close(); });
+    dialog.addEventListener('cancel', event => { if (writing) event.preventDefault(); });
     dialog.addEventListener('close', () => { if (dialog.open) return; revision++; target = undefined; });
     document.querySelector('#connections-form').addEventListener('submit', save);
   }
@@ -40,7 +41,9 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
     revision++;
     input.max = task.provider ? 48 : 32;
     document.querySelector('#task-connections-max').textContent = `（1～${input.max}）`;
-    document.querySelector('#task-priority').value = task.priority ?? 1;
+    const priority = document.querySelector('#task-priority');
+    priority.value = task.priority ?? 1;
+    priority.disabled = false;
     input.value = task.connections ?? 8;
     input.disabled = false;
     input.removeAttribute('aria-invalid');
@@ -67,12 +70,14 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
     }
     const epoch = revision;
     const id = target;
+    const priority = document.querySelector('#task-priority');
     writing = true;
     input.disabled = true;
+    priority.disabled = true;
     document.querySelector('#connections-save').disabled = true;
     error.textContent = '';
     try {
-      const result = await call({ id, connections, priority: Number(document.querySelector('#task-priority').value) });
+      const result = await call({ id, connections, priority: Number(priority.value) });
       if (epoch === revision && dialog.open) {
         if (result.error) { error.textContent = result.error; input.setAttribute('aria-invalid', 'true'); }
         else dialog.close();
@@ -84,6 +89,7 @@ export function installConnectionsDialog({ call, isClosing, changed }) {
       writing = false;
       if (epoch === revision && dialog.open) {
         input.disabled = false;
+        priority.disabled = false;
         document.querySelector('#connections-save').disabled = false;
         if (error.textContent) input.focus();
       }

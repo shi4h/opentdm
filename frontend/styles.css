@@ -1310,7 +1310,7 @@ progress {
   background: var(--surface-subtle);
   border-radius: var(--radius-md);
 }
-#drive-rows label { display: flex; gap: 8px; align-items: center; padding: 5px; overflow-wrap: anywhere; }
+#drive-rows :is(label, .drive-folder-row) { display: flex; gap: 8px; align-items: center; padding: 5px; overflow-wrap: anywhere; }
 #drive-rows small { margin-left: auto; }
 #drive-status, #drive-directory { margin-top: 8px; overflow-wrap: anywhere; }
 .drive-group {

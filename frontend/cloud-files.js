@@ -20,7 +20,15 @@ export function installDrive(desktop, manage) {
   let options, group, busy, retry, folders, rows, selected, errors;
   const status = message => { get('status').textContent = message; };
   let accountRequest = 0;
+  let openEpoch = 0;
+  let manageListener = null;
   const visible = () => searchableFiles(rows, get('search').value, get('type').value);
+
+  function clearManageListener() {
+    if (!manageListener) return;
+    document.getElementById('cloud-dialog')?.removeEventListener('close', manageListener);
+    manageListener = null;
+  }
 
   function controls() {
     for (const id of ['provider', 'account', 'manage', 'code', 'load', 'strategy']) get(id).disabled = busy || retry;
@@ -42,7 +50,8 @@ export function installDrive(desktop, manage) {
     const list = get('rows');
     list.replaceChildren();
     for (const file of items) {
-      const row = document.createElement('label');
+      const row = document.createElement(file.folder ? 'div' : 'label');
+      if (file.folder) row.className = 'drive-folder-row';
       const check = document.createElement('input');
       check.type = 'checkbox';
       check.checked = selected.has(file.id);
@@ -56,6 +65,7 @@ export function installDrive(desktop, manage) {
       const name = document.createElement(file.folder ? 'button' : 'span');
       name.textContent = file.path.join('/') + (file.folder ? '/' : '');
       if (file.folder) {
+        name.type = 'button';
         name.className = 'link-btn';
         name.onclick = () => load(file.id);
         check.setAttribute('aria-label', `递归选择 ${name.textContent}`);
@@ -71,14 +81,20 @@ export function installDrive(desktop, manage) {
 
   async function run(request, update) {
     if (busy) return;
+    const epoch = openEpoch;
     busy = true;
     controls();
     try {
       const response = await desktop.cloudFiles(request);
+      if (epoch !== openEpoch || !dialog.open) return;
       if (response.error) status(response.error);
       else update(response);
-    } catch { status('未能确认操作结果，请使用原请求重试。'); }
-    finally { busy = false; render(); }
+    } catch {
+      if (epoch === openEpoch && dialog.open) status('未能确认操作结果，请使用原请求重试。');
+    } finally {
+      busy = false;
+      if (epoch === openEpoch && dialog.open) render();
+    }
   }
 
   function reset() {
@@ -145,8 +161,16 @@ export function installDrive(desktop, manage) {
   provider.onchange = accounts;
   get('account').onchange = () => options.task ? controls() : load();
   get('manage').onclick = () => {
-    document.getElementById('cloud-dialog').addEventListener('close', accounts, { once: true });
+    clearManageListener();
+    const cloudDialog = document.getElementById('cloud-dialog');
     manage();
+    if (cloudDialog?.open) {
+      manageListener = () => {
+        clearManageListener();
+        if (dialog.open) accounts();
+      };
+      cloudDialog.addEventListener('close', manageListener, { once: true });
+    }
   };
   get('load').onclick = () => load();
   get('tree').onclick = () => load(folders.at(-1) || '', true);
@@ -163,13 +187,17 @@ export function installDrive(desktop, manage) {
   };
   get('close').onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
-  dialog.onclose = () => { get('code').value = ''; };
+  dialog.onclose = () => {
+    openEpoch++;
+    accountRequest++;
+    clearManageListener();
+    get('code').value = '';
+  };
   get('submit').onclick = () => {
     if (options.task) {
       const { id, generation, group } = options.task;
       return run({ action: 'bind', id, generation, group, account: get('account').value }, () => { dialog.close(); options.done(); });
     }
-    retry = true;
     const files = [...selected.values()].filter(item => !item.folder);
     const ids = files.map(file => file.id);
     status(`正在提交 ${ids.length} 个文件…`);
@@ -180,6 +208,7 @@ export function installDrive(desktop, manage) {
         options.done(response.items[0].task);
         return;
       }
+      retry = true;
       errors = new Map(failed.map(item => [item.item, item.error]));
       rows = files.filter(file => errors.has(file.id));
       selected = new Map(rows.map(file => [file.id, file]));
@@ -188,6 +217,9 @@ export function installDrive(desktop, manage) {
     });
   };
   return input => {
+    if (!input || ('task' in input && !input.task)) return;
+    openEpoch++;
+    clearManageListener();
     options = input;
     provider.value = input.provider || input.task?.provider || provider.value;
     provider.hidden = Boolean(input.task || input.text);

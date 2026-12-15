@@ -221,11 +221,15 @@ pub async fn bt_control(
             .set_seed(&id, false)
             .await
             .map(|_| json!({"kept":0})),
-        "delete" => state
-            .bt
-            .delete(&id)
-            .await
-            .map(|report| json!({"kept":report.kept.len()})),
+        "delete" => {
+            let deleted = state
+                .bt
+                .delete(&id)
+                .await
+                .map(|report| json!({"kept":report.kept.len()}));
+            state.stop_playback(Some(std::slice::from_ref(&id))).await;
+            deleted
+        }
         _ => return Ok(json!({"error":"不支持的操作。"})),
     };
     let _ = app.emit_to("main", "bt:changed", ());

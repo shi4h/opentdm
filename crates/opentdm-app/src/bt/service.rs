@@ -530,16 +530,19 @@ impl BtService {
         index: usize,
         offset: u64,
         len: usize,
-    ) -> Option<Vec<u8>> {
-        let row = self.row(id).await.ok()?;
-        let file = row.files.get(index)?;
+    ) -> std::result::Result<Vec<u8>, crate::media::Error> {
+        use crate::media::Error as MediaError;
+        let row = self.row(id).await.map_err(|_| MediaError::Changed)?;
+        let file = row.files.get(index).ok_or(MediaError::Changed)?;
         let completed = row.generation == generation + 1 && row.state == "completed";
         if (!completed && row.generation != generation)
             || !file.selected
-            || offset >= file.size
             || row.state == "removing"
         {
-            return None;
+            return Err(MediaError::Changed);
+        }
+        if offset >= file.size {
+            return Err(MediaError::Unavailable);
         }
         let live = self
             .0
@@ -549,25 +552,41 @@ impl BtService {
             .get(id)
             .map(|live| live.torrent.clone());
         if let Some(torrent) = live {
-            return torrent.read_verified(index, offset, file.size, len).await;
+            return torrent
+                .read_verified(index, offset, file.size, len)
+                .await
+                .ok_or(MediaError::Gap);
         }
         if !matches!(row.state.as_str(), "paused" | "failed" | "completed") {
-            return None;
+            return Err(MediaError::Gap);
         }
-        let manifest = self.objects(id).await.ok()??;
+        let manifest = self
+            .objects(id)
+            .await
+            .map_err(|_| MediaError::Unavailable)?
+            .ok_or(MediaError::Unavailable)?;
+        let is_completed = row.state == "completed";
         tokio::task::spawn_blocking(move || {
-            let files = manifest.open_files(&row).ok()?;
+            let files = manifest
+                .open_files_shared(&row)
+                .map_err(|_| MediaError::Unavailable)?;
+            let torrent = row.torrent.as_deref().ok_or(MediaError::Unavailable)?;
             opentdm_engine::bt::media::verified_block(
-                row.torrent.as_deref()?,
+                torrent,
                 row.info_hash,
                 &files,
                 index,
                 offset,
                 len,
             )
+            .ok_or(if is_completed {
+                MediaError::Unavailable
+            } else {
+                MediaError::Gap
+            })
         })
         .await
-        .ok()?
+        .map_err(|_| MediaError::Unavailable)?
     }
     fn folder_of(row: &BtRow) -> PathBuf {
         Path::new(&row.directory).join(&row.folder_name)

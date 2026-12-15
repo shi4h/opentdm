@@ -112,6 +112,26 @@ impl Manifest {
             })
             .collect()
     }
+    /// 共享只读打开全部已登记文件，供暂停/已完成态的逐片校验媒体读取，不争抢独占写锁。
+    pub fn open_files_shared(&self, row: &BtRow) -> Result<Vec<(String, File)>> {
+        let root = self
+            .root(&checked(row)?, row)
+            .map_err(|_| Error::Directory)?;
+        row.files
+            .iter()
+            .map(|entry| {
+                let (parent, name) = parts(&entry.path);
+                let dir = self
+                    .directory(&root, parent)
+                    .map_err(|_| Error::Directory)?;
+                let expected = self.files.get(&entry.path).ok_or(Error::Directory)?;
+                let file = dir
+                    .owned_file_reader(name, expected)
+                    .map_err(|_| Error::Directory)?;
+                Ok((entry.path.clone(), file))
+            })
+            .collect()
+    }
     pub fn cleanup(row: &BtRow, manifest: Option<Self>) -> Result<BtDeleteReport> {
         // Parent identity is required even to acknowledge a missing child on removable media.
         let parent = checked(row)?;
