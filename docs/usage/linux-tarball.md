@@ -7,3 +7,4 @@
 - HF 令牌保存在 Secret Service 中，磁盘仅存占位标记；服务不可用或被锁定时保存与读取失败，不会写入明文。
 - 已知差异：Linux 上“打开所在位置”只打开目录；实例锁为建议性锁，保证弱于 Windows。
 - 与 Windows 版及 V1 数据互不接管。
+- 解压目录中的 `LICENSE` 是项目许可证。第三方组件清单和许可原文见 `THIRD-PARTY.md` 和 `licenses/`。

@@ -50,6 +50,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$resources/icon.icns"
 cp LICENSE Cargo.lock "$resources/"
+python3 scripts/release_notices.py "$resources" x86_64-apple-darwin aarch64-apple-darwin
 plist="$app/Contents/Info.plist"
 plutil -create xml1 "$plist"
 plutil -insert CFBundlePackageType -string APPL "$plist"

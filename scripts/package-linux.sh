@@ -19,6 +19,7 @@ install -m755 target/release/OpenTDM-V2 "$stage/OpenTDM-V2"
 install -m644 LICENSE "$stage/LICENSE"
 install -m644 Cargo.lock "$stage/Cargo.lock"
 install -m644 docs/usage/linux-tarball.md "$stage/README.md"
+python3 scripts/release_notices.py "$stage" x86_64-unknown-linux-gnu
 tar -C "$tmpdir" --sort=name --owner=0 --group=0 --numeric-owner -czf "target/package/$name.tar.gz" "$name"
 (cd target/package && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" && sha256sum -c "$name.tar.gz.sha256")
 echo "target/package/$name.tar.gz"

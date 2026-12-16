@@ -1,5 +1,13 @@
 # OpenTDM Rust V2
 
+## 开源许可与致谢
+
+OpenTDM 自有代码采用 MIT 许可证。分发副本或实质性部分时，请保留版权声明和许可文本。第三方组件各自适用上游许可。[MIT 全文](LICENSE) · [第三方许可与发行包说明](THIRD-PARTY-NOTICES.md)
+
+感谢 Naman Balaji 的 tdm 为 V1 下载引擎提供基础，也感谢为 V2 的技术调研、下载能力和桌面应用提供支持的开源项目。[项目致谢与参考范围](ACKNOWLEDGEMENTS.md)
+
+## 构建与使用
+
 在目标系统上从仓库根目录运行打包命令。每个包都附带同名的 `.sha256` 校验文件。
 
 | 平台 | 本机构建命令 | 产物 | 使用说明 |
@@ -8,7 +16,7 @@
 | macOS Intel 和 Apple Silicon | `bash scripts/package-macos.sh` | `target/package/*-macos-universal.dmg` | [macOS 通用版](docs/usage/macos-dmg.md) |
 | Linux x86_64 | `bash scripts/package-linux.sh` | `target/package/*.tar.gz` | [Linux 便携版](docs/usage/linux-tarball.md) |
 
-Windows 需要 MSVC 和 Python 3.11+，首次构建先运行 `./scripts/rust-v2.ps1 setup`。macOS 需要 Xcode Command Line Tools 和 rustup，首次构建先运行 `rustup target add x86_64-apple-darwin aarch64-apple-darwin`。Linux 需要 rustup、WebKitGTK 4.1 和 D-Bus 等开发包，Ubuntu 安装命令见工作流。
+打包时使用 Python 收集第三方许可。Windows 需要 MSVC 和 Python 3.11+，首次构建先运行 `./scripts/rust-v2.ps1 setup`。macOS 和 Linux 需要 Python 3.9+ 和 rustup。macOS 还需要 Xcode Command Line Tools，首次构建先运行 `rustup target add x86_64-apple-darwin aarch64-apple-darwin`。Linux 需要 WebKitGTK 4.1 和 D-Bus 等开发包，Ubuntu 安装命令见工作流。
 
 在 GitHub Actions 中手动运行 **Package OpenTDM V2** 或推送 `v2.*` 标签，三个系统会分别构建并上传到该次运行的 Artifacts。[三端打包工作流](.github/workflows/package.yml)
 
