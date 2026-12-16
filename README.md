@@ -1,6 +1,16 @@
 # OpenTDM Rust V2
 
-Windows 11 x64 便携版已完成本地交付。运行 `./scripts/rust-v2.ps1 package` 生成 `dist/rust-v2/` 下的 ZIP，解压后启动 `OpenTDM-V2.exe`。[使用说明](docs/usage/windows-zip.md) · [联合验收报告](docs/reports/rust-v2/12-package-and-acceptance.md)
+在目标系统上从仓库根目录运行打包命令。每个包都附带同名的 `.sha256` 校验文件。
+
+| 平台 | 本机构建命令 | 产物 | 使用说明 |
+| --- | --- | --- | --- |
+| Windows 11 x64 | `./scripts/rust-v2.ps1 package` | `dist/rust-v2/*.zip` | [Windows 便携版](docs/usage/windows-zip.md) |
+| macOS Intel 和 Apple Silicon | `bash scripts/package-macos.sh` | `target/package/*-macos-universal.dmg` | [macOS 通用版](docs/usage/macos-dmg.md) |
+| Linux x86_64 | `bash scripts/package-linux.sh` | `target/package/*.tar.gz` | [Linux 便携版](docs/usage/linux-tarball.md) |
+
+Windows 需要 MSVC 和 Python 3.11+，首次构建先运行 `./scripts/rust-v2.ps1 setup`。macOS 需要 Xcode Command Line Tools 和 rustup，首次构建先运行 `rustup target add x86_64-apple-darwin aarch64-apple-darwin`。Linux 需要 rustup、WebKitGTK 4.1 和 D-Bus 等开发包，Ubuntu 安装命令见工作流。
+
+在 GitHub Actions 中手动运行 **Package OpenTDM V2** 或推送 `v2.*` 标签，三个系统会分别构建并上传到该次运行的 Artifacts。[三端打包工作流](.github/workflows/package.yml)
 
 开发分支为 `feature/rust-v2`，起点是已发布 `v1.0.0` 的提交 `aa5c9a891e1e1b75984922295456b1ffab2af076`。**根目录承载 Rust V2，`V1/` 保存只读 Go 基线**。Rust 实现在根工程中独立推进，前端等资源按需从 V1 复制后适配。
 
@@ -54,11 +64,11 @@ opentdm/
 - [用户提供的原始提案](docs/OpenTDM_Rust_V2_重构方案.md)
 - [V1 基线指纹](docs/reference/v1-baseline.json)
 
-首版面向 Windows 11 x64 桌面，采用 Rust＋Tauri 2 和现有前端的独立副本，完整继承 V1 功能，以行为正确和可维护性为优先目标。发布形态为解压即用的 ZIP，CLI、跨平台、安装器及自动更新后置。
+V2 采用 Rust＋Tauri 2 和现有前端的独立副本，面向 Windows、macOS 和 Linux 桌面。[Windows 与 Linux 平台决策](docs/adr/0010-windows-and-linux-platform-support.md) · [macOS 平台决策](docs/adr/0012-macos-universal.md)
 
-V2 从独立空任务库开始，不接管 V1 历史任务、断点或凭据。旧数据继续保留并由 V1 管理。任务库、配置、凭据和日志位于程序旁、本地可写的 `data-v2/`；SQLite 管理持久元数据，下载内容采用目标同卷单工作文件，并按已确认的检查点协议恢复。仅备份 `data-v2/` 不包含下载内容。
+V2 从独立空任务库开始，不接管 V1 历史任务、断点或凭据。旧数据继续保留并由 V1 管理。macOS 使用用户的 Application Support，Linux 默认使用 XDG 数据目录，Windows 默认使用程序旁的 `data-v2/`。SQLite 管理持久元数据，下载内容采用目标同卷单工作文件，并按已确认的检查点协议恢复。仅备份 `data-v2/` 不包含下载内容。
 
-首版下载目标限本地 NTFS（包括 NTFS 移动硬盘），暂不支持网络盘和其他文件系统。现存任务记录最多 10000 条，包含已完成记录；删除回执不自动过期，取消旧版 16 MiB 任务库及累计 100000 条回执的限制，实际存储失败仍需明确处理。
+下载目标限本地盘。Windows 支持 NTFS，macOS 支持 APFS，Linux 支持 ext4、btrfs、xfs 和 ntfs3。现存任务记录最多 10000 条，包含已完成记录。删除回执不自动过期，取消旧版 16 MiB 任务库及累计 100000 条回执的限制，实际存储失败仍需明确处理。
 
 开发验收保留必要短时功能、故障回归和实际界面检查；长时间耐久及大体量文件验证已从计划与交付门槛移除，长期稳定性和大文件表现由本地实际使用观察反馈。
 

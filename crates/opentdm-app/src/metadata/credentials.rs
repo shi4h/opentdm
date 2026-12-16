@@ -1,4 +1,4 @@
-//! 当前用户的 HF 凭据。Windows 独立文件只存 DPAPI 密文，稳定熵取自 V2 数据库；Linux 令牌存 Secret Service，文件仅存占位标记。
+//! 当前用户的 HF 凭据。Windows 独立文件只存 DPAPI 密文，稳定熵取自 V2 数据库；Linux 令牌存 Secret Service，macOS 存钥匙串，文件仅存占位标记。
 use super::{Error, MetadataClient, Pending, Result};
 use rusqlite::Connection;
 use std::{
@@ -78,8 +78,10 @@ fn protect(input: &[u8], space: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     };
     Ok(result)
 }
-/// Unix 密文文件只存占位标记，令牌本体保存在会话的 Secret Service（以数据空间标识区分）。
-#[cfg(unix)]
+/// Unix 密文文件只存占位标记，令牌本体保存在系统密钥环（以数据空间标识区分）。
+#[cfg(target_os = "macos")]
+const MARKER: &[u8] = b"keychain:v1";
+#[cfg(target_os = "linux")]
 const MARKER: &[u8] = b"secret-service:v1";
 /// 服务不可用、被锁定或条目缺失均归为凭据不可用，绝不落盘明文，也不退回匿名访问。
 #[cfg(unix)]
@@ -105,7 +107,7 @@ fn protect(input: &[u8], space: &[u8; 16], encrypt: bool) -> Result<Vec<u8>> {
         Err(Error::CredentialUnavailable)
     }
 }
-/// 清除时同步删除 Secret Service 条目；条目本就不存在视为成功。
+/// 清除时同步删除系统密钥环条目；条目本就不存在视为成功。
 #[cfg(unix)]
 fn forget(conn: &Connection) -> Result<()> {
     match entry(&space(conn)?)?.delete_credential() {

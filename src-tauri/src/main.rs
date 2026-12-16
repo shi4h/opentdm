@@ -72,6 +72,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             bt::bt_trackers,
         ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            native::install_menu(app)?;
             desktop::create_main(app)?;
             desktop::publish_changes(app.handle().clone());
             desktop::maintain_cloud(app.handle().clone());
@@ -87,6 +89,12 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("OpenTDM V2 启动失败：{error}");
         // 发布版没有控制台，启动失败必须有可见反馈，不能无声退出让用户误以为已运行。
+        #[cfg(all(target_os = "macos", not(debug_assertions)))]
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("OpenTDM V2 启动失败")
+            .set_description(error.to_string())
+            .show();
         #[cfg(all(windows, not(debug_assertions)))]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};

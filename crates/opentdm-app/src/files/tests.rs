@@ -548,7 +548,11 @@ mod unix_specific {
             file_system: name.into(),
             drive_type: 0,
         };
-        for ok in ["ext4", "btrfs", "xfs", "ntfs3"] {
+        #[cfg(target_os = "linux")]
+        let supported = ["ext4", "btrfs", "xfs", "ntfs3"];
+        #[cfg(target_os = "macos")]
+        let supported = ["apfs"];
+        for ok in supported {
             assert!(types::classify_volume(&info(ok)).is_ok(), "{ok}");
         }
         for remote in ["nfs", "smb", "fuse", "9p"] {

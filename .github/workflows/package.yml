@@ -1,0 +1,51 @@
+name: Package OpenTDM V2
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v2.*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            package: windows-x64
+            files: dist/rust-v2/*.zip*
+          - os: macos-15
+            package: macos-universal
+            files: target/package/*.dmg*
+          - os: ubuntu-24.04
+            package: linux-x86_64
+            files: target/package/*.tar.gz*
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/rust-v2.ps1 setup
+          ./scripts/rust-v2.ps1 package
+      - name: Build Universal DMG
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          bash scripts/package-macos.sh
+      - name: Build Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev libxdo-dev
+          bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenTDM-${{ matrix.package }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          compression-level: 0

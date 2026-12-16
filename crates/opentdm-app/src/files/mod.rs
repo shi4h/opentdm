@@ -1,4 +1,4 @@
-//! 本地文件系统工作对象封装（Windows NTFS、Linux ext4/btrfs/xfs/ntfs3）；物理文件事实与数据库意图分离，由应用层串行安排发布／删除。
+//! 本地文件系统工作对象封装（Windows NTFS、Linux ext4/btrfs/xfs/ntfs3、macOS APFS）；物理文件事实与数据库意图分离，由应用层串行安排发布／删除。
 mod objects;
 mod platform;
 mod types;
@@ -6,7 +6,7 @@ pub use types::*;
 
 use std::{ffi::OsStr, fs::File, io, path::Path, sync::Arc};
 
-/// 因文件系统不支持 fallocate 而退回稀疏文件的累计次数，仅 Linux 有此情形。
+/// 因文件系统不支持 fallocate 而退回稀疏文件的累计次数。
 #[cfg(unix)]
 pub fn sparse_fallbacks() -> u64 {
     platform::sparse_fallbacks()

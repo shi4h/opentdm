@@ -66,7 +66,14 @@ pub(crate) fn check_path(path: &Path) -> Result<()> {
             return Err(Error::UnsafePath);
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    if let Some(existing) = path.ancestors().find(|ancestor| ancestor.exists()) {
+        let stat = rustix::fs::statfs(existing).map_err(std::io::Error::from)?;
+        if stat.f_flags & libc::MNT_LOCAL as u32 == 0 {
+            return Err(Error::UnsafePath);
+        }
+    }
+    #[cfg(target_os = "linux")]
     {
         const REMOTE_MAGIC: [u64; 6] = [
             0x6969,

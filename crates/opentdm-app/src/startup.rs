@@ -17,6 +17,12 @@ pub fn resolve_data_directory(options: LaunchOptions) -> Result<PathBuf, String>
         None if options.development => {
             return Err("开发运行必须显式指定 OPENTDM_V2_DATA_DIR 隔离目录".into());
         }
+        #[cfg(target_os = "macos")]
+        None => options
+            .user_data_home
+            .ok_or("无法确定 Application Support 目录")?
+            .join("opentdm-v2/data-v2"),
+        #[cfg(not(target_os = "macos"))]
         None => {
             let portable = options
                 .executable
@@ -68,6 +74,7 @@ mod tests {
     }
 
     /// 发布缺省路径必须相对程序位置，不能被启动工作目录或 Go 标记文件改写。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn release_uses_executable_sibling() {
         let mut launch = options(false, None);
@@ -112,8 +119,22 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_requires_user_storage_outside_signed_bundle() {
+        let mut launch = options(false, None);
+        launch.executable = "/Applications/OpenTDM V2.app/Contents/MacOS/OpenTDM-V2".into();
+        assert!(resolve_data_directory(options(false, None)).is_err());
+        let base = PathBuf::from("/Users/test/Library/Application Support");
+        launch.user_data_home = Some(base.clone());
+        assert_eq!(
+            resolve_data_directory(launch).unwrap(),
+            base.join("opentdm-v2/data-v2")
+        );
+    }
+
     /// 程序旁已有 data-v2 时保持便携；否则 Linux 使用用户数据主目录，Windows 忽略该参数。
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn xdg_default_and_portable_override() {
         let base = std::env::current_dir().unwrap().join("xdg-test");
