@@ -31,7 +31,7 @@
 
 ```powershell
 ./scripts/rust-v2.ps1 package
-node --experimental-websocket scripts/verify-v2-desktop.mjs artifacts/rust-v2/v2-12 dist/rust-v2/OpenTDM-2.0.0-dev-windows-x64.zip
+node --experimental-websocket scripts/verify-v2-desktop.mjs artifacts/rust-v2/v2-12 dist/rust-v2/OpenTDM-2.0.0-windows-x64.zip
 ```
 
 桌面验收使用 Node 20.19 或更新版本，ZIP 资源采样另需 Python 的 `psutil`。脚本从独立目录启动解压后的程序，验证普通下载、批量回执、凭据、删除和保存退出，并记录宿主与 WebView2 的进程快照。省略 ZIP 参数时使用 `build` 生成的调试 EXE 和隔离数据根。调试端口只为本次测试子进程配置。[桌面检查脚本](../../scripts/verify-v2-desktop.mjs)

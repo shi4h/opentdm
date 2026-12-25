@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OpenTDM V2",
-  "version": "2.0.0-dev",
+  "version": "2.0.0",
   "identifier": "io.github.shi4h.opentdm.v2",
   "build": { "frontendDist": "../frontend" },
   "app": {
