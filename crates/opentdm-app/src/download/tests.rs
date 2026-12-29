@@ -1282,3 +1282,1303 @@ async fn small_file_buffer_and_checkpoint_measurement() {
         serde_json::to_string(&measurements).unwrap()
     );
 }
+
+/// 32 路任务在自动并发窗口低于初始分块数时，启动期绝不盲目拆光区间名额；
+/// 慢连接暴露后可通过后续按需窃取与 48 区间预留容量顺利完成，且写入诊断完整。
+#[tokio::test]
+async fn thirty_two_connections_avoid_startup_blind_split_and_reserve_steal_capacity() {
+    use opentdm_engine::http::limit::TaskProfile;
+    let size = 12 * 1024 * 1024usize;
+    let data: Vec<u8> = (0..size).map(|n| ((n * 7) % 251) as u8).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/payload", listener.local_addr().unwrap());
+    let served = Arc::new(data.clone());
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let worker = {
+        let req_counter = req_counter.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let id = req_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut part = [0; 1024];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut part).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&part[..n]);
+                    }
+                    let text = String::from_utf8(request).unwrap();
+                    let range = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (start, end) =
+                        (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-slow\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                        end - start,
+                        start,
+                        end - 1,
+                        data.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let slow = end - start > 1 && id.is_multiple_of(4);
+                    for chunk in data[start..end].chunks(65536) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        if slow {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        } else if end - start > 1 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                });
+            }
+        })
+    };
+
+    let pool = RequestLimiter::default();
+    let scoped = pool.scoped_with(
+        "task".into(),
+        None,
+        false,
+        1,
+        TaskProfile {
+            task_cap: 32,
+            initial_window: 12,
+            cloud: false,
+        },
+    );
+    let http = HttpEngine::new(scoped).unwrap();
+    let token = CancellationToken::new();
+    let source = http.probe(&url, &token).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (store, work) = registered(
+        temp.path(),
+        source.identity_digest(),
+        source.size(),
+        source.ranges(),
+    )
+    .await;
+    let plan = Arc::new(http.plan(source, 32).unwrap());
+    let observed_plan = plan.clone();
+    let mut run = PreparedDownload::attach(
+        work,
+        PreparedRequest {
+            task_id: "task".into(),
+            plan,
+            metadata: store.client(),
+            budget: BufferBudget::new(64, 65536).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let writer_client = run.writer_client();
+
+    // 在启动后 100ms 核查（此时所有初始块仍在下载）：有效窗口为 12、初始区间 16，不应发生任何启动盲拆。
+    let probe_plan = observed_plan.clone();
+    let startup_ranges = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        probe_plan.ranges().len()
+    });
+    let report = run.run(&token).await;
+    let ranges_at_100ms = startup_ranges.await.unwrap();
+    let final_ranges = observed_plan.ranges().len();
+    assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+    assert_eq!(report.saved.unwrap().saved_bytes, size as u64);
+    assert_eq!(
+        ranges_at_100ms, 16,
+        "有效窗口 12、初始 16 块仍在传输时，启动期不应发生盲拆"
+    );
+    assert!(
+        final_ranges > 16 && final_ranges <= 48,
+        "快区间完成后应通过按需窃取协助慢区间收尾，实际最终区间数={final_ranges}"
+    );
+    let metrics = writer_client.metrics();
+    assert!(metrics.write_count > 0);
+    assert_eq!(metrics.slow_write_count, 0);
+    let mut work = run.finish_io().await.unwrap();
+    let mut actual = vec![0; size];
+    assert_eq!(work.read_at(0, &mut actual).unwrap(), size);
+    assert!(actual == data);
+    worker.abort();
+}
+
+/// 用户主动取消（暂停）触发的传输中断不得被计入网络错误统计。
+#[tokio::test]
+async fn pause_cancellation_does_not_count_as_network_error() {
+    use opentdm_engine::http::limit::TaskProfile;
+    let size = 4 * 1024 * 1024usize;
+    let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let server = server(data, true, false, Some(gate)).await;
+    let pool = RequestLimiter::default();
+    let scoped = pool.scoped_with(
+        "pause-clean".into(),
+        None,
+        false,
+        1,
+        TaskProfile {
+            task_cap: 16,
+            initial_window: 16,
+            cloud: false,
+        },
+    );
+    let http = HttpEngine::new(scoped).unwrap();
+    let probe_token = CancellationToken::new();
+    let source = http.probe(&server.url, &probe_token).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (store, work) = registered(
+        temp.path(),
+        source.identity_digest(),
+        source.size(),
+        source.ranges(),
+    )
+    .await;
+    let plan = Arc::new(http.plan(source, 16).unwrap());
+    let mut run = PreparedDownload::attach(
+        work,
+        PreparedRequest {
+            task_id: "task".into(),
+            plan,
+            metadata: store.client(),
+            budget: BufferBudget::new(32, 65536).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let mut progress = run.watch_written();
+    tokio::spawn(async move {
+        while progress.borrow().written == 0 {
+            if progress.changed().await.is_err() {
+                break;
+            }
+        }
+        stop.cancel();
+    });
+    let report = run.run(&cancel).await;
+    assert!(matches!(report.transfer, Err(RunError::Cancelled)));
+    assert!(report.saved.is_ok());
+    let metrics = pool.task_metrics("pause-clean").unwrap();
+    assert_eq!(metrics.error_events, 0, "正常暂停取消不应被计为网络错误");
+    run.finish_io().await.unwrap();
+}
+
+/// 等待服务端返回响应头期间，`is_range_streaming` 必须为 false，收到响应头进入正文读取后才置 true。
+#[tokio::test]
+async fn http_streaming_flag_stays_false_while_waiting_for_response_headers() {
+    use opentdm_engine::transfer::RangedPlan;
+    let data = vec![b'x'; 262144];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/slow-head", listener.local_addr().unwrap());
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let arrived_tx = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let served = Arc::new(data.clone());
+    let worker = tokio::spawn(async move {
+        let mut first_data = true;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let data = served.clone();
+            let arrived_tx = arrived_tx.clone();
+            let mut release_rx = release_rx.clone();
+            let mut request = Vec::new();
+            let mut part = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut part).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&part[..n]);
+            }
+            let text = String::from_utf8(request).unwrap();
+            let range = text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            let (s, e) = range.trim().split_once('-').unwrap();
+            let (start, end) = (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+            let is_probe = end - start == 1;
+            let hold = !is_probe && first_data;
+            if hold {
+                first_data = false;
+            }
+            tokio::spawn(async move {
+                if hold {
+                    if let Some(tx) = arrived_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.wait_for(|ready| *ready).await;
+                }
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-head\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                    end - start,
+                    start,
+                    end - 1,
+                    data.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.write_all(&data[start..end]).await;
+            });
+        }
+    });
+
+    let http = HttpEngine::new(RequestLimiter::default()).unwrap();
+    let cancel = CancellationToken::new();
+    let source = http.probe(&url, &cancel).await.unwrap();
+    let layout = vec![ByteRange {
+        start: 0,
+        end: data.len() as u64,
+    }];
+    let plan = Arc::new(http.plan_with_layout(source, 1, layout).unwrap());
+    let mut stream = plan.open_range(0, 0, cancel.clone()).await.unwrap();
+    let plan_check = plan.clone();
+    let read_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        let event = stream.next(&mut buf).await;
+        (event, stream)
+    });
+    tokio::time::timeout(Duration::from_secs(5), arrived_rx)
+        .await
+        .expect("服务端应已收到首个区间请求")
+        .unwrap();
+    // 此时已拿到请求额度并已发出 GET，但服务端尚未返回响应头：绝不能标记为正在正文传输。
+    assert!(!plan_check.is_range_streaming(0));
+    let _ = release_tx.send(true);
+    let (event, stream) = read_task.await.unwrap();
+    assert!(matches!(
+        event.unwrap(),
+        opentdm_engine::http::StreamEvent::Data { .. }
+    ));
+    assert!(plan_check.is_range_streaming(0));
+    drop(stream);
+    assert!(!plan_check.is_range_streaming(0));
+    worker.abort();
+}
+
+/// 多区间 HTTP 下载在同伴仍在进展时：
+/// 1) 遇到超出等待预算的 `Retry-After: 601` 必须直接按 `WaitBudget` 终止，不得重领预算；
+/// 2) 第 3 次无进展失败若携带有效 `Retry-After: 1`，正式重领前必须完整遵守服务端等待要求。
+#[tokio::test]
+async fn http_multi_range_release_enforces_wait_budget_and_third_failure_retry_after() {
+    use opentdm_engine::http::Failure;
+    use std::sync::Mutex;
+
+    // 场景一：同伴区间仍在进展，问题区间收到 500 + Retry-After: 601，必须按 WaitBudget 终止且只请求 1 次。
+    {
+        let data: Vec<u8> = (0..1024 * 1024).map(|n| (n % 251) as u8).collect();
+        let half = data.len() / 2;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/budget", listener.local_addr().unwrap());
+        let problem_hits = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(data.clone());
+        let hits_clone = problem_hits.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let hits = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8(req).unwrap();
+                    let range = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (start, end) =
+                        (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+                    if start >= half && end - start > 1 {
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 601\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-wb\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                        end - start,
+                        start,
+                        end - 1,
+                        data.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let slow = start < half && end - start > 1;
+                    for chunk in data[start..end].chunks(16384) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        if slow {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = HttpEngine::new(RequestLimiter::default())
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let token = CancellationToken::new();
+        let source = http.probe(&url, &token).await.unwrap();
+        let layout = vec![
+            ByteRange {
+                start: 0,
+                end: half as u64,
+            },
+            ByteRange {
+                start: half as u64,
+                end: data.len() as u64,
+            },
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = http.plan_with_layout(source, 2, layout).unwrap();
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan: Arc::new(plan),
+                metadata: store.client(),
+                budget: BufferBudget::new(4, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), run.run(&token))
+            .await
+            .expect("HTTP WaitBudget 必须快速终止，不得重领或长等");
+        match report.transfer {
+            Err(RunError::Http(err)) => assert_eq!(err.failure, Failure::WaitBudget),
+            other => panic!("预期 WaitBudget 终止，实际：{other:?}"),
+        }
+        assert_eq!(
+            problem_hits.load(Ordering::Acquire),
+            1,
+            "WaitBudget 超限后禁止重领预算"
+        );
+        worker.abort();
+    }
+
+    // 场景二：同伴持续写入期间，问题区间第 3 次失败携带 Retry-After: 1，重领前必须等待至少 1 秒再发第 4 次请求。
+    {
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        let half = data.len() / 2;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/third-ra", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let served = Arc::new(data.clone());
+        let hits_clone = hits.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let hits = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8(req).unwrap();
+                    let range = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (start, end) =
+                        (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+                    if start >= half && end - start > 1 {
+                        let nth = {
+                            let mut guard = hits.lock().unwrap();
+                            guard.push(Instant::now());
+                            guard.len()
+                        };
+                        if nth <= 2 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        if nth == 3 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-3rd\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                        end - start,
+                        start,
+                        end - 1,
+                        data.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let slow = start < half && end - start > 1;
+                    for chunk in data[start..end].chunks(16384) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        if slow {
+                            tokio::time::sleep(Duration::from_millis(45)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = HttpEngine::new(RequestLimiter::default())
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let token = CancellationToken::new();
+        let source = http.probe(&url, &token).await.unwrap();
+        let layout = vec![
+            ByteRange {
+                start: 0,
+                end: half as u64,
+            },
+            ByteRange {
+                start: half as u64,
+                end: data.len() as u64,
+            },
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = http.plan_with_layout(source, 2, layout).unwrap();
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan: Arc::new(plan),
+                metadata: store.client(),
+                budget: BufferBudget::new(4, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(10), run.run(&token))
+            .await
+            .expect("HTTP 第 3 次失败后带 Retry-After 重领应按期完成");
+        assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+        let recorded = hits.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4, "应发生 3 次失败并在重领后第 4 次成功");
+        let gap = recorded[3].duration_since(recorded[2]);
+        assert!(
+            gap >= Duration::from_millis(950),
+            "HTTP 第 3 次失败触发正式重领时必须遵守 Retry-After: 1，实际间隔 {gap:?}"
+        );
+        let mut work = run.finish_io().await.unwrap();
+        let mut actual = vec![0; data.len()];
+        assert_eq!(work.read_at(0, &mut actual).unwrap(), data.len());
+        assert!(actual == data);
+        worker.abort();
+    }
+}
+
+/// 多分段 HLS 下载在同伴仍在进展时：
+/// 1) 遇到超出等待预算的 `Retry-After: 601` 必须直接按 `WaitBudget` 终止，不得重领；
+/// 2) 第 3 次无进展失败携带 `Retry-After: 1` 时，正式重领前必须等待服务端要求的间隔。
+#[tokio::test]
+async fn hls_multi_range_release_enforces_wait_budget_and_third_failure_retry_after() {
+    use opentdm_engine::hls::Source as HlsSource;
+    use opentdm_engine::http::Failure;
+    use std::sync::Mutex;
+
+    let manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n#EXTINF:1,\n/seg0.ts\n#EXTINF:1,\n/seg1.ts\n#EXTINF:1,\n/seg2.ts\n".to_owned();
+    let seg_len = 256 * 1024usize;
+    let seg0 = vec![0x11u8; seg_len];
+    let seg1 = vec![0x22u8; seg_len];
+    let seg2 = vec![0x33u8; seg_len];
+
+    // 场景一：三分段并发下载，seg2 返回 500 + Retry-After: 601，必须按 WaitBudget 直接终止且只请求 1 次。
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seg2_hits = Arc::new(AtomicUsize::new(0));
+        let manifest_c = manifest.clone();
+        let (s0, s1, s2) = (
+            Arc::new(seg0.clone()),
+            Arc::new(seg1.clone()),
+            Arc::new(seg2.clone()),
+        );
+        let hits_c = seg2_hits.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let manifest = manifest_c.clone();
+                let (s0, s1, s2) = (s0.clone(), s1.clone(), s2.clone());
+                let hits = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let range_bounds = text.lines().find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        let value = lower.strip_prefix("range: bytes=")?;
+                        let (s, e) = value.trim().split_once('-')?;
+                        Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()? + 1))
+                    });
+                    if path == "/index.m3u8" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"m-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            manifest.len(),
+                            manifest
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body: &[u8] = match path.as_str() {
+                        "/seg0.ts" => &s0,
+                        "/seg1.ts" => &s1,
+                        "/seg2.ts" => &s2,
+                        _ => b"",
+                    };
+                    if let Some((s, e)) = range_bounds {
+                        let e = e.min(body.len());
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"seg-v1\"\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            e - 1,
+                            body.len(),
+                            e - s
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.write_all(&body[s..e]).await;
+                        return;
+                    }
+                    if path == "/seg2.ts" {
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 601\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"seg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for chunk in body.chunks(8192) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                });
+            }
+        });
+
+        let http = HttpEngine::new(RequestLimiter::default()).unwrap();
+        let token = CancellationToken::new();
+        let source = HlsSource::probe(&http, &format!("{base}/index.m3u8"), &token)
+            .await
+            .unwrap();
+        let layout = source.ranges();
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = source.plan(&http, 3, layout).unwrap();
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan: Arc::new(plan),
+                metadata: store.client(),
+                budget: BufferBudget::new(6, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), run.run(&token))
+            .await
+            .expect("HLS WaitBudget 必须快速终止，不得重领或长等");
+        match report.transfer {
+            Err(RunError::Http(err)) => assert_eq!(err.failure, Failure::WaitBudget),
+            other => panic!("预期 WaitBudget 终止，实际：{other:?}"),
+        }
+        assert_eq!(
+            seg2_hits.load(Ordering::Acquire),
+            1,
+            "HLS WaitBudget 超限后禁止重领预算"
+        );
+        worker.abort();
+    }
+
+    // 场景二：三分段并发下载，seg2 第 1、2 次返回 500，第 3 次返回 500 + Retry-After: 1，第 4 次成功。
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seg2_hits = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let manifest_c = manifest.clone();
+        let (s0, s1, s2) = (
+            Arc::new(seg0.clone()),
+            Arc::new(seg1.clone()),
+            Arc::new(seg2.clone()),
+        );
+        let hits_c = seg2_hits.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let manifest = manifest_c.clone();
+                let (s0, s1, s2) = (s0.clone(), s1.clone(), s2.clone());
+                let hits = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let range_bounds = text.lines().find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        let value = lower.strip_prefix("range: bytes=")?;
+                        let (s, e) = value.trim().split_once('-')?;
+                        Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()? + 1))
+                    });
+                    if path == "/index.m3u8" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"m-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            manifest.len(),
+                            manifest
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body: &[u8] = match path.as_str() {
+                        "/seg0.ts" => &s0,
+                        "/seg1.ts" => &s1,
+                        "/seg2.ts" => &s2,
+                        _ => b"",
+                    };
+                    if let Some((s, e)) = range_bounds {
+                        let e = e.min(body.len());
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"seg-v1\"\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            e - 1,
+                            body.len(),
+                            e - s
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.write_all(&body[s..e]).await;
+                        return;
+                    }
+                    if path == "/seg2.ts" {
+                        let nth = {
+                            let mut guard = hits.lock().unwrap();
+                            guard.push(Instant::now());
+                            guard.len()
+                        };
+                        if nth <= 2 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        if nth == 3 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"seg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let slow = path != "/seg2.ts";
+                    for chunk in body.chunks(8192) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        if slow {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = HttpEngine::new(RequestLimiter::default()).unwrap();
+        let token = CancellationToken::new();
+        let source = HlsSource::probe(&http, &format!("{base}/index.m3u8"), &token)
+            .await
+            .unwrap();
+        let layout = source.ranges();
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = source.plan(&http, 3, layout).unwrap();
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan: Arc::new(plan),
+                metadata: store.client(),
+                budget: BufferBudget::new(6, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(12), run.run(&token))
+            .await
+            .expect("HLS 第 3 次失败后带 Retry-After 重领应按期完成");
+        assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+        let recorded = seg2_hits.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            4,
+            "HLS seg2 应发生 3 次失败并在重领后第 4 次成功"
+        );
+        let gap = recorded[3].duration_since(recorded[2]);
+        assert!(
+            gap >= Duration::from_millis(950),
+            "HLS 第 3 次失败触发正式重领时必须遵守 Retry-After: 1，实际间隔 {gap:?}"
+        );
+        let mut work = run.finish_io().await.unwrap();
+        let mut actual = vec![0; seg_len * 3];
+        assert_eq!(work.read_at(0, &mut actual).unwrap(), seg_len * 3);
+        assert_eq!(&actual[..seg_len], &seg0[..]);
+        assert_eq!(&actual[seg_len..seg_len * 2], &seg1[..]);
+        assert_eq!(&actual[seg_len * 2..], &seg2[..]);
+        worker.abort();
+    }
+}
+
+/// 空闲工作者动态拆分绝不能切走正处于服务端 `Retry-After` 退避期的区间（涵盖普通重试与第 3 次失败重领），
+/// 且重领退避期间 `plan.range_activity()` 必须持续对外暴露 `retrying` 与 `RetrySnapshot`。
+#[tokio::test]
+async fn http_dynamic_split_never_bypasses_retry_after_and_release_backoff_is_visible() {
+    use std::sync::Mutex;
+
+    let chunk_size = 1024 * 1024usize;
+    let total_size = chunk_size * 4;
+    let data: Vec<u8> = (0..total_size).map(|n| (n % 251) as u8).collect();
+    let layout: Vec<ByteRange> = (0..4u64)
+        .map(|i| ByteRange {
+            start: i * chunk_size as u64,
+            end: (i + 1) * chunk_size as u64,
+        })
+        .collect();
+
+    // 场景一：首次失败 HTTP 500 + Retry-After: 2，其余 3 区间迅速完成并尝试窃取区间 0；
+    // 任何针对区间 0 字节域 [0, 1 MiB) 的第二次请求（含拆分出的子区间）都不得早于 2 秒发出。
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/split-first", listener.local_addr().unwrap());
+        let range0_hits = Arc::new(Mutex::new(Vec::<(Instant, usize, usize)>::new()));
+        let served = Arc::new(data.clone());
+        let hits_c = range0_hits.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let hits = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8(req).unwrap();
+                    let range = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (start, end) =
+                        (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+                    if start < chunk_size && end - start > 1 {
+                        let nth = {
+                            let mut g = hits.lock().unwrap();
+                            g.push((Instant::now(), start, end));
+                            g.len()
+                        };
+                        if nth == 1 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-sf\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                        end - start,
+                        start,
+                        end - 1,
+                        data.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(&data[start..end]).await;
+                    }
+                });
+            }
+        });
+
+        let http = HttpEngine::new(RequestLimiter::default())
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let token = CancellationToken::new();
+        let source = http.probe(&url, &token).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = http.plan_with_layout(source, 4, layout.clone()).unwrap();
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan: Arc::new(plan),
+                metadata: store.client(),
+                budget: BufferBudget::new(8, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(10), run.run(&token))
+            .await
+            .expect("普通退避禁止拆分场景应按期完成");
+        assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+        let hits = range0_hits.lock().unwrap().clone();
+        assert!(hits.len() >= 2, "区间 0 至少应有首次失败和退避后重发");
+        let gap = hits[1].0.duration_since(hits[0].0);
+        assert!(
+            gap >= Duration::from_millis(1900),
+            "区间 0 在 Retry-After: 2 期间不得被拆分提前请求，实际间隔 {gap:?}，记录 {hits:?}"
+        );
+        let mut work = run.finish_io().await.unwrap();
+        let mut actual = vec![0; data.len()];
+        assert_eq!(work.read_at(0, &mut actual).unwrap(), data.len());
+        assert!(actual == data);
+        worker.abort();
+    }
+
+    // 场景二：第 3 次失败 HTTP 500 + Retry-After: 2 进入正式重领等待，其余区间完成后持续尝试窃取；
+    // 1) 重领等待期间任何针对 [0, 1 MiB) 的新请求不得早于 2 秒；
+    // 2) 重领等待期间 plan.range_activity()[0] 必须如实上报 ("retrying", Some(snapshot))。
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/split-third", listener.local_addr().unwrap());
+        let range0_hits = Arc::new(Mutex::new(Vec::<(Instant, usize, usize)>::new()));
+        let third_failed_at = Arc::new(Mutex::new(None::<Instant>));
+        let served = Arc::new(data.clone());
+        let hits_c = range0_hits.clone();
+        let third_c = third_failed_at.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = served.clone();
+                let hits = hits_c.clone();
+                let third = third_c.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8(req).unwrap();
+                    let range = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(str::to_owned)
+                        })
+                        .unwrap();
+                    let (s, e) = range.trim().split_once('-').unwrap();
+                    let (start, end) =
+                        (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+                    if start < chunk_size && end - start > 1 {
+                        let now = Instant::now();
+                        let nth = {
+                            let mut g = hits.lock().unwrap();
+                            g.push((now, start, end));
+                            g.len()
+                        };
+                        if nth <= 2 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        if nth == 3 {
+                            *third.lock().unwrap() = Some(now);
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-st\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                        end - start,
+                        start,
+                        end - 1,
+                        data.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // 区间 1 稍慢几百毫秒，确保第 3 次失败时有进展中的同伴触发重领，随后迅速完成变成空闲窃取者。
+                    let pacing = start == chunk_size && end - start > 1;
+                    for chunk in data[start..end].chunks(32768) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        if pacing {
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = HttpEngine::new(RequestLimiter::default())
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let token = CancellationToken::new();
+        let source = http.probe(&url, &token).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (store, work) = registered(
+            temp.path(),
+            source.identity_digest(),
+            source.size(),
+            layout.clone(),
+        )
+        .await;
+        let plan = Arc::new(http.plan_with_layout(source, 4, layout).unwrap());
+        let observer_plan = plan.clone();
+        let third_obs = third_failed_at.clone();
+        let saw_release_retrying = Arc::new(AtomicBool::new(false));
+        let saw_flag = saw_release_retrying.clone();
+        let observer = tokio::spawn(async move {
+            loop {
+                if let Some(t3) = *third_obs.lock().unwrap() {
+                    if t3.elapsed() >= Duration::from_millis(250)
+                        && t3.elapsed() <= Duration::from_millis(1600)
+                    {
+                        if let Some(("retrying", Some(snapshot))) =
+                            observer_plan.range_activity().first().copied()
+                        {
+                            if !snapshot.next_wait.is_zero() {
+                                saw_flag.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let mut run = PreparedDownload::attach(
+            work,
+            PreparedRequest {
+                task_id: "task".into(),
+                plan,
+                metadata: store.client(),
+                budget: BufferBudget::new(8, 65536).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(12), run.run(&token))
+            .await
+            .expect("第 3 次失败带 Retry-After 重领与窃取场景应按期完成");
+        observer.abort();
+        assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+        assert!(
+            saw_release_retrying.load(Ordering::Acquire),
+            "预算重领退避等待期间 plan.range_activity() 必须持续暴露 retrying 与非零退避快照"
+        );
+        let hits = range0_hits.lock().unwrap().clone();
+        assert!(hits.len() >= 4, "区间 0 应有 3 次失败与重领后的成功请求");
+        let gap = hits[3].0.duration_since(hits[2].0);
+        assert!(
+            gap >= Duration::from_millis(1900),
+            "第 3 次失败重领等待期间不得被动态拆分提前请求，实际间隔 {gap:?}，记录 {hits:?}"
+        );
+        let mut work = run.finish_io().await.unwrap();
+        let mut actual = vec![0; data.len()];
+        assert_eq!(work.read_at(0, &mut actual).unwrap(), data.len());
+        assert!(actual == data);
+        worker.abort();
+    }
+}
+
+/// 边下边播在区间退避期间拖动到文件尾部触发让出连接槽时，
+/// 尾部区间应能立即获得连接下载，但原区间重新拿回连接槽后仍须严格遵守原有 `Retry-After`。
+#[tokio::test]
+async fn http_playback_seek_yield_preserves_retry_after() {
+    use std::sync::Mutex;
+
+    let chunk_size = 256 * 1024usize;
+    let count = 16usize;
+    let total_size = chunk_size * count;
+    let data: Vec<u8> = (0..total_size).map(|n| (n % 251) as u8).collect();
+    let layout: Vec<ByteRange> = (0..count as u64)
+        .map(|i| ByteRange {
+            start: i * chunk_size as u64,
+            end: (i + 1) * chunk_size as u64,
+        })
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/seek-ra", listener.local_addr().unwrap());
+    let range0_hits = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let (first_failed_tx, first_failed_rx) = tokio::sync::oneshot::channel();
+    let first_failed_tx = Arc::new(Mutex::new(Some(first_failed_tx)));
+    let served = Arc::new(data.clone());
+    let hits_c = range0_hits.clone();
+    let tx_c = first_failed_tx.clone();
+    let worker = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let data = served.clone();
+            let hits = hits_c.clone();
+            let first_tx = tx_c.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8(req).unwrap();
+                let range = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_owned)
+                    })
+                    .unwrap();
+                let (s, e) = range.trim().split_once('-').unwrap();
+                let (start, end) = (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap() + 1);
+                if start == 0 && end - start > 1 {
+                    let nth = {
+                        let mut g = hits.lock().unwrap();
+                        g.push(Instant::now());
+                        g.len()
+                    };
+                    if nth == 1 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        if let Some(tx) = first_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        return;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"v-seek\"\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                    end - start,
+                    start,
+                    end - 1,
+                    data.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&data[start..end]).await;
+                }
+            });
+        }
+    });
+
+    let http = HttpEngine::new(RequestLimiter::default())
+        .unwrap()
+        .with_retry_base(Duration::from_millis(1));
+    let token = CancellationToken::new();
+    let source = http.probe(&url, &token).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (store, work) = registered(
+        temp.path(),
+        source.identity_digest(),
+        source.size(),
+        layout.clone(),
+    )
+    .await;
+    // 单连接 + 16 区间：播放器拖动到尾部区间 15 时，区间 0 会主动让出唯一连接槽。
+    let plan = Arc::new(http.plan_with_layout(source, 1, layout).unwrap());
+    let mut run = PreparedDownload::attach(
+        work,
+        PreparedRequest {
+            task_id: "task".into(),
+            plan: plan.clone(),
+            metadata: store.client(),
+            budget: BufferBudget::new(4, 65536).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let media = store.client().media.clone();
+    let seek_task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), first_failed_rx)
+            .await
+            .expect("区间 0 应先收到首个 500 + Retry-After: 2")
+            .unwrap();
+        // 等待区间 0 进入退避状态后再拖动播放器到文件尾部区间 15，触发 ReadOutcome::Yield。
+        for _ in 0..40 {
+            if plan.is_range_backing_off(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(plan.is_range_backing_off(0), "拖动前区间 0 应处于退避态");
+        if let Some(live) = media.get("task") {
+            live.focus(Some(15));
+        }
+    });
+
+    let report = tokio::time::timeout(Duration::from_secs(10), run.run(&token))
+        .await
+        .expect("边下边播拖动让出槽位后应在 Retry-After 到期后完成下载");
+    seek_task.await.unwrap();
+    assert!(report.transfer.is_ok(), "{:?}", report.transfer);
+    let hits = range0_hits.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "区间 0 应仅在退避到期后发起第二次请求");
+    let gap = hits[1].duration_since(hits[0]);
+    assert!(
+        gap >= Duration::from_millis(1900),
+        "边下边播拖动让出槽位后原区间仍须遵守 Retry-After: 2，实际间隔 {gap:?}"
+    );
+    let mut work = run.finish_io().await.unwrap();
+    let mut actual = vec![0; data.len()];
+    assert_eq!(work.read_at(0, &mut actual).unwrap(), data.len());
+    assert!(actual == data);
+    worker.abort();
+}

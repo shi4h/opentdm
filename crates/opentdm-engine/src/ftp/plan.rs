@@ -1,5 +1,9 @@
 //! FTP 的区间计划：与 HTTP 计划共用 `RangedPlan` 契约；每条区间独占一条控制连接，槽位限制本轮并发。
-use super::{session::Facts, stream::FtpStream, Location};
+use super::{
+    session::Facts,
+    stream::{FtpStream, FtpStreamParams},
+    Location,
+};
 use crate::http::limit::RequestLimiter;
 use crate::http::{ByteRange, Error, Failure, Result, RetrySnapshot, Stage, INITIAL_RANGES};
 use crate::transfer::{RangeStream, RangedPlan, Split};
@@ -12,10 +16,18 @@ use std::sync::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+struct RangeObserver {
+    quota: Arc<AtomicBool>,
+    streaming: Arc<AtomicBool>,
+    retry: tokio::sync::watch::Receiver<RetrySnapshot>,
+}
+
 struct Slot {
     range: ByteRange,
     limit: Arc<AtomicU64>,
     reserved: Arc<AtomicBool>,
+    observer: Option<RangeObserver>,
+    backoff: crate::transfer::RangeBackoffSlot,
 }
 
 /// 区间预约在完成、失败、取消和 future 丢弃时自动释放。
@@ -73,7 +85,7 @@ pub fn initial_layout(facts: &Facts) -> Vec<ByteRange> {
         .collect()
 }
 
-/// 布局按起点排序后必须无缝覆盖整个来源，区间非空且总数不超过 32。
+/// 布局按起点排序后必须无缝覆盖整个来源，区间非空且总数不超过 48（与 R20 账本容量一致）。
 fn tiles(layout: &[ByteRange], size: u64) -> bool {
     let mut sorted = layout.to_vec();
     sorted.sort_by_key(|range| range.start);
@@ -84,7 +96,7 @@ fn tiles(layout: &[ByteRange], size: u64) -> bool {
         }
         end = range.end;
     }
-    end == size && sorted.len() <= 32
+    end == size && sorted.len() <= 48
 }
 
 impl FtpPlan {
@@ -111,6 +123,8 @@ impl FtpPlan {
                 range,
                 limit: Arc::new(AtomicU64::new(range.end)),
                 reserved: Default::default(),
+                observer: None,
+                backoff: Default::default(),
             })
             .collect();
         Ok(Self {
@@ -142,7 +156,7 @@ impl RangedPlan for FtpPlan {
         self.slots().iter().map(|slot| slot.range).collect()
     }
     fn can_steal(&self) -> bool {
-        if self.slots().len() >= 32 {
+        if self.slots().len() >= 48 {
             return false;
         }
         self.facts.resumable && self.slots.available_permits() > 0
@@ -159,6 +173,8 @@ impl RangedPlan for FtpPlan {
             },
             limit: Arc::new(AtomicU64::new(split.end)),
             reserved: Default::default(),
+            observer: None,
+            backoff: Default::default(),
         });
     }
     fn playback(&self, urgent: bool) {
@@ -170,17 +186,108 @@ impl RangedPlan for FtpPlan {
     fn connections(&self) -> u8 {
         self.connections
     }
+    fn effective_concurrency(&self) -> usize {
+        let cap = if self.facts.resumable {
+            self.connections as usize
+        } else {
+            1
+        };
+        match self.limiter.effective_window() {
+            Some(window) => cap.min(window).max(1),
+            None => cap.max(1),
+        }
+    }
+    fn range_limit(&self) -> usize {
+        48
+    }
+    fn record_slow_reconnect(&self) {
+        self.limiter.record_slow_reconnect();
+    }
+    fn limiter_metrics(&self) -> Option<crate::http::limit::TaskLimiterMetrics> {
+        self.limiter.scoped_metrics()
+    }
     fn range_activity(&self) -> Vec<(&'static str, Option<RetrySnapshot>)> {
+        let now = std::time::Instant::now();
         self.slots()
             .iter()
             .map(|slot| {
-                if slot.reserved.load(Ordering::Acquire) {
+                if !slot.reserved.load(Ordering::Acquire) {
+                    let active_backoff = slot.backoff.lock().expect("读取区间退避状态").and_then(
+                        |(snapshot, until)| {
+                            let remaining = until.saturating_duration_since(now);
+                            if remaining.is_zero() {
+                                None
+                            } else {
+                                let mut live = snapshot;
+                                live.next_wait = remaining;
+                                Some(live)
+                            }
+                        },
+                    );
+                    return match active_backoff {
+                        Some(snapshot) => ("retrying", Some(snapshot)),
+                        None => ("waiting", None),
+                    };
+                }
+                let Some(observer) = slot.observer.as_ref() else {
+                    return ("waitingResource", None);
+                };
+                if observer.quota.load(Ordering::Acquire) {
+                    return ("waitingResource", None);
+                }
+                let snapshot = *observer.retry.borrow();
+                if snapshot.next_wait.is_zero() {
                     ("transferring", None)
                 } else {
-                    ("waiting", None)
+                    ("retrying", Some(snapshot))
                 }
             })
             .collect()
+    }
+    fn set_range_backoff(
+        &self,
+        index: usize,
+        backoff: Option<(RetrySnapshot, std::time::Instant)>,
+    ) {
+        if let Some(slot) = self.slots().get(index) {
+            *slot.backoff.lock().expect("写入区间退避状态") = backoff;
+        }
+    }
+    fn range_backoff_deadline(&self, index: usize) -> Option<std::time::Instant> {
+        let now = std::time::Instant::now();
+        self.slots().get(index).and_then(|slot| {
+            slot.backoff
+                .lock()
+                .expect("读取区间退避状态")
+                .and_then(|(_, until)| (until > now).then_some(until))
+        })
+    }
+    fn is_range_backing_off(&self, index: usize) -> bool {
+        let now = std::time::Instant::now();
+        self.slots().get(index).is_some_and(|slot| {
+            let has_deadline = slot
+                .backoff
+                .lock()
+                .expect("读取区间退避状态")
+                .is_some_and(|(_, until)| until > now);
+            if has_deadline {
+                return true;
+            }
+            slot.reserved.load(Ordering::Acquire)
+                && slot
+                    .observer
+                    .as_ref()
+                    .is_some_and(|obs| !obs.retry.borrow().next_wait.is_zero())
+        })
+    }
+    fn is_range_streaming(&self, index: usize) -> bool {
+        self.slots().get(index).is_some_and(|slot| {
+            slot.reserved.load(Ordering::Acquire)
+                && slot
+                    .observer
+                    .as_ref()
+                    .is_some_and(|observer| observer.streaming.load(Ordering::Acquire))
+        })
     }
     fn open_range(
         &self,
@@ -189,16 +296,28 @@ impl RangedPlan for FtpPlan {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Box<dyn RangeStream>>> {
         Box::pin(async move {
-            let (range, limit, reserved) = {
+            let (range, limit, reserved, backoff) = {
                 let slots = self.slots();
                 let slot = slots
                     .get(index)
                     .ok_or_else(|| Error::new(Stage::Input, Failure::InvalidInput))?;
-                (slot.range, slot.limit.clone(), slot.reserved.clone())
+                (
+                    slot.range,
+                    slot.limit.clone(),
+                    slot.reserved.clone(),
+                    slot.backoff.clone(),
+                )
             };
             reserved
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| Error::new(Stage::Quota, Failure::RangeBusy))?;
+            {
+                let mut guard = backoff.lock().expect("检查区间退避状态");
+                if guard.is_some_and(|(_, until)| until <= std::time::Instant::now()) {
+                    *guard = None;
+                }
+            }
+            self.slots()[index].observer = None;
             let reservation = Reservation(reserved);
             let permit = tokio::select! {
                 biased;
@@ -209,18 +328,48 @@ impl RangedPlan for FtpPlan {
             if received_prefix > range.end - range.start {
                 return Err(Error::new(Stage::Input, Failure::InvalidInput));
             }
-            let stream = FtpStream::new(
-                self.location.clone(),
+            let stream = FtpStream::new(FtpStreamParams {
+                location: self.location.clone(),
                 range,
                 received_prefix,
-                self.facts.resumable,
+                resumable: self.facts.resumable,
                 limit,
-                permit,
+                slot: permit,
                 reservation,
-                self.limiter.clone(),
+                backoff,
+                limiter: self.limiter.clone(),
                 cancel,
-            );
+            });
+            self.slots()[index].observer = Some(RangeObserver {
+                quota: stream.quota_wait(),
+                streaming: stream.streaming(),
+                retry: stream.watch_retry(),
+            });
             Ok(Box::new(stream) as Box<dyn RangeStream>)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FTP 并发上限仍为 32，账本布局与 R20 一致支持最多 48 个区间，拒绝 49 个区间。
+    #[test]
+    fn ftp_tiles_and_range_limit_support_forty_eight_ranges() {
+        let layout_48: Vec<_> = (0..48u64)
+            .map(|i| ByteRange {
+                start: i * 1024,
+                end: (i + 1) * 1024,
+            })
+            .collect();
+        assert!(tiles(&layout_48, 48 * 1024));
+        let layout_49: Vec<_> = (0..49u64)
+            .map(|i| ByteRange {
+                start: i * 1024,
+                end: (i + 1) * 1024,
+            })
+            .collect();
+        assert!(!tiles(&layout_49, 49 * 1024));
     }
 }

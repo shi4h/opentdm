@@ -340,3 +340,525 @@ async fn changed_segment_validator_refuses_old_prefix_and_unversioned_playlist_r
     ));
     server.abort();
 }
+
+/// HLS 断点重拉分段跳过已保存前缀期间 `is_range_streaming` 保持 false，避免误触发慢连接重连；
+/// 同时 `record_slow_reconnect()` 必须正确计入请求池诊断。
+#[tokio::test]
+async fn hls_prefix_skip_stays_non_streaming_and_records_slow_reconnect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let payload = vec![b'h'; 4096];
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let arrived_tx = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let manifest =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n#EXTINF:1,\n/seg0.ts\n".to_owned();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let manifest = manifest.clone();
+            let payload = payload.clone();
+            let arrived_tx = arrived_tx.clone();
+            let mut release_rx = release_rx.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&req);
+                let line = text.lines().next().unwrap_or("");
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let is_range = text
+                    .lines()
+                    .any(|line| line.to_ascii_lowercase().starts_with("range:"));
+                if path == "/index.m3u8" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"hls-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        manifest.len(),
+                        manifest
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"seg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // 先发前 1024 字节（仍在 skip=2048 前缀内），剩余数据等放行后再发。
+                    if socket.write_all(&payload[..1024]).await.is_err() {
+                        return;
+                    }
+                    if !is_range {
+                        if let Some(tx) = arrived_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx.wait_for(|ready| *ready).await;
+                    }
+                    let _ = socket.write_all(&payload[1024..]).await;
+                }
+            });
+        }
+    });
+
+    let pool = crate::http::limit::RequestLimiter::default();
+    let scoped = pool.scoped("hls-test".into(), None, false, 1);
+    let http = HttpEngine::new(scoped).unwrap();
+    let cancel = CancellationToken::new();
+    let source = Source::probe(&http, &format!("{base}/index.m3u8"), &cancel)
+        .await
+        .unwrap();
+    let plan = Arc::new(source.plan(&http, 2, source.ranges()).unwrap());
+    plan.record_slow_reconnect();
+    assert_eq!(plan.limiter_metrics().unwrap().slow_reconnects, 1);
+
+    // 从已保存前缀 2048 开始恢复，前 1024 字节仍在跳过范围内，不应标记 streaming。
+    let mut stream = plan.open_range(0, 2048, cancel.clone()).await.unwrap();
+    let check_plan = plan.clone();
+    let read_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        let event = stream.next(&mut buf).await;
+        (event, stream)
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived_rx)
+        .await
+        .expect("服务端应已发出前 1024 字节前缀")
+        .unwrap();
+    assert!(
+        !check_plan.is_range_streaming(0),
+        "HLS 跳过已保存前缀期间不应置位 is_range_streaming"
+    );
+    let _ = release_tx.send(true);
+    let (event, stream) = read_task.await.unwrap();
+    assert!(matches!(
+        event.unwrap(),
+        StreamEvent::Data { offset: 2048, .. }
+    ));
+    assert!(check_plan.is_range_streaming(0));
+    drop(stream);
+    server.abort();
+}
+
+/// 加密 HLS 在前一段 EOF 交付最后一批解密缓冲后，请求下一分段并等待响应头期间，
+/// `is_range_streaming` 必须保持 false，避免跨分段等待响应头时误触发慢连接重连。
+#[tokio::test]
+async fn encrypted_hls_cross_segment_handoff_stays_non_streaming_while_waiting_next_headers() {
+    use aes::Aes128;
+    use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let key = [0x42u8; 16];
+    let encrypt = |plain: &[u8], seq: u128| -> Vec<u8> {
+        let iv = seq.to_be_bytes();
+        let mut buf = vec![0u8; plain.len() + 16];
+        buf[..plain.len()].copy_from_slice(plain);
+        cbc::Encryptor::<Aes128>::new((&key).into(), (&iv).into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len())
+            .unwrap()
+            .to_vec()
+    };
+    let plain0 = vec![b'A'; 50];
+    let plain1 = vec![b'B'; 50];
+    let cipher0 = encrypt(&plain0, 0);
+    let cipher1 = encrypt(&plain1, 1);
+    let manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n#EXT-X-KEY:METHOD=AES-128,URI=\"/k.key\"\n#EXTINF:1,\n/seg0.ts\n#EXTINF:1,\n/seg1.ts\n".to_owned();
+
+    let (seg1_arrived_tx, seg1_arrived_rx) = tokio::sync::oneshot::channel();
+    let seg1_arrived_tx = Arc::new(std::sync::Mutex::new(Some(seg1_arrived_tx)));
+    let (seg1_release_tx, seg1_release_rx) = tokio::sync::watch::channel(false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut first_seg1 = true;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let manifest = manifest.clone();
+            let cipher0 = cipher0.clone();
+            let cipher1 = cipher1.clone();
+            let arrived_tx = seg1_arrived_tx.clone();
+            let mut release_rx = seg1_release_rx.clone();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 512];
+            while !req.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&req);
+            let path = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_owned();
+            let range_bounds = text.lines().find_map(|line| {
+                let value = line.to_ascii_lowercase();
+                let value = value.strip_prefix("range: bytes=")?;
+                let (s, e) = value.trim().split_once('-')?;
+                Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()? + 1))
+            });
+            let hold = path == "/seg1.ts" && range_bounds.is_none() && first_seg1;
+            if hold {
+                first_seg1 = false;
+            }
+            tokio::spawn(async move {
+                if hold {
+                    if let Some(tx) = arrived_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.wait_for(|ready| *ready).await;
+                }
+                let body: &[u8] = match path.as_str() {
+                    "/index.m3u8" => manifest.as_bytes(),
+                    "/k.key" => &key,
+                    "/seg0.ts" => &cipher0,
+                    "/seg1.ts" => &cipher1,
+                    _ => b"",
+                };
+                let (resp, slice) = if let Some((s, e)) = range_bounds {
+                    let e = e.min(body.len());
+                    (
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"enc-v1\"\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            e - 1,
+                            body.len(),
+                            e - s
+                        ),
+                        &body[s..e],
+                    )
+                } else {
+                    (
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"enc-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        ),
+                        body,
+                    )
+                };
+                if socket.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.write_all(slice).await;
+            });
+        }
+    });
+
+    let http = engine();
+    let cancel = CancellationToken::new();
+    let source = Source::probe(&http, &format!("{base}/index.m3u8"), &cancel)
+        .await
+        .unwrap();
+    let layout = vec![crate::http::ByteRange {
+        start: 0,
+        end: (plain0.len() + plain1.len()) as u64,
+    }];
+    let plan = Arc::new(source.plan(&http, 1, layout).unwrap());
+    let mut stream = plan.open_range(0, 0, cancel.clone()).await.unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64];
+    // 读完第 0 段全部 48 字节（含最后一块 Pkcs7 解密输出）。
+    while out.len() < plain0.len() {
+        match stream.next(&mut buf).await.unwrap() {
+            StreamEvent::Data { length, .. } => out.extend_from_slice(&buf[..length]),
+            other => panic!("意外事件：{other:?}"),
+        }
+    }
+    assert_eq!(out, plain0);
+    // 此时前一段已 EOF，不应仍残留 streaming == true。
+    assert!(!plan.is_range_streaming(0));
+
+    // 开始读取第 1 段（此时服务端卡住第 1 段响应头）：等待响应头期间必须保持 false。
+    let check_plan = plan.clone();
+    let next_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let event = stream.next(&mut buf).await.unwrap();
+        (event, buf, stream)
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), seg1_arrived_rx)
+        .await
+        .expect("服务端应已收到第 1 分段请求")
+        .unwrap();
+    assert!(
+        !check_plan.is_range_streaming(0),
+        "加密 HLS 等待下一分段响应头期间不应标记为正在正文传输"
+    );
+    let _ = seg1_release_tx.send(true);
+    let (event, mut buf, mut stream) = next_task.await.unwrap();
+    if let StreamEvent::Data { length, .. } = event {
+        out.extend_from_slice(&buf[..length]);
+    }
+    while out.len() < plain0.len() + plain1.len() {
+        if let StreamEvent::Data { length, .. } = stream.next(&mut buf).await.unwrap() {
+            out.extend_from_slice(&buf[..length]);
+        }
+    }
+    assert_eq!(&out[plain0.len()..], &plain1[..]);
+    server.abort();
+}
+
+/// HLS 主动慢重连必须准确计入每次分段请求，既不漏计尝试次数，也不得突破 R05 的 12 次上限。
+#[tokio::test]
+async fn hls_reconnect_counts_every_segment_request_and_enforces_attempt_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let payload = vec![b'x'; 32 * 1024];
+    let manifest =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n#EXTINF:1,\n/seg0.ts\n".to_owned();
+    let full_requests = Arc::new(AtomicUsize::new(0));
+    let fail_on_second = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_requests = full_requests.clone();
+    let server_fail = fail_on_second.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let manifest = manifest.clone();
+            let payload = payload.clone();
+            let requests = server_requests.clone();
+            let fail_second = server_fail.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&req);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let range_bounds = text.lines().find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    let value = lower.strip_prefix("range: bytes=")?;
+                    let (s, e) = value.trim().split_once('-')?;
+                    Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()? + 1))
+                });
+                if path == "/index.m3u8" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"m-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        manifest.len(),
+                        manifest
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if let Some((s, e)) = range_bounds {
+                    let e = e.min(payload.len());
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"seg-v1\"\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        e - 1,
+                        payload.len(),
+                        e - s
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(&payload[s..e]).await;
+                    return;
+                }
+                let nth = requests.fetch_add(1, Ordering::AcqRel) + 1;
+                if fail_second.load(Ordering::Acquire) && nth == 2 {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"seg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(resp.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&payload).await;
+                }
+            });
+        }
+    });
+
+    let http = engine();
+    let cancel = CancellationToken::new();
+    let source = Source::probe(&http, &format!("{base}/index.m3u8"), &cancel)
+        .await
+        .unwrap();
+
+    // 场景一：读取前 4096 字节后主动重连，第二次完整请求返回 404，尝试次数必须记为 2。
+    let plan = source.plan(&http, 1, source.ranges()).unwrap();
+    let mut stream = plan.open_range(0, 0, cancel.clone()).await.unwrap();
+    let mut read_bytes = 0usize;
+    let mut buf = [0u8; 4096];
+    while read_bytes < 4096 {
+        let StreamEvent::Data { length, .. } =
+            stream.next(&mut buf[..4096 - read_bytes]).await.unwrap()
+        else {
+            panic!("预期读取到分段正文");
+        };
+        read_bytes += length;
+    }
+    stream.reconnect().unwrap();
+    let err = stream.next(&mut buf).await.unwrap_err();
+    assert_eq!(full_requests.load(Ordering::Acquire), 2);
+    assert_eq!(err.failure, crate::http::Failure::HttpStatus(404));
+    assert_eq!(err.attempt, 2, "主动重连后的第二次分段请求必须计入尝试次数");
+
+    // 场景二：持续有进展地主动重连，第 12 次尝试后必须触发 AttemptsExhausted，不得发出第 13 次请求。
+    full_requests.store(0, Ordering::Release);
+    fail_on_second.store(false, Ordering::Release);
+    let plan = source.plan(&http, 1, source.ranges()).unwrap();
+    let mut stream = plan.open_range(0, 0, cancel).await.unwrap();
+    let mut chunk = [0u8; 1024];
+    for step in 1..=crate::http::MAX_ATTEMPTS {
+        let StreamEvent::Data { length, .. } = stream.next(&mut chunk).await.unwrap() else {
+            panic!("第 {step} 次请求预期读取到分段数据");
+        };
+        assert!(length > 0);
+        if step < crate::http::MAX_ATTEMPTS {
+            stream.reconnect().unwrap();
+        } else {
+            let exhausted = stream.reconnect().unwrap_err();
+            assert_eq!(exhausted.stage, crate::http::Stage::Retry);
+            assert_eq!(exhausted.failure, crate::http::Failure::AttemptsExhausted);
+            assert_eq!(exhausted.attempt, crate::http::MAX_ATTEMPTS);
+        }
+    }
+    assert_eq!(
+        full_requests.load(Ordering::Acquire),
+        usize::from(crate::http::MAX_ATTEMPTS)
+    );
+    server.abort();
+}
+
+/// HLS 区间在可重试错误退避期间必须通过 `range_activity` 上报 `retrying` 与 `RetrySnapshot`。
+#[tokio::test]
+async fn hls_range_activity_reports_retrying_backoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let payload = vec![b'r'; 4096];
+    let manifest =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n#EXTINF:1,\n/seg0.ts\n".to_owned();
+    let full_requests = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let reqs = full_requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let manifest = manifest.clone();
+            let payload = payload.clone();
+            let reqs = reqs.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&req);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let range_bounds = text.lines().find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    let value = lower.strip_prefix("range: bytes=")?;
+                    let (s, e) = value.trim().split_once('-')?;
+                    Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()? + 1))
+                });
+                if path == "/index.m3u8" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"m-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        manifest.len(),
+                        manifest
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if let Some((s, e)) = range_bounds {
+                    let e = e.min(payload.len());
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"seg-v1\"\r\nContent-Range: bytes {s}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        e - 1,
+                        payload.len(),
+                        e - s
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(&payload[s..e]).await;
+                    return;
+                }
+                if reqs.fetch_add(1, Ordering::AcqRel) == 0 {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"seg-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(resp.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&payload).await;
+                }
+            });
+        }
+    });
+
+    let http = engine();
+    let cancel = CancellationToken::new();
+    let source = Source::probe(&http, &format!("{base}/index.m3u8"), &cancel)
+        .await
+        .unwrap();
+    let plan = Arc::new(source.plan(&http, 1, source.ranges()).unwrap());
+    let mut stream = plan.open_range(0, 0, cancel).await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        loop {
+            match stream.next(&mut buf).await.unwrap() {
+                StreamEvent::Data { length, .. } => total += length,
+                StreamEvent::Complete => return total,
+                StreamEvent::Restart { .. } => panic!("可续传 HLS 不应要求重启"),
+            }
+        }
+    });
+
+    let mut observed = None;
+    for _ in 0..40 {
+        let activity = plan.range_activity();
+        if let Some(("retrying", Some(snapshot))) = activity.first().copied() {
+            observed = Some(snapshot);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let snapshot = observed.expect("HLS 遇到 503 退避期间必须上报 retrying 与 RetrySnapshot");
+    assert_eq!(snapshot.attempts, 1);
+    assert_eq!(
+        snapshot.last_failure,
+        Some(crate::http::Failure::HttpStatus(503))
+    );
+    assert!(!snapshot.next_wait.is_zero());
+    assert_eq!(reader.await.unwrap(), 4096);
+    assert_eq!(full_requests.load(Ordering::Acquire), 2);
+    server.abort();
+}

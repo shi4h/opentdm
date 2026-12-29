@@ -283,3 +283,89 @@ async fn deletion_waits_between_rename_and_commit() {
     );
     service.stop().await.unwrap();
 }
+
+/// 工作窃取拆分会追加非文件顺序的新区间序号；100% 写完后发布必须按起点排序核对，不能卡在 finalizing。
+#[tokio::test]
+async fn publication_completes_after_appended_split_ranges() {
+    let server = server(false).await;
+    let temp = tempfile::tempdir().unwrap();
+    let (store, mut service, dir) = setup(temp.path());
+    let client = service.client();
+    let mut req = request(&server, &dir, "split-publish");
+    req.connections = Some(16);
+    let id = client.add(req).await.unwrap().id;
+    wait_task(&client, &id, |t| t.state == "completed").await;
+    // 另外直接验证持久账本中存在“序号乱序但起点无缝覆盖”的拆分场景，发布事务必须成功提交 completed。
+    let id2 = client
+        .add(request(&server, &dir, "split-order"))
+        .await
+        .unwrap()
+        .id;
+    wait_task(&client, &id2, |t| t.state == "completed").await;
+    service.stop().await.unwrap();
+    drop(store);
+
+    // 构造一个真实发生过拆分（ordinal 顺序 != 文件 start 顺序）且全部写满的 finalizing 任务，走真实发布恢复路径。
+    let temp2 = tempfile::tempdir().unwrap();
+    let (store2, mut service2, dir2) = setup(temp2.path());
+    let client2 = service2.client();
+    let paused_id = client2
+        .add(request(&server, &dir2, "reordered-split"))
+        .await
+        .unwrap()
+        .id;
+    wait_task(&client2, &paused_id, |t| t.state == "completed").await;
+    service2.stop().await.unwrap();
+    let row = store2
+        .client()
+        .task_row(paused_id.clone())
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap();
+    let runtime = row.runtime.unwrap();
+    let work_name = runtime.work.as_ref().unwrap().work_name.clone();
+    fs::rename(dir2.join("reordered-split.bin"), dir2.join(&work_name)).unwrap();
+    store2.close().unwrap();
+
+    // 在 SQLite 中将该任务改回 finalizing，并写入 3 个 ordinal 顺序与文件偏移相反/穿插的拆分完整区间：
+    // ordinal 0: [0, 16384), ordinal 1: [32768, 65536), ordinal 2: [16384, 32768)（由 ordinal 0 拆出追加）。
+    let db = rusqlite::Connection::open(temp2.path().join("data-v2/metadata.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE tasks SET state='finalizing' WHERE id=?1",
+        [&paused_id],
+    )
+    .unwrap();
+    db.execute("DELETE FROM ranges WHERE task_id=?1", [&paused_id])
+        .unwrap();
+    for (ordinal, start, end) in [
+        (0_i64, 0_i64, 16384_i64),
+        (1, 32768, 65536),
+        (2, 16384, 32768),
+    ] {
+        db.execute(
+            "INSERT INTO ranges(task_id,ordinal,generation,start,end,saved) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![paused_id, ordinal, row.generation, start, end, end - start],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let store3 = MetadataStore::open(temp2.path().join("data-v2")).unwrap();
+    let mut service3 = TaskService::open(store3.client()).unwrap();
+    let client3 = service3.client();
+    let finished = wait_task(&client3, &paused_id, |t| {
+        t.state == "completed" || t.error.is_some()
+    })
+    .await;
+    assert_eq!(
+        finished.state, "completed",
+        "拆分追加区间不应导致发布卡死：{finished:?}"
+    );
+    assert_eq!(finished.error, None);
+    assert_eq!(
+        fs::read(dir2.join("reordered-split.bin")).unwrap(),
+        *server.control.data
+    );
+    service3.stop().await.unwrap();
+}

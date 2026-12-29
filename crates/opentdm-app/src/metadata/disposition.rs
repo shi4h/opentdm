@@ -59,10 +59,12 @@ fn persist_intent(
     {
         return Err(Error::InvalidState);
     }
-    // 所有区间都必须首尾相接且完整保存，零长度任务允许空布局。
+    // 区间按账本序号追加，工作窃取拆分后序号顺序未必等于文件顺序；必须按起点排序后再核对无缝覆盖。
+    let mut ranges = transactions::read_ranges(&tx, &task.id)?;
+    ranges.sort_by_key(|range| range.start);
     let mut end = 0;
-    for range in transactions::read_ranges(&tx, &task.id)? {
-        if range.start != end || range.saved != range.end - range.start {
+    for range in ranges {
+        if range.start != end || range.end <= end || range.saved != range.end - range.start {
             return Err(Error::InvalidState);
         }
         end = range.end;

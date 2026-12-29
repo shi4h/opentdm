@@ -10,10 +10,16 @@ use crate::{
 };
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use opentdm_engine::{
-    http::{limit::RequestLimiter, CancellationToken},
-    writer::WriteSnapshot,
+    http::{
+        limit::{RequestLimiter, SampleContext, TaskLimiterMetrics},
+        CancellationToken,
+    },
+    writer::{WriteSnapshot, WriterClient, WriterMetrics},
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    time::Instant,
+};
 use tokio::sync::watch;
 mod batches;
 mod files;
@@ -27,6 +33,160 @@ enum Phase {
     Running,
     Saving,
 }
+/// 单次采样输入：封装速度、并发、区间覆盖与拆分状态，用于精确判定尾部与峰值速度。
+#[derive(Clone, Copy)]
+struct TrackerSample {
+    speed: u64,
+    working: u8,
+    incomplete: u8,
+    total_ranges: u8,
+    window: u8,
+    resumable: bool,
+    can_split: bool,
+}
+
+struct RunMetricsTracker {
+    started_at: Instant,
+    initial_written: u64,
+    peak_speed: Option<u64>,
+    active_samples: u64,
+    active_sum: u64,
+    peak_active: u8,
+    max_incomplete: u8,
+    tail_started_at: Option<Instant>,
+    last_tail_ms: u64,
+}
+impl RunMetricsTracker {
+    /// 初始化本轮下载的内存性能追踪器，记录启动时刻与起始已写字节数。
+    fn new(initial_written: u64) -> Self {
+        Self {
+            started_at: Instant::now(),
+            initial_written,
+            peak_speed: None,
+            active_samples: 0,
+            active_sum: 0,
+            peak_active: 0,
+            max_incomplete: 0,
+            tail_started_at: None,
+            last_tail_ms: 0,
+        }
+    }
+    /// 纳入一次周期采样，更新峰值速度、活跃并发均值以及严格界定后的尾部耗时。
+    fn sample(&mut self, input: TrackerSample) {
+        self.peak_speed = Some(self.peak_speed.map_or(input.speed, |p| p.max(input.speed)));
+        self.active_samples = self.active_samples.saturating_add(1);
+        self.active_sum = self.active_sum.saturating_add(u64::from(input.working));
+        self.peak_active = self.peak_active.max(input.working);
+        self.max_incomplete = self.max_incomplete.max(input.incomplete);
+        let now = Instant::now();
+        // 不可续传或单区间任务不存在多连接拖尾；多区间任务须已实际完成至少一个区间、
+        // 且剩余区间少于当前有效并行规模（窗口与历史最大区间数的较小值）且不可继续拆分，才计为尾部。
+        let effective_target = input
+            .window
+            .min(self.max_incomplete.max(input.total_ranges));
+        let completed_some = input.total_ranges > input.incomplete;
+        let in_tail = input.resumable
+            && input.total_ranges > 1
+            && completed_some
+            && input.incomplete > 0
+            && effective_target > 1
+            && input.incomplete < effective_target
+            && !input.can_split;
+        if in_tail {
+            let started = *self.tail_started_at.get_or_insert(now);
+            self.last_tail_ms = now
+                .duration_since(started)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+        } else if input.incomplete == 0 {
+            if let Some(started) = self.tail_started_at.take() {
+                self.last_tail_ms = now
+                    .duration_since(started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+            }
+        } else {
+            self.tail_started_at = None;
+            self.last_tail_ms = 0;
+        }
+    }
+    /// 任务结束前补算最后一段未满周期的新增字节吞吐，避免首包延迟较高的短任务峰值落为 0。
+    fn record_final_segment(&mut self, written: u64, last_sample: Option<(Instant, u64)>) {
+        let Some(current_peak) = self.peak_speed else {
+            return;
+        };
+        let Some((last_time, last_written)) = last_sample else {
+            return;
+        };
+        let delta = written.saturating_sub(last_written);
+        if delta > 0 {
+            let tail_speed = (delta as f64 / last_time.elapsed().as_secs_f64().max(0.001)) as u64;
+            self.peak_speed = Some(current_peak.max(tail_speed));
+        }
+    }
+    /// 聚合本轮耗时、吞吐、请求池、写入器与发布阶段指标，生成脱敏的性能摘要快照。
+    fn snapshot(
+        &self,
+        written: u64,
+        limiter: Option<TaskLimiterMetrics>,
+        writer: Option<WriterMetrics>,
+        range_rates: Vec<(usize, u64)>,
+        finalize_ms: u64,
+    ) -> TaskMetrics {
+        let elapsed = self.started_at.elapsed();
+        let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        let delta_bytes = written.saturating_sub(self.initial_written);
+        let avg_speed = if elapsed_ms > 0 {
+            (delta_bytes as f64 / elapsed.as_secs_f64().max(0.001)) as u64
+        } else {
+            0
+        };
+        let avg_active_connections = if self.active_samples > 0 {
+            self.active_sum as f64 / self.active_samples as f64
+        } else {
+            0.0
+        };
+        let tail_ms = self.tail_started_at.map_or(self.last_tail_ms, |t| {
+            t.elapsed().as_millis().min(u64::MAX as u128) as u64
+        });
+        let peak_speed = self.peak_speed.map(|p| p.max(avg_speed));
+        let lim = limiter.unwrap_or_default();
+        let wr = writer.unwrap_or_default();
+        TaskMetrics {
+            elapsed_ms,
+            avg_speed,
+            peak_speed,
+            avg_active_connections,
+            peak_active_connections: self.peak_active.max(lim.peak_connections),
+            current_window: lim.current_window,
+            effective_cap: lim.effective_cap,
+            error_events: lim.error_events,
+            status_429: lim.status_429,
+            status_503: lim.status_503,
+            disk_pressure_events: lim.disk_pressure_events,
+            slow_reconnects: lim.slow_reconnects,
+            ttfb_avg_ms: lim.ttfb_total_ms.checked_div(lim.ttfb_count).unwrap_or(0),
+            ttfb_max_ms: lim.ttfb_max_ms,
+            write_io_avg_us: wr.write_io_us.checked_div(wr.write_count).unwrap_or(0),
+            write_io_max_us: wr.write_io_max_us,
+            slow_write_count: wr.slow_write_count,
+            queue_wait_avg_us: wr.queue_wait_us.checked_div(wr.write_count).unwrap_or(0),
+            queue_wait_max_us: wr.queue_wait_max_us,
+            sync_blocked_writes: wr.sync_blocked_writes,
+            sync_count: wr.sync_count,
+            sync_avg_us: wr.sync_total_us.checked_div(wr.sync_count).unwrap_or(0),
+            sync_max_us: wr.sync_max_us,
+            steal_count: wr.steal_count,
+            steal_bytes: wr.steal_bytes,
+            tail_ms,
+            finalize_ms,
+            rate_limited: lim.rate_limited,
+            adjustments: lim.adjustments,
+            range_rates,
+        }
+    }
+}
+
 struct Activity {
     _slot: Option<super::scheduling::Slot>,
     operation: u64,
@@ -36,6 +196,8 @@ struct Activity {
     action: Option<Reply<()>>,
     pauses: Vec<Reply<()>>,
     plan: Option<std::sync::Arc<dyn opentdm_engine::transfer::RangedPlan>>,
+    writer: Option<WriterClient>,
+    tracker: Option<RunMetricsTracker>,
     sample: Option<(std::time::Instant, u64)>,
     progress: Option<watch::Receiver<WriteSnapshot>>,
     held: Option<Held>,
@@ -48,6 +210,7 @@ struct Entry {
     view: TaskView,
     operation: u64,
     activity: Option<Activity>,
+    metrics: Option<TaskMetrics>,
 }
 struct Submission {
     fingerprint: [u8; 32],
@@ -126,6 +289,7 @@ impl Actor {
                         view: summary(row),
                         operation: 0,
                         activity: None,
+                        metrics: None,
                     },
                 );
             }
@@ -316,6 +480,8 @@ impl Actor {
                 action: None,
                 pauses: Vec::new(),
                 plan: None,
+                writer: None,
+                tracker: None,
                 sample: None,
                 progress: None,
                 held: None,
@@ -526,6 +692,8 @@ impl Actor {
             action: Some(reply),
             pauses: Vec::new(),
             plan: None,
+            writer: None,
+            tracker: None,
             sample: None,
             progress: None,
             held: None,
@@ -607,12 +775,12 @@ impl Actor {
     }
     /// 详情只查询一个任务的区间，保持与当前列表相同的 revision。
     async fn details(&self, id: &str) -> Result<TaskDetails> {
-        let task = self
+        let entry = self
             .entries
             .get(id)
-            .ok_or(ServiceError::new(ErrorCode::NotFound))?
-            .view
-            .clone();
+            .ok_or(ServiceError::new(ErrorCode::NotFound))?;
+        let task = entry.view.clone();
+        let metrics = entry.metrics.clone();
         let ranges = self
             .resources
             .metadata
@@ -623,6 +791,7 @@ impl Actor {
             revision: self.revision,
             task,
             ranges,
+            metrics,
         })
     }
     /// 完成候选保留工作身份并要求 finalizing；此票不执行物理发布，也不把满字节改成 completed。
@@ -733,6 +902,7 @@ impl Actor {
                                                 },
                                                 operation: 0,
                                                 activity: None,
+                                                metrics: None,
                                             },
                                         );
                                         self.changed();
@@ -745,7 +915,15 @@ impl Actor {
                         Err(error) => Err(error.into()),
                     };
                     // 接收失败或命中已有重复提交时，本次临时 task_id 未入 tasks 表，立即清理孤儿凭据。
-                    if has_login && !matches!(received, Ok(AddResult { duplicate: false, .. })) {
+                    if has_login
+                        && !matches!(
+                            received,
+                            Ok(AddResult {
+                                duplicate: false,
+                                ..
+                            })
+                        )
+                    {
                         if let Ok(pending) = self.resources.metadata.reap_unused_ftp_logins() {
                             let _ = pending.resolve().await;
                         }
@@ -865,7 +1043,14 @@ impl Actor {
                 }
                 activity.phase = Phase::Running;
                 activity.plan = Some(run.observed_plan());
-                activity.progress = Some(run.watch_written());
+                let progress = run.watch_written();
+                let initial_written = progress.borrow().written;
+                let started_at = Instant::now();
+                activity.writer = Some(run.writer_client());
+                activity.tracker = Some(RunMetricsTracker::new(initial_written));
+                // 使用启动时刻与初始已写字节作为首次采样基线，避免只经历一次采样的短任务峰值落为 0。
+                activity.sample = Some((started_at, initial_written));
+                activity.progress = Some(progress);
                 let cancel = activity.cancel.clone();
                 if activity.pause || self.closing {
                     cancel.cancel();
@@ -915,12 +1100,38 @@ impl Actor {
     }
     /// 停止结果先核对保存，再提交 paused／failed／finalizing；保存失败保留运行器和文件锁。
     async fn finished(&mut self, event: Finished) {
-        self.limiter.finish(&event.id);
-        self.resources.ftp_pool.finish(&event.id);
         let Some(mut activity) = self.take_activity(&event.id, event.operation) else {
+            self.limiter.finish(&event.id);
+            self.resources.ftp_pool.finish(&event.id);
             return;
         };
         let mut held = event.held;
+        // 在请求池清理任务反馈前采集最终内存性能摘要。
+        if let Some(entry) = self.entries.get_mut(&event.id) {
+            if let Some(tracker) = activity.tracker.as_mut() {
+                let pool = if matches!(entry.view.protocol, super::scheduling::Protocol::Ftp) {
+                    &self.resources.ftp_pool
+                } else {
+                    &self.limiter
+                };
+                let written = activity
+                    .progress
+                    .as_ref()
+                    .map_or(entry.view.written_bytes, |p| p.borrow().written);
+                tracker.record_final_segment(written, activity.sample);
+                let writer_metrics = activity.writer.as_ref().map(WriterClient::metrics);
+                let finalize_ms = entry.metrics.as_ref().map_or(0, |m| m.finalize_ms);
+                entry.metrics = Some(tracker.snapshot(
+                    written,
+                    pool.task_metrics(&event.id),
+                    writer_metrics,
+                    Vec::new(),
+                    finalize_ms,
+                ));
+            }
+        }
+        self.limiter.finish(&event.id);
+        self.resources.ftp_pool.finish(&event.id);
         if self.files.removing.contains_key(&event.id) {
             // 删除代次拒绝本轮最后的检查点是预期结果，但实际写线程必须先退出。
             drop(held.run.finish_io().await);
@@ -1240,7 +1451,60 @@ impl Actor {
                         entry.view.speed,
                         entry.view.resumable,
                     ) != (working, waiting, speed, Some(resumable));
-                    pool.sample(&id, speed, backoff.0);
+                    let incomplete_ranges = activity
+                        .writer
+                        .as_ref()
+                        .map_or(0, |w| w.incomplete_ranges().min(u8::MAX as usize) as u8);
+                    let rate_limit_bps =
+                        u64::from(self.resources.metadata.admission.rate()).saturating_mul(1024);
+                    pool.sample_with(
+                        &id,
+                        SampleContext {
+                            speed,
+                            retrying_ranges: backoff.0,
+                            incomplete_ranges,
+                            rate_limit_bps,
+                        },
+                    );
+                    if let Some(tracker) = activity.tracker.as_mut() {
+                        let lim = pool.task_metrics(&id);
+                        let current_window = lim.as_ref().map_or(working, |m| m.current_window);
+                        let total_ranges = plan.ranges().len().min(u8::MAX as usize) as u8;
+                        let can_split = plan.can_steal()
+                            && activity.writer.as_ref().is_some_and(|w| {
+                                w.active_range_rates().iter().any(|&(_, rem, _)| {
+                                    rem >= opentdm_engine::writer::MIN_STEAL_REMAINING
+                                })
+                            });
+                        tracker.sample(TrackerSample {
+                            speed,
+                            working,
+                            incomplete: incomplete_ranges,
+                            total_ranges,
+                            window: current_window,
+                            resumable,
+                            can_split,
+                        });
+                        let writer_metrics = activity.writer.as_ref().map(WriterClient::metrics);
+                        let range_rates = activity
+                            .writer
+                            .as_ref()
+                            .map(|w| {
+                                w.active_range_rates()
+                                    .into_iter()
+                                    .map(|(idx, _, rate)| (idx, rate.unwrap_or(0.0) as u64))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let finalize_ms = entry.metrics.as_ref().map_or(0, |m| m.finalize_ms);
+                        entry.metrics = Some(tracker.snapshot(
+                            written,
+                            lim,
+                            writer_metrics,
+                            range_rates,
+                            finalize_ms,
+                        ));
+                    }
                     entry.view.working = working;
                     entry.view.waiting = waiting;
                     entry.view.speed = speed;
@@ -1321,5 +1585,111 @@ fn acceptance(result: Acceptance) -> Result<AddResult> {
             duplicate: true,
         }),
         Acceptance::Deleted(_) => Err(ServiceError::new(ErrorCode::Deleted)),
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    /// 不可拆分/单区间任务及全分段在传的少分段任务不得误计为尾部；短任务未采样前峰值应为 None。
+    #[test]
+    fn tail_timer_waits_until_unsplittable_and_resets_when_filled() {
+        let mut tracker = RunMetricsTracker::new(0);
+        // 首次采样前结束的极短任务，peak_speed 应为 None（暂无样本）。
+        let instant = tracker.snapshot(1_048_576, None, None, Vec::new(), 0);
+        assert_eq!(instant.peak_speed, None);
+
+        // 不可续传单区间 HTTP：全程不计尾部。
+        tracker.sample(TrackerSample {
+            speed: 5_000_000,
+            working: 1,
+            incomplete: 1,
+            total_ranges: 1,
+            window: 6,
+            resumable: false,
+            can_split: false,
+        });
+        assert_eq!(tracker.snapshot(100, None, None, Vec::new(), 0).tail_ms, 0);
+
+        // 仅 2 分段 HLS：两段均未完成时不计尾部，完成后剩 1 段才开始计尾部。
+        let mut hls = RunMetricsTracker::new(0);
+        hls.sample(TrackerSample {
+            speed: 2_000_000,
+            working: 2,
+            incomplete: 2,
+            total_ranges: 2,
+            window: 6,
+            resumable: true,
+            can_split: false,
+        });
+        assert_eq!(hls.snapshot(100, None, None, Vec::new(), 0).tail_ms, 0);
+        hls.sample(TrackerSample {
+            speed: 1_000_000,
+            working: 1,
+            incomplete: 1,
+            total_ranges: 2,
+            window: 6,
+            resumable: true,
+            can_split: false,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(hls.snapshot(200, None, None, Vec::new(), 0).tail_ms >= 15);
+
+        // HTTP 升窗 24 -> 32 且仍有可拆分空间时不得误启尾部；补齐区间后清零。
+        let mut http = RunMetricsTracker::new(0);
+        http.sample(TrackerSample {
+            speed: 10_000_000,
+            working: 24,
+            incomplete: 24,
+            total_ranges: 24,
+            window: 32,
+            resumable: true,
+            can_split: true,
+        });
+        assert_eq!(http.snapshot(100, None, None, Vec::new(), 0).tail_ms, 0);
+        http.sample(TrackerSample {
+            speed: 5_000_000,
+            working: 2,
+            incomplete: 2,
+            total_ranges: 24,
+            window: 32,
+            resumable: true,
+            can_split: false,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(http.snapshot(200, None, None, Vec::new(), 0).tail_ms >= 15);
+        http.sample(TrackerSample {
+            speed: 12_000_000,
+            working: 32,
+            incomplete: 32,
+            total_ranges: 32,
+            window: 32,
+            resumable: true,
+            can_split: false,
+        });
+        assert_eq!(http.snapshot(300, None, None, Vec::new(), 0).tail_ms, 0);
+        assert_eq!(
+            http.snapshot(300, None, None, Vec::new(), 0).peak_speed,
+            Some(12_000_000)
+        );
+
+        // 首包延迟导致首次采样速度为 0、随后在下次采样前写完 1 MiB 结束：补算最后一段有效吞吐，峰值不得为 0。
+        let mut slow_ttfb = RunMetricsTracker::new(0);
+        slow_ttfb.sample(TrackerSample {
+            speed: 0,
+            working: 1,
+            incomplete: 1,
+            total_ranges: 1,
+            window: 6,
+            resumable: true,
+            can_split: false,
+        });
+        let last_sample_time = Instant::now() - std::time::Duration::from_millis(200);
+        slow_ttfb.record_final_segment(1_048_576, Some((last_sample_time, 0)));
+        let summary = slow_ttfb.snapshot(1_048_576, None, None, Vec::new(), 0);
+        assert!(summary
+            .peak_speed
+            .is_some_and(|p| p >= summary.avg_speed && p > 0));
     }
 }

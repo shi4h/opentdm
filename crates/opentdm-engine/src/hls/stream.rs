@@ -1,16 +1,19 @@
 //! 单条逻辑区间的 HLS 数据流：逐段整段拉取、流式解密并按区间截取；断线后从包含当前位置的分段开头重取并丢弃已交付前缀。
 use super::{plan::Reservation, source::Keys, Segment};
 use crate::http::{
-    retry::RetryState, ByteRange, Failure, Fetched, HttpEngine, Result, Stage, StreamEvent,
-    BUFFER_SIZE,
+    retry::RetryState, ByteRange, Error, Failure, Fetched, HttpEngine, Result, RetrySnapshot,
+    Stage, StreamEvent, BUFFER_SIZE, MAX_ATTEMPTS,
 };
-use crate::transfer::RangeStream;
+use crate::transfer::{RangeBackoffSlot, RangeStream};
 use aes::Aes128;
 use cbc::cipher::{block_padding::Pkcs7, generic_array::GenericArray, BlockDecryptMut, KeyIvInit};
 use futures_util::future::BoxFuture;
 use std::{
-    sync::{atomic::AtomicU64, atomic::Ordering, Arc},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
@@ -58,6 +61,10 @@ pub struct HlsStream {
     cancel: CancellationToken,
     slot: Option<OwnedSemaphorePermit>,
     reservation: Option<Reservation>,
+    quota_wait: Arc<AtomicBool>,
+    streaming: Arc<AtomicBool>,
+    backoff: RangeBackoffSlot,
+    retry_updates: tokio::sync::watch::Sender<RetrySnapshot>,
     current: Option<Current>,
     pending: Vec<u8>,
     pending_at: usize,
@@ -66,30 +73,47 @@ pub struct HlsStream {
     resumable: bool,
     restart: bool,
     awaiting_reset: bool,
+    count_next_open: bool,
     last_segment: Option<usize>,
 }
 
+pub(super) struct HlsStreamParams {
+    pub engine: HttpEngine,
+    pub segments: Arc<Vec<Segment>>,
+    pub keys: Keys,
+    pub range: ByteRange,
+    pub received_prefix: u64,
+    pub limit: Arc<AtomicU64>,
+    pub slot: OwnedSemaphorePermit,
+    pub reservation: Reservation,
+    pub backoff: RangeBackoffSlot,
+    pub cancel: CancellationToken,
+}
+
 impl HlsStream {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        engine: HttpEngine,
-        segments: Arc<Vec<Segment>>,
-        keys: Keys,
-        range: ByteRange,
-        received_prefix: u64,
-        limit: Arc<AtomicU64>,
-        slot: OwnedSemaphorePermit,
-        reservation: Reservation,
-        cancel: CancellationToken,
-    ) -> Self {
+    pub(super) fn new(params: HlsStreamParams) -> Self {
+        let HlsStreamParams {
+            engine,
+            segments,
+            keys,
+            range,
+            received_prefix,
+            limit,
+            slot,
+            reservation,
+            backoff,
+            cancel,
+        } = params;
         let position = range.start + received_prefix;
         let mut retry = RetryState::new(position);
         retry.range = Some(range);
+        let (retry_updates, _) = tokio::sync::watch::channel(retry.snapshot());
         let resumable = segments.iter().all(|s| s.version.is_some());
         Self {
             resumable,
             restart: !resumable,
             awaiting_reset: false,
+            count_next_open: true,
             last_segment: None,
             engine,
             segments,
@@ -101,6 +125,10 @@ impl HlsStream {
             cancel,
             slot: Some(slot),
             reservation: Some(reservation),
+            quota_wait: Default::default(),
+            streaming: Default::default(),
+            backoff,
+            retry_updates,
             current: None,
             pending: Vec::new(),
             pending_at: 0,
@@ -109,20 +137,57 @@ impl HlsStream {
         }
     }
 
+    /// 订阅当前区间的重试退避快照，供计划与自动调度读取。
+    pub(super) fn watch_retry(&self) -> tokio::sync::watch::Receiver<RetrySnapshot> {
+        self.retry_updates.subscribe()
+    }
+
+    /// 返回请求池额度等待标记，用于区分排队等待资源与实际传输。
+    pub(super) fn quota_wait(&self) -> Arc<AtomicBool> {
+        self.quota_wait.clone()
+    }
+
+    /// 返回正文传输状态标记，供慢连接监测排除响应头与跳过前缀阶段。
+    pub(super) fn streaming(&self) -> Arc<AtomicBool> {
+        self.streaming.clone()
+    }
+
+    /// 发布最新重试快照到观察通道，确保退避开始与结束及时对上层可见。
+    fn publish_retry(&self) {
+        self.retry_updates.send_replace(self.retry.snapshot());
+    }
+
     /// 区间末端可被拆分缩短，只减不增。
     fn end(&self) -> u64 {
         self.limit.load(Ordering::Acquire).min(self.range.end)
     }
 
     fn finish(&mut self) {
+        self.quota_wait.store(false, Ordering::Release);
+        self.streaming.store(false, Ordering::Release);
         self.current = None;
         self.slot = None;
         self.reservation = None;
         self.terminal = true;
     }
 
+    /// 主动慢连接重连：关闭当前分段连接并沿用既有 `RetryState` 预算，下次发请求时计入新尝试。
+    pub fn reconnect(&mut self) -> Result<()> {
+        self.drop_connection();
+        self.count_next_open = true;
+        if let Err(error) = self.retry.reconnect(self.position) {
+            self.finish();
+            self.publish_retry();
+            return Err(error);
+        }
+        self.publish_retry();
+        Ok(())
+    }
+
     /// 丢弃连接及其未交付的暂存；重连后按已交付位置重新推算要丢弃的前缀。
     fn drop_connection(&mut self) {
+        self.quota_wait.store(false, Ordering::Release);
+        self.streaming.store(false, Ordering::Release);
         self.current = None;
         self.restart = !self.resumable;
         self.pending.clear();
@@ -132,6 +197,7 @@ impl HlsStream {
     pub async fn next(&mut self, buffer: &mut [u8]) -> Result<StreamEvent> {
         if self.cancel.is_cancelled() && !self.terminal {
             self.finish();
+            self.publish_retry();
             return Err(self.retry.error(Stage::Body, Failure::Cancelled));
         }
         if buffer.is_empty() || buffer.len() > BUFFER_SIZE {
@@ -144,10 +210,13 @@ impl HlsStream {
         if result.is_err() || matches!(result, Ok(StreamEvent::Complete)) {
             self.finish();
         }
+        self.publish_retry();
         result
     }
 
     async fn open_segment(&mut self) -> Result<bool> {
+        // 开始请求下一分段前先明确清除正文传输状态，避免等待响应头期间被误判为正在传输。
+        self.streaming.store(false, Ordering::Release);
         let index = self
             .segments
             .partition_point(|segment| segment.end() <= self.position);
@@ -157,31 +226,39 @@ impl HlsStream {
             .ok_or_else(|| self.retry.error(Stage::Input, Failure::InvalidInput))?
             .clone();
         if !self.retry.next_wait.is_zero() {
-            self.retry.wait(&self.cancel).await?;
+            self.publish_retry();
+            self.set_active_backoff(self.retry.next_wait);
+            let waited = self.retry.wait(&self.cancel).await;
+            self.clear_active_backoff();
+            waited?;
+            self.publish_retry();
         }
         if self.last_segment != Some(index) {
-            // Opening the next healthy segment isn't a retry. For a full restart keep
-            // the accumulated failure budget until the original high-water is passed.
+            // 切换到下一健康分段只重置单段尝试与无进展计数，严格保留本逻辑区间的累计等待预算。
             if self.resumable || self.retry.last_failure.is_none() {
-                self.retry = RetryState::new(self.position);
-                self.retry.range = Some(self.range);
+                self.retry.reset_segment(self.position);
+                self.count_next_open = true;
             }
             self.last_segment = Some(index);
         }
-        if self.retry.attempts == 0 {
-            self.retry.attempts = 1;
+        // 统一在实际发起分段请求前计数，覆盖首请求、失败重试与主动慢重连，且不重复计数。
+        if self.count_next_open {
+            self.retry.attempts += 1;
+            self.count_next_open = false;
         }
+        self.publish_retry();
         let body = match self
             .engine
-            .open_fetch(&segment.url, None, &self.cancel)
+            .open_fetch_tracked(&segment.url, None, self.quota_wait.clone(), &self.cancel)
             .await
         {
             Ok(body) => body,
-            Err(error) => {
+            Err((error, retry_after)) => {
+                self.report_error(error.failure);
                 if !retryable(error.failure) {
                     return Err(self.retry.error(error.stage, error.failure));
                 }
-                self.failed(error.failure)?;
+                self.failed(error.failure, retry_after)?;
                 self.restart = !self.resumable;
                 return Ok(false);
             }
@@ -205,6 +282,7 @@ impl HlsStream {
                 Some(cbc::Decryptor::<Aes128>::new(secret.into(), &key.iv.into()))
             }
         };
+        let skip = self.position - segment.start;
         self.current = Some(Current {
             body,
             index,
@@ -212,15 +290,55 @@ impl HlsStream {
             held: Vec::new(),
             received: 0,
             produced: 0,
-            skip: self.position - segment.start,
+            skip,
         });
+        // 断点重拉分段时须先跳过已保存前缀；跳过期间不向写入端交付新字节，不能标记为正在正文传输。
+        self.streaming.store(skip == 0, Ordering::Release);
         Ok(true)
     }
 
-    fn failed(&mut self, failure: Failure) -> Result<()> {
-        self.retry
-            .failed(failure, self.position, None, RETRY_BASE)?;
-        self.retry.attempts += 1;
+    /// 实际发生网络或服务端失败时立即向请求池上报一次错误，用户取消不计入。
+    fn report_error(&self, failure: Failure) {
+        if failure != Failure::Cancelled {
+            self.engine.limiter().error();
+        }
+    }
+
+    /// 将当前退避窗口写入逻辑区间共享槽位，确保让出槽位或中途丢弃后仍能延续退避要求。
+    fn set_active_backoff(&self, wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let mut snapshot = self.retry.snapshot();
+        snapshot.attempts = snapshot.attempts.min(MAX_ATTEMPTS.saturating_sub(1));
+        snapshot.next_wait = wait;
+        *self.backoff.lock().expect("写入区间退避状态") = Some((snapshot, Instant::now() + wait));
+    }
+
+    /// 退避正常完成或取消时清除逻辑区间上的退避窗口。
+    fn clear_active_backoff(&self) {
+        *self.backoff.lock().expect("清除区间退避状态") = None;
+    }
+
+    /// 在分段流因预算耗尽退出前，若服务端给出了 `Retry-After`，立即写入计划槽位以消除重领空窗。
+    fn record_terminal_backoff(&self, error: &Error) {
+        if let Some(wait) = error.retry_after.filter(|wait| !wait.is_zero()) {
+            self.set_active_backoff(wait);
+        }
+    }
+
+    /// 可重试失败进入退避：遵守服务端 `Retry-After` 并累计 R05 等待预算，下次发请求时计入新尝试。
+    fn failed(&mut self, failure: Failure, retry_after: Option<Duration>) -> Result<()> {
+        if let Err(error) = self
+            .retry
+            .failed(failure, self.position, retry_after, RETRY_BASE)
+        {
+            self.record_terminal_backoff(&error);
+            return Err(error);
+        }
+        self.count_next_open = true;
+        self.publish_retry();
+        self.set_active_backoff(self.retry.next_wait);
         Ok(())
     }
 
@@ -232,11 +350,12 @@ impl HlsStream {
         let count = match read {
             Ok(count) => count,
             Err(error) => {
+                self.report_error(error.failure);
                 if error.failure == Failure::Cancelled || !retryable(error.failure) {
                     return Err(self.retry.error(error.stage, error.failure));
                 }
                 self.drop_connection();
-                return self.failed(error.failure);
+                return self.failed(error.failure, None);
             }
         };
         if count > 0 {
@@ -263,7 +382,8 @@ impl HlsStream {
         }
         if current.received != segment.cipher_len {
             self.drop_connection();
-            return self.failed(Failure::ShortRead);
+            self.report_error(Failure::ShortRead);
+            return self.failed(Failure::ShortRead, None);
         }
         if let Some(decryptor) = current.decryptor.take() {
             let mut last = std::mem::take(&mut current.held);
@@ -279,6 +399,7 @@ impl HlsStream {
         if current.produced != segment.plain_len {
             return Err(self.retry.error(Stage::Body, Failure::SourceChanged));
         }
+        self.streaming.store(false, Ordering::Release);
         self.current = None;
         Ok(())
     }
@@ -295,7 +416,7 @@ impl HlsStream {
                 self.restart = false;
                 self.awaiting_reset = true;
                 return Ok(StreamEvent::Restart {
-                    attempt: self.retry.attempts.max(1),
+                    attempt: self.retry.attempts + 1,
                 });
             }
             let end = self.end();
@@ -316,6 +437,11 @@ impl HlsStream {
                 }
                 let offset = self.position;
                 self.position += length as u64;
+                // 仅当底层分段连接仍存活时才置位正文传输；若分段已 EOF（current 为 None），
+                // 说明正在交付最后一批解密缓冲，不得重新置位以免污染下一段等待响应头阶段。
+                if self.current.is_some() {
+                    self.streaming.store(true, Ordering::Release);
+                }
                 return Ok(StreamEvent::Data { offset, length });
             }
             if self.current.is_none() && !self.open_segment().await? {
@@ -340,5 +466,8 @@ impl RangeStream for HlsStream {
         self.awaiting_reset = false;
         self.position = 0;
         Ok(())
+    }
+    fn reconnect(&mut self) -> Result<()> {
+        HlsStream::reconnect(self)
     }
 }

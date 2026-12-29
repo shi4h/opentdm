@@ -67,6 +67,8 @@ pub struct Error {
     pub attempt: u8,
     pub no_progress: u8,
     pub waited: Duration,
+    /// 服务端在最后一次失败响应中要求的最早重试延迟；跨预算重领时仍须遵守。
+    pub retry_after: Option<Duration>,
 }
 impl Error {
     /// 初始错误不假造重试统计；传输层会在返回前补上当前区间真实计数。
@@ -78,6 +80,7 @@ impl Error {
             attempt: 0,
             no_progress: 0,
             waited: Duration::ZERO,
+            retry_after: None,
         }
     }
 }

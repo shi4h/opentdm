@@ -64,8 +64,19 @@ function renderTask(task) {
   setText('error-attempts', failureAttempts(task));
   setText('error-reason', task.error || '—');
 
+  const perf = task.metrics;
+  setProperty(document.querySelector('#metrics-panel'), 'hidden', !perf);
+  if (perf) {
+    const peakText = perf.peakSpeed == null ? '暂无样本' : `${bytes(perf.peakSpeed)}/s`;
+    setText('metrics-speed', `均速 ${bytes(perf.avgSpeed)}/s｜峰值 ${peakText}｜耗时 ${(perf.elapsedMs / 1000).toFixed(1)} s`);
+    setText('metrics-concurrency', `活跃均值 ${Number(perf.avgActiveConnections || 0).toFixed(1)} / 峰值 ${perf.peakActiveConnections}｜窗口 ${perf.currentWindow} / 上限 ${perf.effectiveCap}`);
+    setText('metrics-network', `错误 ${perf.errorEvents}｜429 ${perf.status429}｜503 ${perf.status503}｜慢重连 ${perf.slowReconnects}｜首字节 ${perf.ttfbAvgMs} / ${perf.ttfbMaxMs} ms`);
+    setText('metrics-disk', `拆分 ${perf.stealCount} 次（${bytes(perf.stealBytes)}）｜同步 ${perf.syncCount} 次（峰值 ${(perf.syncMaxUs / 1000).toFixed(1)} ms）｜压力 ${perf.diskPressureEvents}｜校验 ${perf.finalizeMs} ms`);
+  }
+
   const acting = pending?.id === task.id && pending?.revision === refresh.revision();
-  setProperty(document.querySelector('#copy-diagnostic'), 'disabled', acting || !task.error);
+  // 所有已选中任务均可复制诊断（包含正常完成任务的性能摘要；失败任务额外附带失败诊断）。
+  setProperty(document.querySelector('#copy-diagnostic'), 'disabled', acting);
   setProperty(document.querySelector('#retry-task'), 'disabled', acting || Boolean(task.operation) || (task.state !== 'failed' && !(task.state === 'finalizing' && task.error)));
   setText('retry-task', task.operation === 'checking' ? '校验中…' : '重试');
   renderChunks(task);
@@ -82,6 +93,7 @@ function renderEmpty() {
   setText('task-speed', '速度 —');
   setText('task-remaining', '剩余时间 —');
   setProperty(document.querySelector('#failure-panel'), 'hidden', true);
+  setProperty(document.querySelector('#metrics-panel'), 'hidden', true);
   setProperty(document.querySelector('#copy-diagnostic'), 'disabled', true);
   setProperty(document.querySelector('#retry-task'), 'disabled', true);
   setText('retry-task', '重试');

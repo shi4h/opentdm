@@ -1,5 +1,8 @@
 use crate::{files::WorkRecord, metadata};
-use opentdm_engine::{http::limit::QuotaSnapshot, writer::BufferSnapshot};
+use opentdm_engine::{
+    http::limit::{QuotaSnapshot, WindowAdjustment},
+    writer::BufferSnapshot,
+};
 use std::{fmt, path::PathBuf};
 
 pub type Result<T> = std::result::Result<T, ServiceError>;
@@ -148,11 +151,48 @@ pub struct TaskSnapshot {
     pub revision: u64,
     pub tasks: Vec<TaskView>,
 }
+/// 任务级内存性能诊断摘要；不包含 URL、路径、认证头或原始响应体。
+#[derive(Debug, Clone, Default)]
+pub struct TaskMetrics {
+    pub elapsed_ms: u64,
+    pub avg_speed: u64,
+    /// 周期采样取得的峰值速度；任务在首个采样周期前结束时为 `None`（暂无样本）。
+    pub peak_speed: Option<u64>,
+    pub avg_active_connections: f64,
+    pub peak_active_connections: u8,
+    pub current_window: u8,
+    pub effective_cap: u8,
+    pub error_events: u64,
+    pub status_429: u64,
+    pub status_503: u64,
+    pub disk_pressure_events: u64,
+    pub slow_reconnects: u64,
+    pub ttfb_avg_ms: u64,
+    pub ttfb_max_ms: u64,
+    pub write_io_avg_us: u64,
+    pub write_io_max_us: u64,
+    pub slow_write_count: u64,
+    pub queue_wait_avg_us: u64,
+    pub queue_wait_max_us: u64,
+    pub sync_blocked_writes: u64,
+    pub sync_count: u64,
+    pub sync_avg_us: u64,
+    pub sync_max_us: u64,
+    pub steal_count: u64,
+    pub steal_bytes: u64,
+    pub tail_ms: u64,
+    pub finalize_ms: u64,
+    pub rate_limited: bool,
+    pub adjustments: Vec<WindowAdjustment>,
+    pub range_rates: Vec<(usize, u64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskDetails {
     pub revision: u64,
     pub task: TaskView,
     pub ranges: Vec<metadata::RangeRecord>,
+    pub metrics: Option<TaskMetrics>,
 }
 #[derive(Debug, Clone)]
 pub struct ResourceSnapshot {

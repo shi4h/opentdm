@@ -140,7 +140,7 @@ impl Admission {
             _ = tokio::time::sleep(wait) => true,
         }
     }
-    fn rate(&self) -> u32 {
+    pub(crate) fn rate(&self) -> u32 {
         let config = self.config();
         match (config.download_kib, config.write_kib) {
             (0, n) | (n, 0) => n,

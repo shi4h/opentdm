@@ -28,4 +28,6 @@ impl Segment {
 }
 
 #[cfg(test)]
+mod retry_after_tests;
+#[cfg(test)]
 mod tests;

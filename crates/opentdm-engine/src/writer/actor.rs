@@ -1,14 +1,20 @@
 use super::*;
 use crate::http::CancellationToken;
-use std::sync::{
-    mpsc::{self, SyncSender},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
-/// 在写入线程内、与写入严格排序地执行拆分；`apply` 在账本修改后立即缩短受害传输的末端。
+/// 在写入线程内、与写入严格排序地执行拆分；`can_split` 在实际挑选受害区间时实时核对（如排除正处于退避期的区间），
+/// `apply` 在账本修改后立即缩短受害传输的末端。
 pub struct StealRequest {
     pub min_remaining: u64,
+    pub can_split: Box<dyn Fn(usize) -> bool + Send>,
     pub apply: Box<dyn FnOnce(&crate::transfer::Split) + Send>,
 }
 pub struct WriteRequest {
@@ -24,7 +30,12 @@ pub struct ReadBlock {
 }
 enum Command {
     Read(u64, u64, usize, oneshot::Sender<Result<ReadBlock>>),
-    Write(WriteRequest, oneshot::Sender<Result<WriteAck>>),
+    Write {
+        request: WriteRequest,
+        enqueued_at: Instant,
+        enqueued_sync_epoch: u64,
+        reply: oneshot::Sender<Result<WriteAck>>,
+    },
     Sync(oneshot::Sender<Result<SyncProof>>),
     Reset(ResetRange, oneshot::Sender<Result<()>>),
     Steal(
@@ -41,6 +52,13 @@ struct Gate {
     accepting: bool,
     shutdown: bool,
 }
+/// 供异步上层无阻塞读取的写入诊断和活跃区间速率快照。
+#[derive(Default)]
+struct SharedTelemetry {
+    metrics: WriterMetrics,
+    /// 每个区间的 `(remaining_bytes, recent_rate_bps, last_write_at)`，已完成区间 `remaining == 0`。
+    ranges: Vec<(u64, Option<f64>, Option<Instant>)>,
+}
 #[derive(Clone)]
 pub struct WriterClient {
     sender: SyncSender<Envelope>,
@@ -48,6 +66,8 @@ pub struct WriterClient {
     gate: Arc<Mutex<Gate>>,
     budget: BufferBudget,
     status: watch::Receiver<WriteSnapshot>,
+    sync_epoch: Arc<AtomicU64>,
+    telemetry: Arc<Mutex<SharedTelemetry>>,
 }
 pub struct Writer<T: WriteTarget> {
     client: WriterClient,
@@ -74,7 +94,18 @@ impl<T: WriteTarget> Writer<T> {
         });
         let (ready, startup) = mpsc::sync_channel(1);
         let (finished, done) = watch::channel(false);
+        let sync_epoch = Arc::new(AtomicU64::new(0));
+        let telemetry = Arc::new(Mutex::new(SharedTelemetry {
+            metrics: WriterMetrics::default(),
+            ranges: plan
+                .ranges
+                .iter()
+                .map(|r| (r.range.end - r.range.start - r.written, None, None))
+                .collect(),
+        }));
         let worker_gate = gate.clone();
+        let worker_sync_epoch = sync_epoch.clone();
+        let worker_telemetry = telemetry.clone();
         let worker = std::thread::Builder::new()
             .name("opentdm-writer".into())
             .spawn(move || {
@@ -101,6 +132,9 @@ impl<T: WriteTarget> Writer<T> {
                         plan,
                         sequence: 0,
                         fatal: None,
+                        metrics: WriterMetrics::default(),
+                        sync_epoch: worker_sync_epoch,
+                        telemetry: worker_telemetry,
                     };
                     while let Ok(envelope) = receiver.recv() {
                         if matches!(envelope.command, Command::Shutdown) {
@@ -141,6 +175,8 @@ impl<T: WriteTarget> Writer<T> {
                 gate,
                 budget,
                 status: observed,
+                sync_epoch,
+                telemetry,
             },
             worker: Some(worker),
             done,
@@ -202,6 +238,58 @@ impl WriterClient {
     pub fn seal(&self) {
         self.gate.lock().unwrap().accepting = false;
     }
+    /// 读取写入线程累计的性能诊断指标，不进入磁盘队列、不阻塞网络或 UI。
+    pub fn metrics(&self) -> WriterMetrics {
+        self.telemetry.lock().unwrap().metrics.clone()
+    }
+    /// 返回所有尚未写完区间的 `(range_index, remaining_bytes, recent_rate_bps)`。
+    pub fn active_range_rates(&self) -> Vec<(usize, u64, Option<f64>)> {
+        self.telemetry
+            .lock()
+            .unwrap()
+            .ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (remaining, rate, _))| {
+                (*remaining > 0).then_some((index, *remaining, *rate))
+            })
+            .collect()
+    }
+    /// 检查除 `exclude` 外是否存在尚未完成且近期（`max_age` 内）实际写入过新字节的同伴区间，
+    /// 排除已完成区间、仅收到响应头但 0 字节写入以及已过期的历史速率缓存。
+    pub fn has_recent_peer_progress(&self, exclude: usize, max_age: Duration) -> bool {
+        let now = Instant::now();
+        self.telemetry
+            .lock()
+            .unwrap()
+            .ranges
+            .iter()
+            .enumerate()
+            .any(|(index, &(remaining, _, last_write))| {
+                index != exclude
+                    && remaining > 0
+                    && last_write.is_some_and(|t| now.saturating_duration_since(t) <= max_age)
+            })
+    }
+    /// 返回尚未写完的区间总数。
+    pub fn incomplete_ranges(&self) -> usize {
+        self.telemetry
+            .lock()
+            .unwrap()
+            .ranges
+            .iter()
+            .filter(|(remaining, _, _)| *remaining > 0)
+            .count()
+    }
+    /// 是否已有至少一个未完成区间采集到有效近期速率（>= 0.5s）。
+    pub fn has_measured_active_range(&self) -> bool {
+        self.telemetry
+            .lock()
+            .unwrap()
+            .ranges
+            .iter()
+            .any(|(remaining, rate, _)| *remaining > 0 && rate.is_some())
+    }
     /// 数据发送的额度等待可取消；一旦接受必须等待真实写入 ACK，不能靠取消 future 伪装停止。
     pub async fn write(
         &self,
@@ -221,9 +309,16 @@ impl WriterClient {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            let enqueued_at = Instant::now();
+            let enqueued_sync_epoch = self.sync_epoch.load(Ordering::Acquire);
             self.sender
                 .try_send(Envelope {
-                    command: Command::Write(request, reply),
+                    command: Command::Write {
+                        request,
+                        enqueued_at,
+                        enqueued_sync_epoch,
+                        reply,
+                    },
                     _slot: Some(slot),
                 })
                 .map_err(|_| Error::Closed)?;
@@ -289,24 +384,87 @@ struct State {
     sequence: u64,
     fatal: Option<Error>,
     pace: Vec<Pace>,
+    metrics: WriterMetrics,
+    sync_epoch: Arc<AtomicU64>,
+    telemetry: Arc<Mutex<SharedTelemetry>>,
 }
-/// 区间自首次确认写入起的平均速率，只用于按剩余时间挑选与切分窃取对象，不进入持久账本。
-#[derive(Default, Clone, Copy)]
+impl State {
+    fn publish_telemetry(&self) {
+        let now = Instant::now();
+        let mut shared = self.telemetry.lock().unwrap();
+        shared.metrics = self.metrics.clone();
+        shared.ranges.clear();
+        shared.ranges.extend(
+            self.plan
+                .ranges
+                .iter()
+                .enumerate()
+                .map(|(index, progress)| {
+                    let rem = progress.range.end - progress.range.start - progress.written;
+                    let rate = (rem > 0).then(|| self.pace[index].rate_at(now)).flatten();
+                    (rem, rate, self.pace[index].last_write)
+                }),
+        );
+    }
+}
+
+/// 滑动窗口速率（最近 5 秒，10 × 500ms 分桶），仅反映近期写入表现，不进入持久账本。
+const PACE_BUCKETS: usize = 10;
+const PACE_BUCKET_MS: u64 = 500;
+const PACE_WINDOW_SECS: f64 = (PACE_BUCKETS as u64 * PACE_BUCKET_MS) as f64 / 1000.0;
+
+#[derive(Clone, Copy)]
 struct Pace {
-    since: Option<std::time::Instant>,
-    bytes: u64,
+    since: Option<Instant>,
+    last_write: Option<Instant>,
+    buckets: [(u64, u64); PACE_BUCKETS],
 }
-impl Pace {
-    fn record(&mut self, length: u64) {
-        match self.since {
-            None => self.since = Some(std::time::Instant::now()),
-            Some(_) => self.bytes += length,
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            since: None,
+            last_write: None,
+            buckets: [(u64::MAX, 0); PACE_BUCKETS],
         }
     }
-    /// 观察不足半秒不给速率，避免连接建立抖动决定拆分比例。
-    fn rate(&self) -> Option<f64> {
-        let elapsed = self.since?.elapsed().as_secs_f64();
-        (elapsed >= 0.5 && self.bytes > 0).then(|| self.bytes as f64 / elapsed)
+}
+impl Pace {
+    fn record(&mut self, length: u64, now: Instant) {
+        self.last_write = Some(now);
+        let origin = match self.since {
+            None => {
+                self.since = Some(now);
+                // 首次确认写入作为时间起点，不将建连之前的空等计入第一批吞吐。
+                return;
+            }
+            Some(origin) => origin,
+        };
+        let slot = now.duration_since(origin).as_millis() as u64 / PACE_BUCKET_MS;
+        let idx = (slot as usize) % PACE_BUCKETS;
+        if self.buckets[idx].0 == slot {
+            self.buckets[idx].1 = self.buckets[idx].1.saturating_add(length);
+        } else {
+            self.buckets[idx] = (slot, length);
+        }
+    }
+    /// 观察不足半秒不给速率，避免连接建立抖动决定拆分比例；超过 5 秒只统计近 5 秒窗口。
+    fn rate_at(&self, now: Instant) -> Option<f64> {
+        let origin = self.since?;
+        let elapsed = now.duration_since(origin).as_secs_f64();
+        if elapsed < 0.5 {
+            return None;
+        }
+        let current_slot = now.duration_since(origin).as_millis() as u64 / PACE_BUCKET_MS;
+        let min_slot = current_slot.saturating_sub(PACE_BUCKETS as u64 - 1);
+        let bytes: u64 = self
+            .buckets
+            .iter()
+            .filter_map(|&(slot, count)| {
+                (slot != u64::MAX && slot >= min_slot && slot <= current_slot).then_some(count)
+            })
+            .sum();
+        let window = elapsed.min(PACE_WINDOW_SECS);
+        Some(bytes as f64 / window)
     }
 }
 
@@ -346,12 +504,19 @@ fn handle<T: WriteTarget>(target: &mut T, state: &mut State, command: Command, g
             })();
             let _ = reply.send(result);
         }
-        Command::Write(request, reply) => {
-            let result = write(target, state, request);
+        Command::Write {
+            request,
+            enqueued_at,
+            enqueued_sync_epoch,
+            reply,
+        } => {
+            let result = write(target, state, request, enqueued_at, enqueued_sync_epoch);
             if let Err(error @ Error::Write(_)) = &result {
                 state.fatal = Some(error.clone());
                 gate.lock().unwrap().accepting = false;
             }
+            // 先发布最新遥测再发送回执，保证调用方收到 ACK 后立即查询即可见最新进度与速率。
+            state.publish_telemetry();
             let _ = reply.send(result);
         }
         Command::Sync(reply) => {
@@ -359,21 +524,25 @@ fn handle<T: WriteTarget>(target: &mut T, state: &mut State, command: Command, g
             if result.is_err() {
                 gate.lock().unwrap().accepting = false;
             }
+            state.publish_telemetry();
             let _ = reply.send(result);
         }
         Command::Reset(request, reply) => {
             let result = reset(state, request);
+            state.publish_telemetry();
             let _ = reply.send(result);
         }
         Command::Steal(request, reply) => {
-            let _ = reply.send(steal(state, request));
+            let result = steal(state, request);
+            state.publish_telemetry();
+            let _ = reply.send(result);
         }
         Command::Shutdown => {}
     }
 }
 /// 只改内存账本与传输末端；数据库拆分事务由调用方在同一保存闸门内提交，失败即任务级错误。
-/// 受害区间取预计剩余时间最长者（未测得速率按其他区间中位数估计，停滞者最优先）；
-/// 边界按速度比例分配：慢区间只保留与其速度相称的部分，其余交给新连接，速度未知时对半。
+/// 受害区间取预计剩余时间最长者（仅统计未完成活跃区间的近期滑动速率，彻底剔除已完成区间干扰）；
+/// 边界按受害区间速率与活跃同伴中位数比例分配：慢区间只保留与其速度相称的部分，其余交给新连接。
 fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::transfer::Split>> {
     if let Some(error) = &state.fatal {
         return Err(error.clone());
@@ -381,18 +550,34 @@ fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::trans
     if state.plan.ranges.len() >= 48 {
         return Ok(None);
     }
+    let now = Instant::now();
     let remaining =
         |progress: &RangeProgress| progress.range.end - progress.range.start - progress.written;
-    let mut known: Vec<f64> = state.pace.iter().filter_map(Pace::rate).collect();
+    let mut active_rates: Vec<(usize, f64)> = state
+        .plan
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, progress)| remaining(progress) > 0)
+        .filter_map(|(index, _)| {
+            state.pace[index]
+                .rate_at(now)
+                .filter(|rate| *rate > 0.0)
+                .map(|rate| (index, rate))
+        })
+        .collect();
+    let mut known: Vec<f64> = active_rates.iter().map(|&(_, rate)| rate).collect();
     known.sort_by(f64::total_cmp);
     let median = known.get(known.len() / 2).copied();
-    let rate_of = |index: usize| state.pace[index].rate().or(median);
+    let rate_of = |index: usize| state.pace[index].rate_at(now).or(median);
     let Some((victim, _)) = state
         .plan
         .ranges
         .iter()
         .enumerate()
-        .filter(|(_, progress)| remaining(progress) >= request.min_remaining)
+        .filter(|(index, progress)| {
+            (request.can_split)(*index) && remaining(progress) >= request.min_remaining
+        })
         .map(|(index, progress)| {
             let seconds = rate_of(index).map_or(remaining(progress) as f64, |rate| {
                 remaining(progress) as f64 / rate.max(1024.0)
@@ -404,15 +589,14 @@ fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::trans
         return Ok(None);
     };
     let victim_rate = rate_of(victim);
-    let peer_rate = state
-        .pace
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != victim)
-        .filter_map(|(_, pace)| pace.rate())
-        .max_by(f64::total_cmp);
+    // 同伴参考速率取其他未完成活跃区间的中位数，避免瞬时极值把切分比例拉偏。
+    active_rates.retain(|&(index, _)| index != victim);
+    active_rates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let peer_rate = active_rates
+        .get(active_rates.len() / 2)
+        .map(|&(_, rate)| rate);
     let share = match (victim_rate, peer_rate) {
-        (Some(slow), Some(fast)) => (slow / (slow + fast)).clamp(0.05, 0.95),
+        (Some(slow), Some(fast)) if slow + fast > 0.0 => (slow / (slow + fast)).clamp(0.10, 0.90),
         _ => 0.5,
     };
     let progress = &mut state.plan.ranges[victim];
@@ -424,6 +608,7 @@ fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::trans
         return Ok(None);
     }
     let end = progress.range.end;
+    let stolen_bytes = end - boundary;
     progress.range.end = boundary;
     let new_index = state.plan.ranges.len();
     state.pace.push(Pace::default());
@@ -434,6 +619,8 @@ fn steal(state: &mut State, request: StealRequest) -> Result<Option<crate::trans
         },
         written: 0,
     });
+    state.metrics.steal_count = state.metrics.steal_count.saturating_add(1);
+    state.metrics.steal_bytes = state.metrics.steal_bytes.saturating_add(stolen_bytes);
     let split = crate::transfer::Split {
         victim,
         new_index,
@@ -448,6 +635,8 @@ fn write<T: WriteTarget>(
     target: &mut T,
     state: &mut State,
     request: WriteRequest,
+    enqueued_at: Instant,
+    enqueued_sync_epoch: u64,
 ) -> Result<WriteAck> {
     if let Some(error) = &state.fatal {
         return Err(error.clone());
@@ -471,17 +660,38 @@ fn write<T: WriteTarget>(
     {
         return Err(Error::Bounds);
     }
+    let io_start = Instant::now();
+    let queue_wait = io_start.saturating_duration_since(enqueued_at);
+    let blocked_by_sync = state.sync_epoch.load(Ordering::Acquire) != enqueued_sync_epoch;
     target
         .write_at(request.offset, request.buffer.bytes())
         .map_err(Error::Write)?;
+    let io_end = Instant::now();
+    let write_io = io_end.saturating_duration_since(io_start);
+    let write_io_us = write_io.as_micros().min(u64::MAX as u128) as u64;
+    let queue_wait_us = queue_wait.as_micros().min(u64::MAX as u128) as u64;
+    state.metrics.write_count = state.metrics.write_count.saturating_add(1);
+    state.metrics.write_io_us = state.metrics.write_io_us.saturating_add(write_io_us);
+    state.metrics.write_io_max_us = state.metrics.write_io_max_us.max(write_io_us);
+    if write_io >= Duration::from_millis(40) {
+        state.metrics.slow_write_count = state.metrics.slow_write_count.saturating_add(1);
+    }
+    state.metrics.queue_wait_us = state.metrics.queue_wait_us.saturating_add(queue_wait_us);
+    state.metrics.queue_wait_max_us = state.metrics.queue_wait_max_us.max(queue_wait_us);
+    if blocked_by_sync {
+        state.metrics.sync_blocked_writes = state.metrics.sync_blocked_writes.saturating_add(1);
+    }
     progress.written += length;
     let written = progress.written;
-    state.pace[request.range].record(length);
+    state.pace[request.range].record(length, io_end);
     Ok(WriteAck {
         generation: state.plan.generation,
         range: request.range,
         written,
         total_written: total(&state.plan),
+        queue_wait,
+        write_io,
+        blocked_by_sync,
     })
 }
 /// 文件同步成功之后才快照全部区间；证明无法从预设长度或未确认的写入生成。
@@ -489,7 +699,21 @@ fn sync<T: WriteTarget>(target: &mut T, state: &mut State) -> Result<SyncProof> 
     if let Some(error) = &state.fatal {
         return Err(error.clone());
     }
-    target.sync_all().map_err(Error::Sync)?;
+    state.sync_epoch.fetch_add(1, Ordering::AcqRel);
+    let started = Instant::now();
+    let result = target.sync_all().map_err(Error::Sync);
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    state.sync_epoch.fetch_add(1, Ordering::AcqRel);
+    state.metrics.sync_count = state.metrics.sync_count.saturating_add(1);
+    state.metrics.sync_total_us = state.metrics.sync_total_us.saturating_add(elapsed_us);
+    state.metrics.sync_max_us = state.metrics.sync_max_us.max(elapsed_us);
+    if elapsed_us >= 250_000 {
+        state.metrics.consecutive_slow_syncs =
+            state.metrics.consecutive_slow_syncs.saturating_add(1);
+    } else {
+        state.metrics.consecutive_slow_syncs = 0;
+    }
+    result?;
     state.sequence = state.sequence.checked_add(1).ok_or(Error::InvalidPlan)?;
     Ok(SyncProof {
         plan: state.plan.clone(),

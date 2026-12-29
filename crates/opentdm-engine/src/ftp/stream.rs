@@ -5,11 +5,18 @@ use super::{
     Location,
 };
 use crate::http::limit::{Permit, RequestClass, RequestLimiter};
-use crate::http::{retry::RetryState, ByteRange, Failure, Result, Stage, StreamEvent, BUFFER_SIZE};
+use crate::http::{
+    retry::RetryState, ByteRange, Failure, Result, RetrySnapshot, Stage, StreamEvent, BUFFER_SIZE,
+    MAX_ATTEMPTS,
+};
+use crate::transfer::RangeBackoffSlot;
 use futures_util::future::BoxFuture;
 use std::{
-    sync::{atomic::AtomicU64, atomic::Ordering, Arc},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 use suppaftp::tokio::{AsyncNativeTlsStream, TransferStream};
 use tokio::{io::AsyncReadExt, sync::OwnedSemaphorePermit};
@@ -40,27 +47,49 @@ pub struct FtpStream {
     cancel: CancellationToken,
     slot: Option<OwnedSemaphorePermit>,
     reservation: Option<Reservation>,
+    quota_wait: Arc<AtomicBool>,
+    streaming: Arc<AtomicBool>,
+    backoff: RangeBackoffSlot,
+    retry_updates: tokio::sync::watch::Sender<RetrySnapshot>,
     limiter: RequestLimiter,
     permit: Option<Permit>,
     quantum: usize,
+    rate_window_start: Instant,
+    rate_window_bytes: u64,
+    smoothed_bps: u64,
+    last_congested_check: Instant,
     restart: bool,
     awaiting_reset: bool,
     terminal: bool,
 }
 
+pub(super) struct FtpStreamParams {
+    pub location: Arc<Location>,
+    pub range: ByteRange,
+    pub received_prefix: u64,
+    pub resumable: bool,
+    pub limit: Arc<AtomicU64>,
+    pub slot: OwnedSemaphorePermit,
+    pub reservation: Reservation,
+    pub backoff: RangeBackoffSlot,
+    pub limiter: RequestLimiter,
+    pub cancel: CancellationToken,
+}
+
 impl FtpStream {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        location: Arc<Location>,
-        range: ByteRange,
-        received_prefix: u64,
-        resumable: bool,
-        limit: Arc<AtomicU64>,
-        slot: OwnedSemaphorePermit,
-        reservation: Reservation,
-        limiter: RequestLimiter,
-        cancel: CancellationToken,
-    ) -> Self {
+    pub(super) fn new(params: FtpStreamParams) -> Self {
+        let FtpStreamParams {
+            location,
+            range,
+            received_prefix,
+            resumable,
+            limit,
+            slot,
+            reservation,
+            backoff,
+            limiter,
+            cancel,
+        } = params;
         let position = if resumable {
             range.start + received_prefix
         } else {
@@ -68,6 +97,8 @@ impl FtpStream {
         };
         let mut retry = RetryState::new(position);
         retry.range = Some(range);
+        let (retry_updates, _) = tokio::sync::watch::channel(retry.snapshot());
+        let now = Instant::now();
         Self {
             transfer: None,
             client: None,
@@ -80,13 +111,57 @@ impl FtpStream {
             cancel,
             slot: Some(slot),
             reservation: Some(reservation),
+            quota_wait: Default::default(),
+            streaming: Default::default(),
+            backoff,
+            retry_updates,
             limiter,
             permit: None,
             quantum: 0,
+            rate_window_start: now,
+            rate_window_bytes: 0,
+            smoothed_bps: 0,
+            last_congested_check: now,
             restart: !resumable,
             awaiting_reset: false,
             terminal: false,
         }
+    }
+
+    /// 订阅当前区间的重试退避快照，供计划与自动调度读取。
+    pub(super) fn watch_retry(&self) -> tokio::sync::watch::Receiver<RetrySnapshot> {
+        self.retry_updates.subscribe()
+    }
+
+    /// 返回请求池额度等待标记，用于区分排队等待资源与实际传输。
+    pub(super) fn quota_wait(&self) -> Arc<AtomicBool> {
+        self.quota_wait.clone()
+    }
+
+    /// 返回正文传输状态标记，供慢连接监测排除控制连接握手阶段。
+    pub(super) fn streaming(&self) -> Arc<AtomicBool> {
+        self.streaming.clone()
+    }
+
+    /// 发布最新重试快照到观察通道，确保退避状态及时同步给调度与界面。
+    fn publish_retry(&self) {
+        self.retry_updates.send_replace(self.retry.snapshot());
+    }
+
+    /// 将当前退避窗口写入逻辑区间共享槽位，让出槽位时保留退避截止时刻。
+    fn set_active_backoff(&self, wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let mut snapshot = self.retry.snapshot();
+        snapshot.attempts = snapshot.attempts.min(MAX_ATTEMPTS.saturating_sub(1));
+        snapshot.next_wait = wait;
+        *self.backoff.lock().expect("写入区间退避状态") = Some((snapshot, Instant::now() + wait));
+    }
+
+    /// 退避正常完成或取消时清除逻辑区间上的退避窗口。
+    fn clear_active_backoff(&self) {
+        *self.backoff.lock().expect("清除区间退避状态") = None;
     }
 
     /// 区间末端可被工作窃取缩短，只减不增。
@@ -104,11 +179,13 @@ impl FtpStream {
 
     async fn open(&mut self) -> Result<()> {
         if self.permit.is_none() {
-            self.permit = Some(
-                self.limiter
-                    .acquire(self.location.host.clone(), RequestClass::Data, &self.cancel)
-                    .await?,
-            );
+            self.quota_wait.store(true, Ordering::Release);
+            let permit = self
+                .limiter
+                .acquire(self.location.host.clone(), RequestClass::Data, &self.cancel)
+                .await;
+            self.quota_wait.store(false, Ordering::Release);
+            self.permit = Some(permit?);
         }
         let mut client = session::connect(&self.location, &self.cancel).await?;
         if self.resumable {
@@ -129,10 +206,31 @@ impl FtpStream {
         .await?;
         self.client = Some(client);
         self.transfer = Some(transfer);
+        let now = Instant::now();
+        self.rate_window_start = now;
+        self.rate_window_bytes = 0;
+        self.smoothed_bps = 0;
+        self.last_congested_check = now;
+        self.quantum = 0;
+        self.streaming.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// 主动慢连接重连：关闭当前数据连接并沿用既有 `RetryState` 预算。
+    pub fn reconnect(&mut self) -> Result<()> {
+        self.drop_connection();
+        if let Err(error) = self.retry.reconnect(self.position) {
+            self.finish();
+            self.publish_retry();
+            return Err(error);
+        }
+        self.publish_retry();
         Ok(())
     }
 
     fn drop_connection(&mut self) {
+        self.quota_wait.store(false, Ordering::Release);
+        self.streaming.store(false, Ordering::Release);
         self.transfer = None;
         self.client = None;
         self.permit = None;
@@ -141,6 +239,7 @@ impl FtpStream {
     pub async fn next(&mut self, buffer: &mut [u8]) -> Result<StreamEvent> {
         if self.cancel.is_cancelled() && !self.terminal {
             self.finish();
+            self.publish_retry();
             return Err(self.retry.error(Stage::Body, Failure::Cancelled));
         }
         if buffer.is_empty() || buffer.len() > BUFFER_SIZE {
@@ -156,6 +255,7 @@ impl FtpStream {
         if result.is_err() || matches!(result, Ok(StreamEvent::Complete)) {
             self.finish();
         }
+        self.publish_retry();
         result
     }
 
@@ -177,17 +277,26 @@ impl FtpStream {
             }
             if self.transfer.is_none() {
                 if !self.retry.next_wait.is_zero() {
-                    self.retry.wait(&self.cancel).await?;
+                    self.publish_retry();
+                    self.set_active_backoff(self.retry.next_wait);
+                    let waited = self.retry.wait(&self.cancel).await;
+                    self.clear_active_backoff();
+                    waited?;
                 }
                 self.retry.attempts += 1;
+                self.publish_retry();
                 if let Err(error) = self.open().await {
                     self.drop_connection();
-                    self.limiter.error();
+                    if error.failure != Failure::Cancelled {
+                        self.limiter.error();
+                    }
                     if !retryable(error.failure) {
                         return Err(self.retry.error(error.stage, error.failure));
                     }
                     self.retry
                         .failed(error.failure, self.position, None, RETRY_BASE)?;
+                    self.publish_retry();
+                    self.set_active_backoff(self.retry.next_wait);
                     self.restart = !self.resumable;
                     continue;
                 }
@@ -210,9 +319,30 @@ impl FtpStream {
                 Ok(length) => {
                     let offset = self.position;
                     self.position += length as u64;
+                    let now = Instant::now();
+                    self.rate_window_bytes = self.rate_window_bytes.saturating_add(length as u64);
+                    let window_elapsed = now.duration_since(self.rate_window_start);
+                    if window_elapsed >= Duration::from_millis(250) {
+                        let instant_bps = (self.rate_window_bytes as f64
+                            / window_elapsed.as_secs_f64().max(0.001))
+                            as u64;
+                        self.smoothed_bps = if self.smoothed_bps == 0 {
+                            instant_bps
+                        } else {
+                            (self.smoothed_bps.saturating_mul(3) + instant_bps) / 4
+                        };
+                        if let Some(permit) = self.permit.as_ref() {
+                            permit.report_rate(self.smoothed_bps);
+                        }
+                        self.rate_window_start = now;
+                        self.rate_window_bytes = 0;
+                    }
                     self.quantum += length;
-                    if self.resumable && self.quantum >= 1024 * 1024 && end > self.position {
+                    let check_due = self.quantum >= 1024 * 1024
+                        || now.duration_since(self.last_congested_check) >= Duration::from_secs(1);
+                    if self.resumable && check_due && end > self.position {
                         self.quantum = 0;
+                        self.last_congested_check = now;
                         if self.permit.as_ref().is_some_and(Permit::congested) {
                             self.drop_connection();
                             self.retry.attempts = self.retry.attempts.saturating_sub(1);
@@ -222,12 +352,16 @@ impl FtpStream {
                 }
                 Err(failure) => {
                     self.drop_connection();
-                    self.limiter.error();
+                    if failure != Failure::Cancelled {
+                        self.limiter.error();
+                    }
                     if !retryable(failure) {
                         return Err(self.retry.error(Stage::Body, failure));
                     }
                     self.retry
                         .failed(failure, self.position, None, RETRY_BASE)?;
+                    self.publish_retry();
+                    self.set_active_backoff(self.retry.next_wait);
                     self.restart = !self.resumable;
                 }
             }
@@ -249,5 +383,8 @@ impl crate::transfer::RangeStream for FtpStream {
         self.position = 0;
         self.awaiting_reset = false;
         Ok(())
+    }
+    fn reconnect(&mut self) -> Result<()> {
+        FtpStream::reconnect(self)
     }
 }

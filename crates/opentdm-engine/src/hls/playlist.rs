@@ -21,7 +21,10 @@ pub enum Parsed {
     /// 主清单：按带宽从高到低排列的变体地址。
     Variants(Vec<String>),
     /// 媒体清单：初始化段（若有）与按序分段。
-    Media { pieces: Vec<Piece>, fragmented: bool },
+    Media {
+        pieces: Vec<Piece>,
+        fragmented: bool,
+    },
 }
 
 fn invalid() -> Error {
@@ -36,7 +39,8 @@ fn patch_none_keys(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
     for line in text.lines() {
         out.push_str(line);
-        if line.starts_with("#EXT-X-KEY:") && line.contains("METHOD=NONE") && !line.contains("IV=") {
+        if line.starts_with("#EXT-X-KEY:") && line.contains("METHOD=NONE") && !line.contains("IV=")
+        {
             out.push_str(",IV=0x00000000000000000000000000000000");
         }
         out.push('\n');
@@ -57,7 +61,10 @@ fn parse_iv(text: &str) -> Result<[u8; 16]> {
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
         .ok_or_else(invalid)?;
-    if digits.is_empty() || digits.len() > 32 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if digits.is_empty()
+        || digits.len() > 32
+        || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(invalid());
     }
     let value = u128::from_str_radix(digits, 16).map_err(|_| invalid())?;
@@ -122,9 +129,14 @@ pub fn parse(bytes: &[u8], base: &str) -> Result<Parsed> {
                             let uri = key.uri.as_deref().ok_or_else(invalid)?;
                             let iv = match &key.iv {
                                 Some(text) => parse_iv(text)?,
-                                None => (u128::from(media.media_sequence) + index as u128).to_be_bytes(),
+                                None => {
+                                    (u128::from(media.media_sequence) + index as u128).to_be_bytes()
+                                }
                             };
-                            Some(KeyRef { url: resolve(&base, uri)?, iv })
+                            Some(KeyRef {
+                                url: resolve(&base, uri)?,
+                                iv,
+                            })
                         }
                         _ => return Err(unsupported()),
                     },
@@ -137,10 +149,16 @@ pub fn parse(bytes: &[u8], base: &str) -> Result<Parsed> {
                     if init.as_deref() != Some(url.as_str()) {
                         init = Some(url.clone());
                         fragmented = true;
-                        pieces.push(Piece { url, key: key.clone() });
+                        pieces.push(Piece {
+                            url,
+                            key: key.clone(),
+                        });
                     }
                 }
-                pieces.push(Piece { url: resolve(&base, &segment.uri)?, key });
+                pieces.push(Piece {
+                    url: resolve(&base, &segment.uri)?,
+                    key,
+                });
             }
             Ok(Parsed::Media { pieces, fragmented })
         }

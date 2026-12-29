@@ -94,5 +94,48 @@ pub fn detail(d: TaskDetails) -> Value {
         let complete=r.saved==r.end-r.start;
         json!({"start":r.start,"end":r.end-1,"downloaded":r.saved,"complete":complete,"state":if complete{"complete"}else if d.task.state=="paused"{"paused"}else if d.task.state=="failed"{"failed"}else{d.task.chunks.get(i).copied().unwrap_or("waiting")}})
     }).collect());
+    if let Some(m) = d.metrics {
+        result["metrics"] = json!({
+            "elapsedMs": m.elapsed_ms,
+            "avgSpeed": m.avg_speed,
+            "peakSpeed": m.peak_speed,
+            "avgActiveConnections": m.avg_active_connections,
+            "peakActiveConnections": m.peak_active_connections,
+            "currentWindow": m.current_window,
+            "effectiveCap": m.effective_cap,
+            "errorEvents": m.error_events,
+            "status429": m.status_429,
+            "status503": m.status_503,
+            "diskPressureEvents": m.disk_pressure_events,
+            "slowReconnects": m.slow_reconnects,
+            "ttfbAvgMs": m.ttfb_avg_ms,
+            "ttfbMaxMs": m.ttfb_max_ms,
+            "writeIoAvgUs": m.write_io_avg_us,
+            "writeIoMaxUs": m.write_io_max_us,
+            "slowWriteCount": m.slow_write_count,
+            "queueWaitAvgUs": m.queue_wait_avg_us,
+            "queueWaitMaxUs": m.queue_wait_max_us,
+            "syncBlockedWrites": m.sync_blocked_writes,
+            "syncCount": m.sync_count,
+            "syncAvgUs": m.sync_avg_us,
+            "syncMaxUs": m.sync_max_us,
+            "stealCount": m.steal_count,
+            "stealBytes": m.steal_bytes,
+            "tailMs": m.tail_ms,
+            "finalizeMs": m.finalize_ms,
+            "rateLimited": m.rate_limited,
+            "adjustments": m.adjustments.into_iter().map(|a| json!({
+                "elapsedMs": a.elapsed_ms,
+                "from": a.from,
+                "to": a.to,
+                "reason": a.reason.as_str(),
+                "speedBps": a.speed_bps,
+            })).collect::<Vec<_>>(),
+            "rangeRates": m.range_rates.into_iter().map(|(index, bps)| json!({
+                "index": index,
+                "bps": bps,
+            })).collect::<Vec<_>>(),
+        });
+    }
     result
 }

@@ -288,9 +288,9 @@ pub(crate) async fn verify_task(
                 let _opening = opening;
                 target.reopen_work(record).map(drop)
             })
-                .await
-                .map_err(|_| ServiceError::new(ErrorCode::Internal))?
-                .map_err(file_error)?;
+            .await
+            .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+            .map_err(file_error)?;
         }
         cancelled(&cancel)?;
         Ok(None)
@@ -449,15 +449,25 @@ pub(crate) async fn start_task(
     let mechanical = tokio::task::spawn_blocking(move || files::mechanical(&path))
         .await
         .unwrap_or(false);
+    let profile = http::limit::TaskProfile::for_transfer(
+        connections,
+        task.total,
+        cloud.is_some(),
+        mechanical,
+    );
     if ftp::source::is_ftp(&task.source_locator) {
-        resources.ftp_pool = resources
-            .ftp_pool
-            .scoped(id.clone(), None, mechanical, task.priority);
+        resources.ftp_pool =
+            resources
+                .ftp_pool
+                .scoped_with(id.clone(), None, mechanical, task.priority, profile);
     } else {
-        let scoped = resources
-            .http
-            .limiter()
-            .scoped(id.clone(), cloud, mechanical, task.priority);
+        let scoped = resources.http.limiter().scoped_with(
+            id.clone(),
+            cloud,
+            mechanical,
+            task.priority,
+            profile,
+        );
         resources.http = resources.http.with_limiter(scoped);
     }
     let (source, target) = source_and_target(&task, &resources, &cancel).await?;
@@ -489,9 +499,9 @@ pub(crate) async fn start_task(
             let _opening = opening;
             target.reopen_work(record)
         })
-            .await
-            .map_err(|_| ServiceError::new(ErrorCode::Internal))?
-            .map_err(file_error)?
+        .await
+        .map_err(|_| ServiceError::new(ErrorCode::Internal))?
+        .map_err(file_error)?
     } else {
         cancelled(&cancel)?;
         let creation = CreateWork {

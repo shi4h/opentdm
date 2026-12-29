@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 /// 同一计划的 worker 共用本轮槽位；区间集合只因工作窃取“拆分”而增长，总数不超过 48。
 struct RangeObserver {
     quota: Arc<AtomicBool>,
+    streaming: Arc<AtomicBool>,
     retry: tokio::sync::watch::Receiver<RetrySnapshot>,
 }
 struct Slot {
@@ -15,6 +16,7 @@ struct Slot {
     limit: Arc<AtomicU64>,
     reserved: Arc<AtomicBool>,
     observer: Option<RangeObserver>,
+    backoff: crate::transfer::RangeBackoffSlot,
 }
 #[derive(Clone)]
 pub struct DownloadPlan {
@@ -57,6 +59,7 @@ impl DownloadPlan {
                 limit: Arc::new(AtomicU64::new(range.end)),
                 reserved: Default::default(),
                 observer: None,
+                backoff: Default::default(),
             })
             .collect();
         Ok(Self {
@@ -74,13 +77,30 @@ impl DownloadPlan {
     pub fn resumable(&self) -> bool {
         self.source.can_resume()
     }
-    /// 查询当前轮按逻辑区间排序的实际状态，已释放预约的旧重试观测不会计入活动。
+    /// 查询当前轮按逻辑区间排序的实际状态，已释放预约的旧重试观测不会计入活动，
+    /// 但跨预算重领期间仍在生效的服务端退避窗口会继续如实暴露为 `retrying`。
     pub fn range_activity(&self) -> Vec<(&'static str, Option<RetrySnapshot>)> {
+        let now = std::time::Instant::now();
         self.slots()
             .iter()
             .map(|slot| {
                 if !slot.reserved.load(Ordering::Acquire) {
-                    return ("waiting", None);
+                    let active_backoff = slot.backoff.lock().expect("读取区间退避状态").and_then(
+                        |(snapshot, until)| {
+                            let remaining = until.saturating_duration_since(now);
+                            if remaining.is_zero() {
+                                None
+                            } else {
+                                let mut live = snapshot;
+                                live.next_wait = remaining;
+                                Some(live)
+                            }
+                        },
+                    );
+                    return match active_backoff {
+                        Some(snapshot) => ("retrying", Some(snapshot)),
+                        None => ("waiting", None),
+                    };
                 }
                 let Some(observer) = slot.observer.as_ref() else {
                     return ("waitingResource", None);
@@ -97,6 +117,45 @@ impl DownloadPlan {
             })
             .collect()
     }
+    /// 登记或清除指定区间在跨预算重领期间的服务端退避状态。
+    pub fn set_range_backoff(
+        &self,
+        index: usize,
+        backoff: Option<(RetrySnapshot, std::time::Instant)>,
+    ) {
+        if let Some(slot) = self.slots().get(index) {
+            *slot.backoff.lock().expect("写入区间退避状态") = backoff;
+        }
+    }
+    /// 返回指定区间当前尚未到期的退避截止时刻；已到期返回 `None`。
+    pub fn range_backoff_deadline(&self, index: usize) -> Option<std::time::Instant> {
+        let now = std::time::Instant::now();
+        self.slots().get(index).and_then(|slot| {
+            slot.backoff
+                .lock()
+                .expect("读取区间退避状态")
+                .and_then(|(_, until)| (until > now).then_some(until))
+        })
+    }
+    /// 实时检查单个区间是否处于退避期，供写入线程执行动态拆分时零分配即时核对。
+    pub fn is_range_backing_off(&self, index: usize) -> bool {
+        let now = std::time::Instant::now();
+        self.slots().get(index).is_some_and(|slot| {
+            let has_deadline = slot
+                .backoff
+                .lock()
+                .expect("读取区间退避状态")
+                .is_some_and(|(_, until)| until > now);
+            if has_deadline {
+                return true;
+            }
+            slot.reserved.load(Ordering::Acquire)
+                && slot
+                    .observer
+                    .as_ref()
+                    .is_some_and(|obs| !obs.retry.borrow().next_wait.is_zero())
+        })
+    }
     /// 返回当前逻辑区间（含已发生的拆分），序号即账本序号，只追加不重排。
     pub fn ranges(&self) -> Vec<ByteRange> {
         self.slots().iter().map(|slot| slot.range).collect()
@@ -105,11 +164,10 @@ impl DownloadPlan {
     pub fn connections(&self) -> u8 {
         self.connections
     }
-    /// 有空闲槽位说明没有区间在排队，此时窃取不会与排队区间争抢连接。
+    /// 有空闲槽位且账本仍有拆分空间（普通 HTTP 与网盘均复用 48 区间账本上限，
+    /// 将普通任务的 32 路并发上限与 48 区间拆分容量解耦，确保满并发后仍可治理慢连接拖尾）。
     pub fn has_idle_slot(&self) -> bool {
-        self.source.can_resume()
-            && self.slots.available_permits() > 0
-            && (self.source.cloud.is_some() || self.slots().len() < 32)
+        self.source.can_resume() && self.slots.available_permits() > 0 && self.slots().len() < 48
     }
     /// 写入协调者已拆分账本后同步缩短受害区间并登记新区间，之后受害区间的传输读到新边界即完成。
     pub fn apply_split(&self, split: &crate::transfer::Split) {
@@ -125,6 +183,7 @@ impl DownloadPlan {
             limit: Arc::new(AtomicU64::new(split.end)),
             reserved: Default::default(),
             observer: None,
+            backoff: Default::default(),
         });
     }
     /// 排队等待本轮槽位可取消；槽位持有到区间结束、失败或 Drop，不创建后台 worker。
@@ -134,17 +193,30 @@ impl DownloadPlan {
         received_prefix: u64,
         cancel: CancellationToken,
     ) -> Result<Transfer> {
-        let (range, limit, reserved) = {
+        let (range, limit, reserved, backoff) = {
             let slots = self.slots();
             let slot = slots
                 .get(index)
                 .ok_or_else(|| Error::new(Stage::Input, Failure::InvalidInput))?;
-            (slot.range, slot.limit.clone(), slot.reserved.clone())
+            (
+                slot.range,
+                slot.limit.clone(),
+                slot.reserved.clone(),
+                slot.backoff.clone(),
+            )
         };
         // 区间总数有界，因此本轮槽位等待也有界，不能绕过 HTTP 队列上限无限排队。
         reserved
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::new(Stage::Quota, Failure::RangeBusy))?;
+        // 仅清理已到期的旧退避；尚未到期的服务端退避截止时刻必须跨重开保留。
+        {
+            let mut guard = backoff.lock().expect("检查区间退避状态");
+            if guard.is_some_and(|(_, until)| until <= std::time::Instant::now()) {
+                *guard = None;
+            }
+        }
+        self.slots()[index].observer = None;
         let reservation = RangeReservation { reserved };
         let slot = tokio::select! {
             biased;
@@ -162,7 +234,9 @@ impl DownloadPlan {
         self.slots()[index].observer = Some(RangeObserver {
             retry: transfer.watch_retry(),
             quota: transfer.quota_wait.clone(),
+            streaming: transfer.streaming.clone(),
         });
+        transfer.backoff = Some(backoff);
         transfer.limit = Some(limit);
         transfer.slot = Some(slot);
         transfer.reservation = Some(reservation);
@@ -212,8 +286,50 @@ impl crate::transfer::RangedPlan for DownloadPlan {
     fn connections(&self) -> u8 {
         DownloadPlan::connections(self)
     }
+    fn effective_concurrency(&self) -> usize {
+        let cap = if self.source.can_resume() {
+            self.connections as usize
+        } else {
+            1
+        };
+        match self.engine.limiter().effective_window() {
+            Some(window) => cap.min(window).max(1),
+            None => cap.max(1),
+        }
+    }
+    fn range_limit(&self) -> usize {
+        48
+    }
+    fn record_slow_reconnect(&self) {
+        self.engine.limiter().record_slow_reconnect();
+    }
+    fn limiter_metrics(&self) -> Option<crate::http::limit::TaskLimiterMetrics> {
+        self.engine.limiter().scoped_metrics()
+    }
     fn range_activity(&self) -> Vec<(&'static str, Option<RetrySnapshot>)> {
         DownloadPlan::range_activity(self)
+    }
+    fn set_range_backoff(
+        &self,
+        index: usize,
+        backoff: Option<(RetrySnapshot, std::time::Instant)>,
+    ) {
+        DownloadPlan::set_range_backoff(self, index, backoff);
+    }
+    fn range_backoff_deadline(&self, index: usize) -> Option<std::time::Instant> {
+        DownloadPlan::range_backoff_deadline(self, index)
+    }
+    fn is_range_backing_off(&self, index: usize) -> bool {
+        DownloadPlan::is_range_backing_off(self, index)
+    }
+    fn is_range_streaming(&self, index: usize) -> bool {
+        self.slots().get(index).is_some_and(|slot| {
+            slot.reserved.load(Ordering::Acquire)
+                && slot
+                    .observer
+                    .as_ref()
+                    .is_some_and(|obs| obs.streaming.load(Ordering::Acquire))
+        })
     }
     fn open_range(
         &self,

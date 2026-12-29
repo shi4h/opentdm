@@ -122,13 +122,14 @@ impl HttpEngine {
         raw: &str,
         range: Option<ByteRange>,
         class: RequestClass,
+        quota_wait: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         cancel: &CancellationToken,
     ) -> std::result::Result<Fetched, RequestFailure> {
         let spec = RequestSpec {
             referer: None,
             user_agent: None,
             cookie: None,
-            quota_wait: None,
+            quota_wait,
             authorization: None,
             url: parse_url(raw)?,
             range,
@@ -170,9 +171,23 @@ impl HttpEngine {
         range: Option<ByteRange>,
         cancel: &CancellationToken,
     ) -> Result<Fetched> {
-        self.open_fetch_once(raw, range, RequestClass::Data, cancel)
+        self.open_fetch_once(raw, range, RequestClass::Data, None, cancel)
             .await
             .map_err(|failure| failure.error)
+    }
+
+    /// 带额度等待标记的分段数据流拉取入口，供 HLS 等协议精确上报 `waitingResource` 状态；
+    /// 失败时同时返回服务端 `Retry-After`，由调用方的重试状态统一执行 R05 累计等待预算。
+    pub(crate) async fn open_fetch_tracked(
+        &self,
+        raw: &str,
+        range: Option<ByteRange>,
+        quota_wait: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Fetched, (Error, Option<Duration>)> {
+        self.open_fetch_once(raw, range, RequestClass::Data, Some(quota_wait), cancel)
+            .await
+            .map_err(|failure| (failure.error, failure.retry_after))
     }
 
     /// 取清单、密钥等小文档：有界重试，正文超过 `limit` 字节即拒绝；同时返回最终地址。
@@ -210,7 +225,7 @@ impl HttpEngine {
         cancel: &CancellationToken,
     ) -> std::result::Result<(Vec<u8>, String), RequestFailure> {
         let mut opened = self
-            .open_fetch_once(raw, None, RequestClass::Control, cancel)
+            .open_fetch_once(raw, None, RequestClass::Control, None, cancel)
             .await?;
         if opened.length().is_some_and(|value| value > limit as u64) {
             return Err(Error::new(Stage::Headers, Failure::InvalidLength).into());

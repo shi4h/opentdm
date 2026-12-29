@@ -353,6 +353,7 @@ async fn steal_splits_largest_remainder_and_bounds_the_victim() {
     let split = client
         .steal(StealRequest {
             min_remaining: MIN_STEAL_REMAINING,
+            can_split: Box::new(|_| true),
             apply: Box::new(move |split| *sink.lock().unwrap() = Some(*split)),
         })
         .await
@@ -378,11 +379,92 @@ async fn steal_splits_largest_remainder_and_bounds_the_victim() {
         client
             .steal(StealRequest {
                 min_remaining: size,
+                can_split: Box::new(|_| true),
                 apply: Box::new(|_| panic!("不应拆分")),
             })
             .await
             .unwrap(),
         None
     );
+    // 写入线程实际挑选受害区间时实时求值 can_split：即使区间进入退避发生在排队之后也绝不被拆分。
+    let backing_off = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = backing_off.clone();
+    assert_eq!(
+        client
+            .steal(StealRequest {
+                min_remaining: 4096,
+                can_split: Box::new(move |_| !check.load(std::sync::atomic::Ordering::Acquire)),
+                apply: Box::new(|_| panic!("处于退避期的区间不应拆分")),
+            })
+            .await
+            .unwrap(),
+        None
+    );
+    let metrics = client.metrics();
+    assert_eq!(metrics.steal_count, 1);
+    assert!(metrics.steal_bytes > 0);
+    assert_eq!(metrics.sync_count, 1);
+    writer.finish_io().await.unwrap();
+}
+
+/// 检查点 `sync_all` 阻塞排队会标记 `blocked_by_sync`，不会伪装成纯磁盘写盘耗时；
+/// 已写完区间自动从 `active_range_rates` 剔除，不污染速率估算。
+#[tokio::test]
+async fn sync_blocking_is_marked_separately_and_completed_ranges_are_excluded() {
+    struct SlowSyncTarget {
+        bytes: Vec<u8>,
+        sync_delay: Duration,
+    }
+    impl WriteTarget for SlowSyncTarget {
+        fn identity(&self) -> &str {
+            "test-object"
+        }
+        fn actual_length(&mut self) -> std::result::Result<u64, IoFailure> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn write_at(&mut self, offset: u64, bytes: &[u8]) -> std::result::Result<(), IoFailure> {
+            self.bytes[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+        fn sync_all(&mut self) -> std::result::Result<(), IoFailure> {
+            std::thread::sleep(self.sync_delay);
+            Ok(())
+        }
+    }
+    let budget = BufferBudget::new(4, 4).unwrap();
+    let target = SlowSyncTarget {
+        bytes: vec![0; 8],
+        sync_delay: Duration::from_millis(80),
+    };
+    let mut writer = Writer::start(target, plan(), budget.clone()).unwrap();
+    let client = writer.client();
+    let cancel = CancellationToken::new();
+    // 写完区间 0，确认它立刻从 active_range_rates 中消失。
+    client
+        .write(message(&budget, 0, 0, b"abcd").await, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(client.incomplete_ranges(), 1);
+    assert_eq!(client.active_range_rates().len(), 1);
+    assert_eq!(client.active_range_rates()[0].0, 1);
+
+    // 触发 80ms 同步，同时排队一次写入：应识别出 blocked_by_sync 且 write_io 极短。
+    let sync_client = client.clone();
+    let sync_task = tokio::spawn(async move { sync_client.checkpoint().await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let ack = client
+        .write(message(&budget, 1, 4, b"WXYZ").await, &cancel)
+        .await
+        .unwrap();
+    sync_task.await.unwrap().unwrap();
+    assert!(ack.blocked_by_sync);
+    assert!(ack.queue_wait >= Duration::from_millis(40));
+    assert!(ack.write_io < Duration::from_millis(40));
+    let metrics = client.metrics();
+    assert_eq!(metrics.slow_write_count, 0);
+    assert_eq!(metrics.sync_blocked_writes, 1);
+    assert_eq!(metrics.sync_count, 1);
+    assert!(metrics.sync_max_us >= 70_000);
+    assert_eq!(client.incomplete_ranges(), 0);
     writer.finish_io().await.unwrap();
 }

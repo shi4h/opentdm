@@ -141,6 +141,30 @@ pub struct WriteAck {
     pub range: usize,
     pub written: u64,
     pub total_written: u64,
+    /// 本次写请求在队列中等待的时间（含可能被同步操作阻塞的时间）。
+    pub queue_wait: std::time::Duration,
+    /// 写线程执行实际磁盘写入 `write_at` 的耗时。
+    pub write_io: std::time::Duration,
+    /// 本次排队期间是否经历了检查点 `sync_all` 操作。
+    pub blocked_by_sync: bool,
+}
+/// 写入协调者内存诊断统计，不包含文件路径、来源地址或敏感内容。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriterMetrics {
+    pub write_count: u64,
+    pub write_io_us: u64,
+    pub write_io_max_us: u64,
+    pub slow_write_count: u64,
+    pub queue_wait_us: u64,
+    pub queue_wait_max_us: u64,
+    pub sync_blocked_writes: u64,
+    pub sync_count: u64,
+    pub sync_total_us: u64,
+    pub sync_max_us: u64,
+    /// 连续耗时达到严重阈值（>= 250ms）的独立同步批次数，遇正常同步即清零。
+    pub consecutive_slow_syncs: u64,
+    pub steal_count: u64,
+    pub steal_bytes: u64,
 }
 #[derive(Debug, Clone)]
 pub struct WriteSnapshot {

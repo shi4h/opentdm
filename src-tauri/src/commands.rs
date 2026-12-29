@@ -303,6 +303,41 @@ pub async fn copy_task_diagnostic(
     } else {
         text
     };
+    let text = if let Some(m) = d.metrics {
+        let peak_speed = m
+            .peak_speed
+            .map_or_else(|| "暂无样本".to_owned(), |bps| format!("{bps} B/s"));
+        format!(
+            "{text}\n性能摘要：耗时 {} ms｜均速 {} B/s｜峰值 {}｜活跃并发均值 {:.2} / 峰值 {}｜并发窗口 {} / 上限 {}\n网络事件：错误 {}｜429 {}｜503 {}｜慢连接重连 {}｜首字节均值 {} ms / 峰值 {} ms\n磁盘与拆分：磁盘压力 {}｜慢写 {}｜写盘均值 {} us / 峰值 {} us｜同步 {} 次（均值 {} us / 峰值 {} us，阻挡写入 {}）｜动态拆分 {} 次（{} 字节）｜尾部 {} ms｜校验发布 {} ms",
+            m.elapsed_ms,
+            m.avg_speed,
+            peak_speed,
+            m.avg_active_connections,
+            m.peak_active_connections,
+            m.current_window,
+            m.effective_cap,
+            m.error_events,
+            m.status_429,
+            m.status_503,
+            m.slow_reconnects,
+            m.ttfb_avg_ms,
+            m.ttfb_max_ms,
+            m.disk_pressure_events,
+            m.slow_write_count,
+            m.write_io_avg_us,
+            m.write_io_max_us,
+            m.sync_count,
+            m.sync_avg_us,
+            m.sync_max_us,
+            m.sync_blocked_writes,
+            m.steal_count,
+            m.steal_bytes,
+            m.tail_ms,
+            m.finalize_ms,
+        )
+    } else {
+        text
+    };
     native::copy(native::webview_owner(&window)?, &text)?;
     action(Ok(()), "诊断已复制。")
 }

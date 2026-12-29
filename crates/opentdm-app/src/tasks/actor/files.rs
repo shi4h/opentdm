@@ -3,7 +3,7 @@ use super::*;
 use crate::metadata::{DeleteResult, TaskVersion};
 use std::collections::HashSet;
 
-type FileEvent = (String, bool, Result<Option<Conversion>>);
+type FileEvent = (String, bool, u64, Result<Option<Conversion>>);
 #[derive(Default)]
 pub(super) struct FileJobs {
     pub(super) queue: VecDeque<(String, bool)>,
@@ -50,6 +50,7 @@ impl Actor {
                 async move {
                     // 会话取消后已经派发的阻塞读取仍可能持有句柄。
                     let opening = meta.media.files(&key).write_owned().await;
+                    let started = std::time::Instant::now();
                     let result = tokio::task::spawn_blocking(move || {
                         let _opening = opening;
                         let row = meta.task_row(key)?.blocking_wait()?;
@@ -61,7 +62,8 @@ impl Actor {
                     })
                     .await
                     .unwrap_or(Err(ServiceError::new(ErrorCode::Internal)));
-                    (id, remove, result)
+                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    (id, remove, elapsed_ms, result)
                 }
                 .boxed(),
             );
@@ -167,7 +169,7 @@ impl Actor {
         }
     }
     /// 回执晚于真实文件工作结束与元数据提交；失败保留记录和责任供手动重试。
-    pub(super) async fn file_finished(&mut self, (id, remove, raw): FileEvent) {
+    pub(super) async fn file_finished(&mut self, (id, remove, elapsed_ms, raw): FileEvent) {
         let conversion = raw.as_ref().ok().copied().flatten();
         let result: Result<()> = raw.map(|_| ());
         if self.closing
@@ -193,6 +195,9 @@ impl Actor {
                 reply.send(result.clone());
             }
             if let Some(entry) = self.entries.get_mut(&id) {
+                if let Some(metrics) = entry.metrics.as_mut() {
+                    metrics.finalize_ms = elapsed_ms;
+                }
                 if result.is_ok() {
                     entry.view.state = "completed".into();
                     entry.view.conversion = conversion;

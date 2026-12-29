@@ -186,6 +186,7 @@ impl Transport {
                 request = request.header("If-Range", validator.value());
             }
             // 仅给建立请求到响应头设置超时，不让消费端背压时间混进正文无数据计时。
+            let ttfb_start = std::time::Instant::now();
             let response = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::new(Stage::Headers, Failure::Cancelled).into()),
@@ -195,6 +196,7 @@ impl Transport {
                     Ok(Ok(response)) => response,
                 }
             };
+            let ttfb = ttfb_start.elapsed();
             if let Some(super::hf::Policy {
                 purpose: super::hf::Purpose::File(id),
                 ..
@@ -247,6 +249,7 @@ impl Transport {
             if !matches!(status, 200 | 206 | 416) {
                 let retry_after = protocol::retry_delay(response.headers())?;
                 if matches!(status, 429 | 503) {
+                    self.limiter.http_status(status);
                     if let Some(wait) = retry_after {
                         permit.backoff(wait);
                     }
@@ -260,6 +263,9 @@ impl Transport {
                     ),
                     retry_after,
                 });
+            }
+            if spec.class == RequestClass::Data {
+                self.limiter.record_ttfb(ttfb);
             }
             return Ok(OpenResponse {
                 authorization: if url.origin() == authenticated_origin {
