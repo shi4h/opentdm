@@ -864,7 +864,8 @@ form label, .field-group > label {
 .section-note { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .mono-muted { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11.5px; color: var(--muted); }
 
-input:not([type="checkbox"]), textarea {
+/* 原生选择框默认高度偏小，仅让表单内的整行选择框复用输入框样式，保留网盘等紧凑布局。 */
+input:not([type="checkbox"]), textarea, .field-select select {
   width: 100%;
   min-width: 0;
   font: inherit;
@@ -875,15 +876,32 @@ input:not([type="checkbox"]), textarea {
   padding: 8px 10px;
   transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
 }
-input:not([type="checkbox"]) { min-height: 36px; }
+input:not([type="checkbox"]), .field-select select { min-height: 36px; }
 textarea { min-height: 74px; max-height: 180px; resize: vertical; line-height: 1.5; }
+.field-select { position: relative; }
+.field-select select {
+  display: block;
+  appearance: none;
+  padding-right: 36px;
+}
+.field-select select:enabled { cursor: pointer; }
+/* 箭头只负责外观，点击右侧仍由原生选择框打开菜单。 */
+.field-select svg {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.field-select select:hover:enabled:not(:focus) { border-color: var(--muted); }
 input:not([type="checkbox"]):focus-visible,
-textarea:focus-visible {
+textarea:focus-visible, .field-select select:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
-input:disabled, textarea:disabled, textarea[readonly] {
+input:disabled, textarea:disabled, textarea[readonly], .field-select select:disabled {
   background: var(--surface-subtle);
   color: var(--muted);
 }
@@ -1334,7 +1352,7 @@ progress {
 #schedule-fields section > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px 16px; }
 #schedule-fields #schedule-limits { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 #schedule-fields section label { color: var(--muted); font-size: 12px; display: grid; gap: 4px; }
-#schedule-fields input[type=number], #task-priority { width: 100%; min-width: 0; }
+#schedule-fields input[type=number] { width: 100%; min-width: 0; }
 #schedule-form .dialog-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 
 [data-player-path] { overflow-wrap: anywhere; }

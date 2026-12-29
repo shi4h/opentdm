@@ -403,9 +403,19 @@
         <div class="field-group">
           <label for="task-connections-input">并发上限 <span id="task-connections-max" class="label-hint">（1～32）</span></label>
           <input id="task-connections-input" type="number" min="1" max="32" step="1" required aria-describedby="task-connections-error">
-          <label for="task-priority">任务优先级</label>
-          <select id="task-priority"><option value="2">高</option><option value="1" selected>普通</option><option value="0">低</option></select>
           <p id="task-connections-error" class="field-error" role="alert"></p>
+        </div>
+        <!-- 独立分组让优先级标签避开上方输入框的焦点环，并让并发校验提示紧跟对应字段。 -->
+        <div class="field-group">
+          <label for="task-priority">任务优先级</label>
+          <div class="field-select">
+            <select id="task-priority">
+              <option value="2">高</option>
+              <option value="1" selected>普通</option>
+              <option value="0">低</option>
+            </select>
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 5 5 5-5"/></svg>
+          </div>
         </div>
         <div class="form-actions">
           <button id="connections-close" type="button">取消</button>
